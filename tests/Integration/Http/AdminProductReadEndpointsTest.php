@@ -725,6 +725,17 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
         )['data']['items'][0];
         self::assertFalse($untrackedItem['tracked']);
         self::assertSame([], $untrackedItem['locations']);
+
+        // A4: a variant that stops tracking keeps its old level rows in the table, but
+        // an untracked variant has no per-location stock (spec §6.2): never {MAIN, 0}.
+        $this->connection->table('commerce_stock')->where('variant_uuid', '=', $second)->update(['tracked' => false]);
+        self::assertNotSame([], (new StockRepository(null, $resolver))->levels($this->context, '', $second));
+        $stopped = $this->json(
+            $this->productController()->stockForProductIndex(Request::create('/x'), (string) $product['uuid'])
+        )['data']['items'][1];
+        self::assertSame($second, $stopped['variant_uuid']);
+        self::assertFalse($stopped['tracked']);
+        self::assertSame([], $stopped['locations']);
     }
 
     /**

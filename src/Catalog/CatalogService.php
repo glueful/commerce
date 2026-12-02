@@ -1100,7 +1100,8 @@ final class CatalogService
      * Stock locations (spec §8): each item also carries the additive
      * `locations: [{location_uuid, quantity}]` breakdown, read for ALL variants
      * in one batched {@see StockRepository::levelsForVariants()} call (ordered by
-     * location code). An untracked variant has no levels, so `locations: []`.
+     * location code). An untracked variant always has `locations: []`, even if
+     * a level row was left from when it tracked stock (spec §6.2).
      *
      * @return array{
      *     revision: int,
@@ -1140,7 +1141,9 @@ final class CatalogService
                 'variant_uuid' => $row['variant_uuid'],
                 'tracked' => $row['tracked'],
                 'quantity' => $row['quantity'],
-                'locations' => $levels[(string) $row['variant_uuid']] ?? [],
+                // Spec §6.2: levels exist only for tracked variants. A level row left over
+                // from a variant that no longer tracks stock is not part of its stock.
+                'locations' => $row['tracked'] === true ? ($levels[(string) $row['variant_uuid']] ?? []) : [],
             ];
         }
 
