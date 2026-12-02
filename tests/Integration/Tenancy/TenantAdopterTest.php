@@ -54,6 +54,28 @@ final class TenantAdopterTest extends CommerceTestCase
             ->where('tenant_uuid', '=', '')->count());
     }
 
+    public function testAdoptionRefusedWhenTheTargetsLocationsAreAllArchived(): void
+    {
+        $this->insertLocation('', 'sentlocat002', 'MAIN', 1);
+        $this->insertLocation('tenantLOC0003', 'tgtlocat0002', 'OLD', null);
+        $this->connection->table('commerce_stock_locations')
+            ->where('uuid', '=', 'tgtlocat0002')->update(['status' => 'archived']);
+
+        try {
+            (new TenantAdopter())->adopt($this->context, 'tenantLOC0003');
+            self::fail('Expected adoption to be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertSame(
+                'Commerce tenancy adoption refused: both the sentinel store and the target tenant '
+                    . 'have stock locations.',
+                $e->getMessage()
+            );
+        }
+
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', '')->count());
+    }
+
     public function testAdoptionMovesSentinelLocationsWhenTargetHasNone(): void
     {
         $repository = new StockLocationRepository();
