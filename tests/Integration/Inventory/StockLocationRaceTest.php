@@ -601,6 +601,74 @@ final class StockLocationRaceTest extends CommerceTestCase
     }
 
     /**
+     * C6: the SHARED-lock branch of lazy default creation (the resolver's
+     * duplicate catch re-reads the winner with the shared lock): a tenant with
+     * legacy stock and no location at all. The child creates the default (MAIN)
+     * and holds; the parent's `null`-location receipt adopts, so it reads the
+     * default with the shared lock and, finding none, creates it.
+     * - PostgreSQL: the shared read of a row another session has not committed
+     *   finds nothing and does not wait; the parent's insert waits on the unique
+     *   index, fails once the child commits, and the shared re-read returns the
+     *   child's default.
+     * - MySQL (5.7 and 8.0, measured): the shared read itself waits for the
+     *   child's uncommitted row and then returns it; the parent never inserts.
+     * Either way: one default, the opening balance and the receipt both at it.
+     */
+    public function testAdoptingReceiptRacingTheDefaultsCreationUsesTheWinner(): void
+    {
+        ServerLane::requireDriver();
+
+        $tenant = 'slrcdefault4';
+        $this->bootLane($tenant);
+
+        try {
+            $this->server->table('commerce_stock')->insert([
+                'uuid' => 'slrcdef4stk1',
+                'tenant_uuid' => $tenant,
+                'variant_uuid' => self::A,
+                'quantity' => 6,
+                'tracked' => true,
+            ]);
+            self::assertSame(0, $this->locationRowCount($tenant), 'no location yet: the default is created lazily');
+
+            $handle = $this->launch('hold_default', ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS]);
+            usleep(self::HEAD_START_US);
+
+            $this->recordStatements();
+            $parentStart = microtime(true);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 1);
+            $parentEnd = microtime(true);
+            $statements = $this->recordedStatements();
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            $default = (string) $child['defaultUuid'];
+            self::assertSame(1, $this->defaultRowCount($tenant));
+            self::assertSame(1, $this->locationRowCount($tenant));
+            self::assertSame([$default => 7], $this->levelsOf($tenant, self::A), 'adopted once, at the winner');
+            self::assertSame(7, $this->total($tenant, self::A));
+
+            $inserts = $this->matching($statements, self::LOCATION_INSERT);
+            if (ServerLane::driver() === 'pgsql') {
+                self::assertCount(1, $inserts, 'PostgreSQL: the shared read found nothing, the parent inserted');
+                $afterInsert = array_slice($statements, (int) array_search($inserts[0], $statements, true) + 1);
+                self::assertNotSame(
+                    [],
+                    $this->matching($afterInsert, self::DEFAULT_SHARE_READ),
+                    'the duplicate was resolved by the SHARED re-read'
+                );
+            } else {
+                self::assertSame([], $inserts, 'MySQL: the shared read waited for the child\'s row and found it');
+            }
+        } finally {
+            $this->stopRecordingStatements();
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
      * Two first receipts at a location the variant has no level row for: the
      * parent's insert blocks on the `(tenant, variant, location)` unique index,
      * then createLevel's duplicate path re-reads the child's row with a locking
