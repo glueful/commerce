@@ -20,8 +20,21 @@ final class RefundRepository
     }
 
     /** @return array<string,mixed>|null */
-    public function findByIdempotencyKey(ApplicationContext $context, string $tenant, string $key): ?array
-    {
+    public function findByIdempotencyKey(
+        ApplicationContext $context,
+        string $tenant,
+        string $key,
+        bool $forUpdate = false
+    ): ?array {
+        if ($forUpdate && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)) {
+            // A locking (current) read: on MySQL REPEATABLE READ a plain read may not see
+            // a row committed after the transaction's snapshot.
+            return db($context)->table('commerce_refunds')->executeRawFirst(
+                'SELECT * FROM commerce_refunds WHERE tenant_uuid = ? AND idempotency_key = ? FOR UPDATE',
+                [$tenant, $key]
+            );
+        }
+
         return db($context)->table('commerce_refunds')
             ->where('tenant_uuid', '=', $tenant)
             ->where('idempotency_key', '=', $key)
