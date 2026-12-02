@@ -7,6 +7,9 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Console;
 use Glueful\Extensions\Commerce\Console\DiagnoseCommand;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
 
 final class DiagnoseCommandTest extends CommerceTestCase
@@ -79,7 +82,48 @@ final class DiagnoseCommandTest extends CommerceTestCase
         $tester = new CommandTester($this->command());
         $tester->execute([]);
 
-        self::assertStringContainsString('... and 2 more', $tester->getDisplay());
+        $lines = explode("\n", $tester->getDisplay());
+        $listed = array_filter($lines, static fn (string $l): bool => str_contains($l, 'location=diagghost001'));
+        self::assertCount(50, $listed);
+        $markers = array_values(array_filter($lines, static fn (string $l): bool => str_contains($l, 'more')));
+        self::assertSame(['  ... and 2 more'], array_map('rtrim', $markers));
+    }
+
+    public function testFindingValuesAreEscapedForTheConsoleFormatter(): void
+    {
+        $this->connection->table('commerce_stock_levels')->insert([
+            'uuid' => 'diagesc00001', 'tenant_uuid' => '', 'variant_uuid' => 'escvariant01',
+            'location_uuid' => 'bad<info>loc', 'quantity' => 4,
+        ]);
+
+        $output = new BufferedOutput(OutputInterface::VERBOSITY_NORMAL, true);
+        $input = new ArrayInput([]);
+        $command = $this->command();
+        $command->run($input, $output);
+
+        $raw = $output->fetch();
+        // Decorated output: an unescaped tag would be consumed as a style; escaped it prints literally.
+        self::assertStringContainsString('location=bad<info>loc quantity=4', $raw);
+    }
+
+    public function testStrictExitsFailureWhenThereAreFindings(): void
+    {
+        $this->connection->table('commerce_stock_levels')->insert([
+            'uuid' => 'diagstrict001', 'tenant_uuid' => '', 'variant_uuid' => 'strictvar001',
+            'location_uuid' => 'diagghost001', 'quantity' => 1,
+        ]);
+
+        $tester = new CommandTester($this->command());
+
+        self::assertSame(Command::FAILURE, $tester->execute(['--strict' => true]));
+        self::assertSame(Command::SUCCESS, $tester->execute([]));
+    }
+
+    public function testStrictExitsSuccessWhenClean(): void
+    {
+        $tester = new CommandTester($this->command());
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['--strict' => true]));
     }
 
     private function command(): DiagnoseCommand

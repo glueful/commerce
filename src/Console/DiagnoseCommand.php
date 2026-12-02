@@ -7,13 +7,25 @@ namespace Glueful\Extensions\Commerce\Console;
 use Glueful\Console\BaseCommand;
 use Glueful\Extensions\Commerce\Support\DiagnosticsReport;
 use Symfony\Component\Console\Attribute\AsCommand;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 
 #[AsCommand(name: 'commerce:diagnose', description: 'Diagnose Commerce extension bindings and database state')]
 final class DiagnoseCommand extends BaseCommand
 {
     private const MAX_FINDINGS = 50;
+
+    protected function configure(): void
+    {
+        $this->addOption(
+            'strict',
+            null,
+            InputOption::VALUE_NONE,
+            'Exit with status 1 when any finding is reported'
+        );
+    }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
@@ -55,7 +67,7 @@ final class DiagnoseCommand extends BaseCommand
             $this->line('OK: no stock location integrity problems found.');
         }
 
-        return self::SUCCESS;
+        return ($input->getOption('strict') && !$clean) ? self::FAILURE : self::SUCCESS;
     }
 
     /** @param array<string,mixed>|string $finding */
@@ -66,17 +78,18 @@ final class DiagnoseCommand extends BaseCommand
         }
 
         $where = 'tenant=' . $this->tenant((string) $finding['tenant_uuid'])
-            . ' variant=' . $finding['variant_uuid'];
+            . ' variant=' . OutputFormatter::escape((string) $finding['variant_uuid']);
 
         if ($key === 'level_drift') {
             return "{$where} total={$finding['total']} levels_sum={$finding['levels_sum']}";
         }
 
-        return "{$where} location={$finding['location_uuid']} quantity={$finding['quantity']}";
+        return "{$where} location=" . OutputFormatter::escape((string) $finding['location_uuid'])
+            . " quantity={$finding['quantity']}";
     }
 
     private function tenant(string $uuid): string
     {
-        return $uuid === '' ? '(sentinel)' : $uuid;
+        return $uuid === '' ? '(sentinel)' : OutputFormatter::escape($uuid);
     }
 }
