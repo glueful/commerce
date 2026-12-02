@@ -18,6 +18,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Validation\ValidationException;
 
@@ -328,6 +329,71 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'two movements per line'
             );
             self::assertSame(4, $this->movementRowCount($tenant));
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * A22: claimOrReplay() called STANDALONE (no caller transaction) loses the
+     * same insert race. Its duplicate is undone at an inner savepoint and the
+     * locking re-read runs inside its own outer scope, so the standalone
+     * transaction commits normally: nothing is logged as "Transaction failed"
+     * and the winner is resolved (same request: a replay of the child's row).
+     */
+    public function testStandaloneClaimOrReplayLosingTheInsertRaceIsNotLogged(): void
+    {
+        $tenant = 'slrcclaimsta';
+        $this->bootLane($tenant);
+        $log = TransactionLogSpy::attach($this->server);
+
+        try {
+            $this->seedTracked($tenant, self::A, 10);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            $lines = [['variant_uuid' => self::A, 'quantity' => 2]];
+
+            $handle = $this->launch('hold_transfer', [
+                'tenant' => $tenant,
+                'from' => $main,
+                'to' => $wh1,
+                'lines' => $lines,
+                'key' => 'race-claim-standalone',
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+            $log->records = [];
+
+            // The hash transfer() computes for the same request, so the winner is a replay.
+            $hash = hash(
+                'sha256',
+                json_encode(['from' => $main, 'to' => $wh1, 'lines' => $lines], JSON_THROW_ON_ERROR)
+            );
+            $parentStart = microtime(true);
+            $claim = (new StockTransferRepository())->claimOrReplay(
+                $this->serverContext,
+                $tenant,
+                'race-claim-standalone',
+                $hash,
+                [
+                    'uuid' => 'slrcclaimmin',
+                    'from_location_uuid' => $main,
+                    'to_location_uuid' => $wh1,
+                    'lines' => $lines,
+                    'reference' => null,
+                ]
+            );
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertSame('replay', $claim['state']);
+            self::assertSame($child['transferUuid'], $claim['transfer']['uuid']);
+            self::assertSame([], $log->errors(), 'nothing logged at error level');
+            self::assertSame(0, $this->server->getTransactionManager()->getLevel());
+            self::assertSame(1, $this->transferRowCount($tenant));
         } finally {
             $this->tearDownLane($tenant);
         }

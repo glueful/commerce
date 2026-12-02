@@ -50,34 +50,53 @@ final class StockTransferRepository
             return $this->resolve($existing, $requestHash);
         }
 
-        try {
-            StockWriteScope::run($context, function () use (
-                $context,
-                $tenant,
-                $idempotencyKey,
-                $requestHash,
-                $row
-            ): void {
-                db($context)->table(self::TABLE)->insert([
-                    'uuid' => $row['uuid'],
-                    'tenant_uuid' => $tenant,
-                    'idempotency_key' => $idempotencyKey,
-                    'request_hash' => $requestHash,
-                    'from_location_uuid' => $row['from_location_uuid'],
-                    'to_location_uuid' => $row['to_location_uuid'],
-                    'lines' => json_encode($row['lines'], JSON_THROW_ON_ERROR),
-                    'reference' => $row['reference'],
-                ]);
-            });
-        } catch (ConstraintViolationException $e) {
-            // A concurrent claim for this (tenant, key) won the race. The savepoint is
-            // already rolled back; re-read the winner with a locking read.
-            $winner = $this->findByKey($context, $tenant, $idempotencyKey, true);
-            if ($winner === null) {
-                throw $e;
+        // Outer scope around an inner, savepoint-guarded insert (the A13 shape): a
+        // duplicate is undone at the inner savepoint and the locking re-read runs inside
+        // the outer scope, so a standalone call commits normally (no "Transaction
+        // failed" log, the re-read inside a transaction) and a nested one leaves the
+        // caller's transaction usable.
+        /** @var array{state: 'fresh'|'replay'|'mismatch', transfer: array<string,mixed>}|null $raced */
+        $raced = StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $idempotencyKey,
+            $requestHash,
+            $row
+        ): ?array {
+            try {
+                StockWriteScope::run($context, function () use (
+                    $context,
+                    $tenant,
+                    $idempotencyKey,
+                    $requestHash,
+                    $row
+                ): void {
+                    db($context)->table(self::TABLE)->insert([
+                        'uuid' => $row['uuid'],
+                        'tenant_uuid' => $tenant,
+                        'idempotency_key' => $idempotencyKey,
+                        'request_hash' => $requestHash,
+                        'from_location_uuid' => $row['from_location_uuid'],
+                        'to_location_uuid' => $row['to_location_uuid'],
+                        'lines' => json_encode($row['lines'], JSON_THROW_ON_ERROR),
+                        'reference' => $row['reference'],
+                    ]);
+                });
+            } catch (ConstraintViolationException $e) {
+                // A concurrent claim for this (tenant, key) won the race. The inner
+                // savepoint is already rolled back; re-read the winner with a locking read.
+                $winner = $this->findByKey($context, $tenant, $idempotencyKey, true);
+                if ($winner === null) {
+                    throw $e;
+                }
+
+                return $this->resolve($winner, $requestHash);
             }
 
-            return $this->resolve($winner, $requestHash);
+            return null;
+        });
+        if ($raced !== null) {
+            return $raced;
         }
 
         $fresh = $this->findByKey($context, $tenant, $idempotencyKey, false);
