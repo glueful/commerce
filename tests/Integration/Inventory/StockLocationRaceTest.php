@@ -1310,6 +1310,43 @@ final class StockLocationRaceTest extends CommerceTestCase
         }
     }
 
+    /**
+     * A29: ensureRow()'s quantity-0 level row for a new tracked variant goes to
+     * the default read with the shared lock, like any receipt with no location.
+     * Child M runs makeDefault(WH1) and holds it uncommitted; the parent's
+     * ensureRow() then waits for M and creates the row at WH1. Before A29 its
+     * plain read returned MAIN at once (MVCC: M had not committed) and the row
+     * was created at the default M was replacing.
+     */
+    public function testEnsureRowCreatesTheEmptyLevelAtTheDefaultAnInFlightChangeCommits(): void
+    {
+        $tenant = 'slrcensurerw';
+        $this->bootLane($tenant);
+
+        try {
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+
+            $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 1500]);
+            usleep(self::HEAD_START_US);
+            $this->stock->ensureRow($this->serverContext, $tenant, 'slrcensureY1', true);
+            $parentEnd = microtime(true);
+
+            $changed = $this->collect($changer);
+            self::assertTrue($changed['ok'] ?? false, 'default change: ' . json_encode($changed));
+            self::assertLessThan($parentEnd, (float) $changed['heldAt'], 'M held the change before the parent ran');
+            self::assertGreaterThanOrEqual(
+                (float) $changed['releasedAt'],
+                $parentEnd,
+                'the parent waited for M to commit'
+            );
+            self::assertSame([$wh1 => 0], $this->levelsOf($tenant, 'slrcensureY1'), 'not at the replaced MAIN');
+            self::assertNotSame($main, $wh1);
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
     /** @return array<string,array{string}> */
     public static function nullLocationAdoptingWrites(): array
     {

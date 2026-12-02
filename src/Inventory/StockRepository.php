@@ -81,7 +81,9 @@ final class StockRepository
 
     /**
      * Creates the variant's stock row and, for a tracked variant, its
-     * default-location level row (quantity 0) so it never needs adoption.
+     * default-location level row (quantity 0) so it never needs adoption. The
+     * default is resolved as for a receipt with no location (shared lock,
+     * checked active; A29).
      * An idempotent duplicate (row already present) gets no level row here:
      * a pre-existing unlevelled balance is left to adoption, which carries the
      * total over; an empty level would hide it.
@@ -112,7 +114,21 @@ final class StockRepository
         }
 
         if ($tracked) {
-            $this->createLevel($context, $tenant, $variantUuid, $this->locations->defaultFor($context, $tenant), 0);
+            // Like any receipt with no location (R20, A29): the default is read with the
+            // shared lock and held to commit, so a concurrent makeDefault cannot leave the
+            // new variant's level row at the default it is replacing (and on MySQL
+            // REPEATABLE READ the read is current, never an older snapshot's default).
+            StockWriteScope::run($context, function () use ($context, $tenant, $variantUuid): void {
+                $this->createLevel(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    StockWriteScope::refuseInvalid(
+                        fn (): string => $this->locations->resolveReceipt($context, $tenant, null)
+                    ),
+                    0
+                );
+            });
         }
     }
 
