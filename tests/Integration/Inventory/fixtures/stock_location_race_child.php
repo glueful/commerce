@@ -39,6 +39,8 @@
  *    whole transfer (spec §7.0, §7.6). Waits `args.startDelayMs` first.
  *    result: {"transferUuid": "...", "replayed": bool}
  *
+ * Every action waits `args.startDelayMs` (default 0) before it starts.
+ *
  * Every action reports `attempts` (how many times the outermost frame ran the
  * work; > 1 means a retryable failure was replayed) and microtime(true)
  * timestamps on the shared host clock: `startedAt` (before the work),
@@ -236,6 +238,7 @@ try {
             'committedAt' => $committedAt,
         ];
     } else {
+        usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
         $attempts = 0;
         $timings = [];
         $startedAt = microtime(true);

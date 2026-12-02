@@ -201,7 +201,8 @@ then fails.
 `StockLocationResolver::defaultFor(tenant)` returns the default location uuid, creating it
 lazily (name "Main", code `MAIN`, kind `store`) if the tenant has none — insert relying on the
 `(tenant_uuid, default_marker)` unique, duplicate handled per §7.0. Called from `ensureRow` and
-from every write that resolves `null`. Per-request memoization only (the default can change
+from every claim that resolves `null`; receipts, `null`-location adjustments and adoption use
+`freshDefaultFor`, the same lookup with a shared row lock (§7.3, §7.6). Per-request memoization only (the default can change
 between requests); inside adoption (§7.3) it is always re-resolved under the lock.
 
 `ensureRow` creates the default-location level row (quantity 0) for a tracked variant in the
@@ -227,16 +228,20 @@ Initialization protocol:
    REPEATABLE READ, holding the total-row lock does not refresh the transaction's read
    snapshot, so a plain `SELECT` here could miss a level row another adopter just committed and
    insert a second opening balance. If one now exists → another writer adopted; skip.
-4. Still none: resolve the default location (fresh, not memoized), insert one level row there
-   with quantity = the locked total, then continue with the write.
-5. (1.15.0, MySQL lane) Before inserting, check that a plain read in this transaction sees the
-   same default. Callers resolve a `null` location with a plain read; under MySQL REPEATABLE
-   READ that is the transaction's first snapshot, which can predate a committed `makeDefault`,
-   so the opening balance would land at the current default and the caller's own write at the
-   replaced one (a sale of an unadopted variant then fails although the default holds stock).
-   On a mismatch adoption throws a retryable serialization failure before writing anything,
-   and the outermost transaction replays on a fresh snapshot (§7.0). Never triggers on
-   PostgreSQL READ COMMITTED.
+4. Still none: insert one level row at the default with quantity = the locked total, then
+   continue with the write. The default is the one the caller already resolved under the
+   shared lock when the caller writes there (1.15.0, R20/L1: a `null`-location receipt or
+   adjustment, a restock falling back to the default), so the opening balance and the write
+   land at the same location by construction; otherwise adoption reads the default itself with
+   the shared lock (fresh, not memoized). A `null`-location claim resolves its location only
+   after adoption, from the default adoption used.
+5. (1.15.0) No write resolves a `null` location by a plain read and then adopts: that was the
+   split this replaces. Before it, a `null` write read the default plainly, then adoption read
+   it again with the lock; a `makeDefault` committing in between put the opening balance at the
+   new default and the write at the old one on PostgreSQL READ COMMITTED (a split receipt, a
+   refused negative adjustment), and under MySQL REPEATABLE READ the plain read could be the
+   snapshot's default, which an interim fix detected and replayed. With step 4 neither can
+   happen on any engine, and nothing is replayed for it.
 
 This takes the total-row lock **before** a level row, the reverse of §7.6's normal order; it
 cannot deadlock against a normal writer because an un-adopted variant has no level rows for
@@ -301,9 +306,17 @@ production assertions must not change.
   the archive waits for an in-flight receipt and then sees its stock (archive refused, stock
   received), or the receipt waits for an in-flight archive and then reads the row archived
   (archived, receipt refused). Stock never lands on an archived location through these paths.
-  Shared locks never block each other, so receipts at one location do not serialize. Claims
-  (sales, decrements, transfer-out) take no location lock, and a `null` location resolves to the
-  default by a plain read (the default cannot be archived).
+  Shared locks never block each other, so receipts at one location do not serialize. A receipt
+  with no location (and a restock that falls back to the default, and a `null`-location
+  adjustment of either sign) reads the **default** row with the same shared lock and checks it is
+  active under it (R20): `makeDefault` needs that row `FOR UPDATE`, so it waits for the receipt,
+  and the old default can only be archived after the default has moved, i.e. after the receipt
+  committed, when archive's check sees its stock. The read is a current read, so under MySQL
+  REPEATABLE READ a receipt never lands at a default replaced after its snapshot. Claims (sales,
+  decrements, transfer-out) take no location lock. A `null`-location claim of a variant that
+  already has levels resolves the default by a plain read: under MySQL REPEATABLE READ that can
+  be the snapshot's previous default, a legitimate serialization of the sale before the default
+  change, and claims at an archived location are allowed (R6).
 - Lock order: a receipt's location row (shared) before any level row, level row(s) before the
   total row (adoption excepted, §7.3). Location lifecycle operations (`archive`, `unarchive`,
   `update`) lock one location row and never wait on a stock or level row afterwards; `makeDefault`

@@ -1139,6 +1139,165 @@ final class StockLocationRaceTest extends CommerceTestCase
         }
     }
 
+    /**
+     * L1 / R20: a `null`-location write that adopts must place the opening
+     * balance and its own write at the SAME default. Schedule (the parent is
+     * the writer W, variant X legacy stock 5, no level rows):
+     * 1. child H holds X's stock row (`lock_stock`);
+     * 2. W starts: it resolves its `null` location, then adoption waits on H
+     *    for X's stock row;
+     * 3. child M runs makeDefault(WH1) while W waits;
+     * 4. H commits and W goes on.
+     * Before R20, W read the default plainly in step 2 (MAIN), so M committed
+     * at once and adoption's own share-locked read then found WH1: on
+     * PostgreSQL READ COMMITTED the opening balance landed at WH1 and the write
+     * at MAIN (a split receipt; a refused negative adjust). With R20 W holds
+     * the default MAIN with the shared lock from step 2, M waits for W, and the
+     * balance and the write both land at MAIN. (On MySQL the old code replayed
+     * instead of splitting; the outcome asserted here holds on every engine.)
+     *
+     * @dataProvider nullLocationAdoptingWrites
+     */
+    public function testNullLocationWriteThatAdoptsNeverSplitsFromItsOpeningBalance(string $write): void
+    {
+        $tenant = 'slrcnullsplt';
+        $this->bootLane($tenant);
+
+        try {
+            $x = 'slrcnullsplX';
+            $this->seedLegacyStock($tenant, $x, 5);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            $wh2 = $this->createLocation('WH2');
+            $this->locationService->archive($this->serverContext, $wh2);
+
+            $holder = $this->launch('hold_steps', [
+                'tenant' => $tenant,
+                'steps' => [['op' => 'lock_stock', 'variant' => $x]],
+                'sleepMs' => 1500,
+            ]);
+            usleep(self::HEAD_START_US);
+            $changer = $this->launch('change_default', [
+                'tenant' => $tenant,
+                'location' => $wh1,
+                'sleepMs' => 0,
+                'startDelayMs' => 400,
+            ]);
+
+            $result = match ($write) {
+                'increment' => $this->stock->increment($this->serverContext, $tenant, $x, 1),
+                'adjust up' => $this->inventory->adjustAt($this->serverContext, $x, 1),
+                'adjust down' => $this->inventory->adjustAt($this->serverContext, $x, -1),
+                'restock fallback' => $this->stock->restock(
+                    $this->serverContext,
+                    $tenant,
+                    $x,
+                    1,
+                    $wh2,
+                    'cancel',
+                    'slrcnullref1'
+                ),
+            };
+            $parentEnd = microtime(true);
+
+            $held = $this->collect($holder);
+            $changed = $this->collect($changer);
+            self::assertTrue($held['ok'] ?? false, 'holder: ' . json_encode($held));
+            self::assertTrue($changed['ok'] ?? false, 'default change: ' . json_encode($changed));
+            self::assertLessThan($changed['startedAt'], $held['heldAt'], 'H held X before M began');
+            self::assertLessThan(
+                (float) $held['releasedAt'],
+                (float) $changed['startedAt'],
+                'M began while W was still waiting on H'
+            );
+            $expected = $write === 'adjust down' ? 4 : 6;
+            self::assertSame(
+                [$main => $expected],
+                $this->levelsOf($tenant, $x),
+                'the opening balance and the write landed together at MAIN, the default W locked'
+            );
+            self::assertSame($expected, $this->total($tenant, $x));
+            self::assertSame($wh1, $this->main($tenant), 'the default moved afterwards');
+            self::assertGreaterThanOrEqual(
+                $parentEnd,
+                (float) $changed['heldAt'],
+                'M\'s makeDefault waited for W, which held the default with the shared lock'
+            );
+            if ($write === 'adjust down') {
+                self::assertSame(['quantity' => 4, 'location_quantity' => 4, 'location_uuid' => $main], $result);
+            }
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /** @return array<string,array{string}> */
+    public static function nullLocationAdoptingWrites(): array
+    {
+        return [
+            'increment' => ['increment'],
+            'adjust up' => ['adjust up'],
+            'adjust down' => ['adjust down'],
+            'restock fallback' => ['restock fallback'],
+        ];
+    }
+
+    /**
+     * A16 (R20): a receipt with no location holds the default MAIN with the
+     * shared lock until it commits. The parent then moves the default to WH1
+     * (makeDefault waits for the receipt) and archives MAIN, which by then
+     * holds the receipt's units and is refused. Before R20 the receipt read
+     * the default plainly and held no lock on it: makeDefault committed at
+     * once and archive's SUM missed the uncommitted units, so they landed on
+     * an archived location. Outcome either way: never stock on an archived
+     * location.
+     */
+    public function testNullLocationReceiptBlocksMovingAndArchivingTheDefaultUnderIt(): void
+    {
+        $tenant = 'slrcnullarch';
+        $this->bootLane($tenant);
+
+        try {
+            $this->stock->ensureRow($this->serverContext, $tenant, self::A, true);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            self::assertSame([$main => 0], $this->levelsOf($tenant, self::A), 'levelled, MAIN empty');
+
+            $handle = $this->launch('hold_increment', [
+                'tenant' => $tenant,
+                'variant' => self::A,
+                'quantity' => 2,
+                'location' => null,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $this->locationService->makeDefault($this->serverContext, $wh1);
+            $parentEnd = microtime(true);
+            $refusal = null;
+            try {
+                $this->locationService->archive($this->serverContext, $main);
+            } catch (StockLocationConflictException $e) {
+                $refusal = $e;
+            }
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertNoStockOnArchived($tenant, $main);
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertNotNull($refusal, 'MAIN held the receipt\'s units by the time it could be archived');
+            self::assertSame('A location holding stock cannot be archived.', $refusal->getMessage());
+            self::assertSame('active', $this->locationStatus($tenant, $main));
+            self::assertSame(2, $this->levelAt($tenant, self::A, $main));
+            self::assertSame($wh1, $this->main($tenant));
+            $this->assertLevelsSumToTotal($tenant, self::A);
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
     // --- lane plumbing -----------------------------------------------------
 
     private function bootLane(string $tenant): void

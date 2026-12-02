@@ -50,10 +50,10 @@ gained optional trailing location parameters.
 - **Restock follows the claim**: a refund, cancel or expiry restock returns stock to the location the line
   claimed from, or to the default location if that location has since been archived.
 - **Archived locations** reject claims, adjustments, restocks and incoming transfers, but can be
-  drained by transferring stock out. Archiving no longer races a concurrent receipt: a receipt at
-  an explicit location holds that location row with a shared lock until it commits, and archive
-  locks the row before checking it holds no stock, so stock never lands on an archived location
-  (one of the two is refused).
+  drained by transferring stock out. Archiving no longer races a concurrent receipt: a receipt
+  holds its location row (the default's, when it names none) with a shared lock until it commits,
+  and archive locks the row before checking it holds no stock, so stock never lands on an archived
+  location (one of the two is refused).
 - **Location references in request bodies** (`stock.adjust` `location_uuid`, `stock.transfer`
   `from`/`to`, draft-order `stock_location_uuid`): an unknown or another tenant's location, like an
   archived one, is a 422 field error on that field (`Unknown stock location.`). Path lookups
@@ -98,12 +98,14 @@ gained optional trailing location parameters.
   total. Per-location storefront allocation is not part of this release.
 - Restricted `AdminMountProfile` mounts use explicit allowlists, so the new route keys stay
   unmounted until a host adds them.
-- MySQL REPEATABLE READ: a write to the default location (`null`) resolves the default from the
-  transaction's snapshot. If the default changed after that snapshot and the variant still needs
-  adopting, the adoption throws a retryable serialization failure and the outermost transaction
-  replays the operation, so the opening balance and the write land at the same location. Two first
-  adoptions whose level rows fall in the same index gap can deadlock on InnoDB gap locks; the victim
-  is replayed the same way. Proven by the MySQL test lane (5.7 and 8.0).
+- A receipt, restock or adjustment with no location reads the default location with a shared row
+  lock held to commit, on every engine. So a concurrent default change waits for it, the old
+  default cannot be archived under it, a legacy variant's opening balance and the write always land
+  at the same location (PostgreSQL could split them when the default changed mid-write), and under
+  MySQL REPEATABLE READ the receipt lands at the current default, never at one replaced after its
+  snapshot. A sale with no location keeps the plain read: under MySQL REPEATABLE READ it may sell
+  from the previous default, which is allowed (a sale ordered before the default change). Proven
+  by the PostgreSQL and MySQL (5.7 and 8.0) test lanes.
 
 ## [1.14.0] - 2026-10-08 — Product list queries
 

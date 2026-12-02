@@ -31,55 +31,45 @@ final class StockLocationResolver
      */
     public function defaultFor(ApplicationContext $context, string $tenant): string
     {
-        return $this->resolveDefault($context, $tenant, false);
+        return (string) $this->resolveDefault($context, $tenant, false)['uuid'];
     }
 
     /**
-     * The default as adoption must see it (spec §7.3 step 4), for
-     * {@see StockRepository::adopt()} only. Unlike {@see self::defaultFor()} it
-     * reads the default row with a SHARED lock (` FOR SHARE` on pgsql,
+     * The default as a write that adopts or receives at it must see it (spec
+     * §7.3 step 4, §7.6; ruling R20): adoption, a `null`-location receipt
+     * ({@see self::resolveReceipt()}), a restock that falls back to the default,
+     * and a `null`-location adjustment. Unlike {@see self::defaultFor()} it reads
+     * the default row with a SHARED lock (` FOR SHARE` on pgsql,
      * ` LOCK IN SHARE MODE` on mysql; see StockLocationRepository::LOCK_SHARE):
      * - a current read: on MySQL REPEATABLE READ a plain read would return the
      *   transaction's first snapshot, i.e. possibly a default a committed
-     *   makeDefault already replaced;
+     *   makeDefault already replaced; on PostgreSQL READ COMMITTED a plain read
+     *   is fresh but protects nothing after it;
      * - held to commit, so a concurrent makeDefault (which takes the default row
-     *   `FOR UPDATE`) waits for in-flight adopters and the opening balance can
-     *   never land at a default that is being replaced;
-     * - shared, so adopters of different variants do not block one another
-     *   (adopters of the same variant already serialize on its total row).
+     *   `FOR UPDATE`) waits for the writer and the default cannot move, nor be
+     *   archived, while the writer is in flight: a second share-locked read in
+     *   the same transaction returns the same row;
+     * - shared, so writers at the default do not block one another (adopters of
+     *   the same variant already serialize on its total row).
      * Falls back to the same lazy creation. Still no memo.
      */
     public function freshDefaultFor(ApplicationContext $context, string $tenant): string
     {
-        return $this->resolveDefault($context, $tenant, true);
+        return (string) $this->resolveDefault($context, $tenant, true)['uuid'];
     }
 
     /**
-     * Whether a PLAIN read in the current transaction still sees `$default`
-     * (the current default, from {@see self::freshDefaultFor()}) as the
-     * default. False only under a snapshot isolation that keeps the
-     * transaction's first snapshot (MySQL REPEATABLE READ) after a makeDefault
-     * committed since: the caller's own plain {@see self::defaultFor()} would
-     * then resolve `null` to the replaced default. A snapshot that sees no
-     * default at all counts as current: `defaultFor()` then falls through to
-     * the lazy creation, whose duplicate path re-reads the current default with
-     * a locking read. On PostgreSQL READ COMMITTED every statement reads fresh,
-     * so this is always true there.
+     * The default location row (lazily created when the tenant has none).
+     *
+     * @return array<string,mixed>
      */
-    public function snapshotSeesDefault(ApplicationContext $context, string $tenant, string $default): bool
-    {
-        $seen = $this->locations->findDefault($context, $tenant);
-
-        return $seen === null || (string) $seen['uuid'] === $default;
-    }
-
-    private function resolveDefault(ApplicationContext $context, string $tenant, bool $shared): string
+    private function resolveDefault(ApplicationContext $context, string $tenant, bool $shared): array
     {
         $existing = $shared
             ? $this->locations->findDefaultForShare($context, $tenant)
             : $this->locations->findDefault($context, $tenant);
         if ($existing !== null) {
-            return (string) $existing['uuid'];
+            return $existing;
         }
 
         $uuid = Utils::generateNanoID();
@@ -89,25 +79,27 @@ final class StockLocationResolver
         // at the inner savepoint and the re-read runs inside the outer scope, so a
         // standalone call commits normally (no "Transaction failed" log) and a nested
         // one leaves the caller's transaction usable.
-        /** @var string */
-        return StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $shared): string {
+        $row = [
+            'uuid' => $uuid,
+            'tenant_uuid' => $tenant,
+            'name' => 'Main',
+            'code' => 'MAIN',
+            'kind' => 'store',
+            'status' => 'active',
+            'default_marker' => 1,
+            'revision' => 0,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+
+        /** @var array<string,mixed> */
+        return StockWriteScope::run($context, function () use ($context, $tenant, $row, $shared): array {
             try {
-                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now): void {
-                    $this->locations->insert($context, [
-                        'uuid' => $uuid,
-                        'tenant_uuid' => $tenant,
-                        'name' => 'Main',
-                        'code' => 'MAIN',
-                        'kind' => 'store',
-                        'status' => 'active',
-                        'default_marker' => 1,
-                        'revision' => 0,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ]);
+                StockWriteScope::run($context, function () use ($context, $row): void {
+                    $this->locations->insert($context, $row);
                 });
 
-                return $uuid;
+                return $row;
             } catch (ConstraintViolationException $violation) {
                 // Parent class on purpose: SQLite reports a duplicate as the bare
                 // constraint code (see DraftAttemptRepository). The inner savepoint is
@@ -120,7 +112,7 @@ final class StockLocationResolver
                     throw $violation;
                 }
 
-                return (string) $winner['uuid'];
+                return $winner;
             }
         });
     }
@@ -159,8 +151,12 @@ final class StockLocationResolver
      *   current read) and is refused;
      * - shared, so receipts at one location never block one another.
      * So stock never lands on an archived location. A `null` location resolves
-     * to the default by the plain {@see self::defaultFor()} read: the default
-     * cannot be archived while it is the default.
+     * to the default with the same shared lock ({@see self::freshDefaultFor()},
+     * ruling R20) and is checked active under it: a concurrent makeDefault
+     * waits for this receipt, so the default can neither move away from it nor
+     * then be archived (archive refuses the default) while the receipt is in
+     * flight, and on MySQL REPEATABLE READ the read is current, never an older
+     * snapshot's default.
      *
      * Call it inside the receipt's transaction (a {@see StockWriteScope::run()}),
      * so the lock lasts until the stock is written and committed.
@@ -178,7 +174,8 @@ final class StockLocationResolver
      * Restock target: a null, unknown or archived line location falls back to
      * the default. A restock is a receipt: an explicit line location is read
      * with the shared lock {@see self::resolveReceipt()} takes, so it cannot be
-     * archived under the restock; if it already is, the stock goes to the default.
+     * archived under the restock; if it already is, the stock goes to the
+     * default, which is read with that shared lock too ({@see self::freshDefaultFor()}).
      */
     public function restockDestination(ApplicationContext $context, string $tenant, ?string $lineLocationUuid): string
     {
@@ -189,7 +186,7 @@ final class StockLocationResolver
             }
         }
 
-        return $this->defaultFor($context, $tenant);
+        return $this->freshDefaultFor($context, $tenant);
     }
 
     /** Whether the location exists for the tenant, in any status (a plain read). */
@@ -206,7 +203,16 @@ final class StockLocationResolver
         bool $receipt,
     ): string {
         if ($locationUuid === null) {
-            return $this->defaultFor($context, $tenant);
+            if (!$receipt) {
+                return $this->defaultFor($context, $tenant);
+            }
+            $row = $this->resolveDefault($context, $tenant, true);
+            if (($row['status'] ?? '') !== 'active') {
+                // Unreachable while archive refuses the default; checked under the lock anyway.
+                throw ValidationException::forField($field, 'Location is archived.');
+            }
+
+            return (string) $row['uuid'];
         }
 
         $row = $receipt

@@ -6,10 +6,12 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
@@ -23,7 +25,8 @@ use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
  * - the shared-lock clause each engine is sent, and that it is a real shared
  *   row lock (A10);
  * - adoption under a transaction snapshot that predates a committed
- *   makeDefault (spec §7.3 step 4, M5).
+ *   makeDefault (spec §7.3 step 4, M5);
+ * - `null`-location receipts and claims under such a snapshot (A16, R20).
  */
 final class StockLocationServerLaneTest extends CommerceTestCase
 {
@@ -73,10 +76,9 @@ final class StockLocationServerLaneTest extends CommerceTestCase
                     [
                         'SELECT * FROM commerce_stock_locations WHERE tenant_uuid = ? AND uuid = ?' . $clause,
                         'SELECT * FROM commerce_stock_locations WHERE tenant_uuid = ? AND default_marker = ?' . $clause,
-                        'SELECT * FROM commerce_stock_locations WHERE tenant_uuid = ? AND default_marker = ?',
                     ],
                     $locationReads,
-                    'the receipt share-locks WH1, adoption share-locks the default, then compares its snapshot'
+                    'the receipt share-locks WH1, adoption share-locks the default; no plain location read'
                 );
 
                 foreach ([$wh1, $main] as $location) {
@@ -117,9 +119,8 @@ final class StockLocationServerLaneTest extends CommerceTestCase
      * never placed at MAIN, the default that was already replaced.
      *
      * The receipt is at an explicit location (WH2), so only adoption reads the
-     * default. On MySQL the attempt whose snapshot is stale is replayed (see
-     * {@see self::testNullLocationWriteUnderAStaleSnapshotLandsWhereAdoptionPutTheBalance()});
-     * the outcome is the same on both engines.
+     * default. Nothing is replayed on any engine: no write resolves the default
+     * by a plain read, so a stale snapshot is harmless here (L10: asserted).
      */
     public function testAdoptionPlacesTheOpeningBalanceAtTheCurrentDefaultUnderAStaleSnapshot(): void
     {
@@ -148,6 +149,7 @@ final class StockLocationServerLaneTest extends CommerceTestCase
                 $sawStaleDefault,
                 'a plain read inside the transaction: REPEATABLE READ keeps the snapshot, READ COMMITTED does not'
             );
+            self::assertSame(1, $attempts, 'one attempt on every engine: nothing to replay');
             $expected = [$wh1 => 6, $wh2 => 1];
             ksort($expected);
             self::assertSame(
@@ -164,14 +166,11 @@ final class StockLocationServerLaneTest extends CommerceTestCase
     /**
      * The same stale snapshot, with a write whose location is `null` (the
      * default): a sale of an unadopted variant. Adoption puts the opening
-     * balance at the CURRENT default (WH1, a current read), but the sale
-     * resolves `null` by a plain read, which on MySQL REPEATABLE READ returns
-     * the snapshot's default MAIN; the sale would then claim from MAIN, where
-     * nothing is, and fail although the tenant holds 5 units at its default.
-     * Adoption therefore refuses to run on a snapshot whose default is stale:
-     * it raises a retryable serialization failure, and the outermost
-     * transaction replays the whole operation with a fresh snapshot. On
-     * PostgreSQL the snapshot is never stale and nothing is replayed.
+     * balance at the CURRENT default (WH1, a current read). A plain read of
+     * the default would, on MySQL REPEATABLE READ, return the snapshot's MAIN,
+     * where nothing is, and the sale would fail although the tenant holds 5
+     * units at its default. The sale therefore claims at the location adoption
+     * returned, not at a second, plain resolution: one attempt, every engine.
      */
     public function testNullLocationWriteUnderAStaleSnapshotLandsWhereAdoptionPutTheBalance(): void
     {
@@ -193,9 +192,104 @@ final class StockLocationServerLaneTest extends CommerceTestCase
             });
 
             self::assertTrue($sold, 'the sale is claimed from the default that holds the stock');
-            self::assertSame(ServerLane::driver() === 'mysql' ? 2 : 1, $attempts, 'replayed only on a stale snapshot');
+            self::assertSame(1, $attempts, 'claimed where adoption put the balance; nothing replayed');
             self::assertSame([$wh1 => 3], $this->levelsOf($tenant, self::A));
             self::assertSame(3, $this->stock->quantity($this->serverContext, $tenant, self::A));
+        } finally {
+            $this->purgeStockTenant($this->server, $tenant);
+        }
+    }
+
+    /**
+     * A16 (R20) on a levelled variant: a receipt with no location under a
+     * snapshot that predates a committed makeDefault(WH1) lands at the NEW
+     * default. The default is read with the shared lock, a current read, so
+     * MySQL REPEATABLE READ cannot hand it the snapshot's MAIN (before R20 it
+     * did, on 5.7 and 8.0). PostgreSQL READ COMMITTED reads fresh either way.
+     * Covers increment, a positive adjustment and a restock falling back to the
+     * default (its line location archived).
+     *
+     * @dataProvider nullLocationReceipts
+     */
+    public function testNullLocationReceiptUnderAStaleSnapshotLandsAtTheNewDefault(string $receipt): void
+    {
+        $tenant = 'slsvstalercp';
+        $this->bootLane($tenant);
+
+        try {
+            $this->stock->ensureRow($this->serverContext, $tenant, self::A, true);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 3);
+            $main = $this->resolver->defaultFor($this->serverContext, $tenant);
+            $wh1 = $this->createLocation('WH1');
+            $wh2 = $this->createLocation('WH2');
+            $this->locationService->archive($this->serverContext, $wh2);
+            $inventory = new InventoryService(
+                $this->stock,
+                $this->tenantResolver($tenant),
+                locations: $this->resolver,
+                transfers: new StockTransferRepository(),
+            );
+
+            $attempts = 0;
+            $this->server->transaction(function () use ($tenant, $wh1, $wh2, $receipt, $inventory, &$attempts): void {
+                $attempts++;
+                $this->makeDefaultAfterTakingASnapshot($tenant, $wh1);
+
+                match ($receipt) {
+                    'increment' => $this->stock->increment($this->serverContext, $tenant, self::A, 2),
+                    'adjust' => $inventory->adjustAt($this->serverContext, self::A, 2),
+                    'restock' => $this->stock->restock($this->serverContext, $tenant, self::A, 2, $wh2, 'cancel', 'ref'),
+                };
+            });
+
+            self::assertSame(1, $attempts);
+            $expected = [$main => 3, $wh1 => 2];
+            ksort($expected);
+            self::assertSame($expected, $this->levelsOf($tenant, self::A), 'the receipt landed at the new default WH1');
+            self::assertSame(5, $this->stock->quantity($this->serverContext, $tenant, self::A));
+        } finally {
+            $this->purgeStockTenant($this->server, $tenant);
+        }
+    }
+
+    /** @return array<string,array{string}> */
+    public static function nullLocationReceipts(): array
+    {
+        return ['increment' => ['increment'], 'adjust' => ['adjust'], 'restock fallback' => ['restock']];
+    }
+
+    /**
+     * A16 (extended): a `null`-location CLAIM of a levelled variant keeps the
+     * plain read. On MySQL REPEATABLE READ, under a snapshot that predates a
+     * committed makeDefault(WH1), it sells from the previous default MAIN (a
+     * legitimate serialization of the sale before the default change, R6); on
+     * PostgreSQL READ COMMITTED it reads WH1, which holds nothing, and is short.
+     * Pinned so the documented engine difference cannot change unnoticed.
+     */
+    public function testNullLocationClaimOfALevelledVariantKeepsThePlainRead(): void
+    {
+        $tenant = 'slsvstaleclm';
+        $this->bootLane($tenant);
+
+        try {
+            $this->stock->ensureRow($this->serverContext, $tenant, self::A, true);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 3);
+            $main = $this->resolver->defaultFor($this->serverContext, $tenant);
+            $wh1 = $this->createLocation('WH1');
+
+            $sold = $this->server->transaction(function () use ($tenant, $wh1): bool {
+                $this->makeDefaultAfterTakingASnapshot($tenant, $wh1);
+
+                return $this->stock->decrement($this->serverContext, $tenant, self::A, 1);
+            });
+
+            if (ServerLane::driver() === 'mysql') {
+                self::assertTrue($sold, 'sold from the snapshot\'s default');
+                self::assertSame([$main => 2], $this->levelsOf($tenant, self::A));
+            } else {
+                self::assertFalse($sold, 'READ COMMITTED reads the new default, which holds nothing');
+                self::assertSame([$main => 3], $this->levelsOf($tenant, self::A));
+            }
         } finally {
             $this->purgeStockTenant($this->server, $tenant);
         }

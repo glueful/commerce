@@ -175,18 +175,36 @@ final class InventoryService
         ): array {
             // Resolved once and passed down. Stock arriving (delta > 0) is a receipt: an
             // explicit location is share-locked until commit so it cannot be archived
-            // under this adjustment (spec §7.6); a claim takes no location lock.
-            $location = StockWriteScope::refuseInvalid(fn (): string => $delta > 0
+            // under this adjustment (spec §7.6). A `null` location is the default read
+            // with that shared lock whatever the delta (R20), and a needed adoption puts
+            // the opening balance exactly there; a claim at an explicit location takes
+            // no location lock (R6).
+            $location = StockWriteScope::refuseInvalid(fn (): string => $delta > 0 || $locationUuid === null
                 ? $this->locations->resolveReceipt($context, $tenant, $locationUuid)
                 : $this->locations->resolveActive($context, $tenant, $locationUuid));
+            $lockedDefault = $locationUuid === null ? $location : null;
 
             if ($delta < 0) {
-                $ok = $this->stock->decrement($context, $tenant, $variantUuid, abs($delta), $location);
+                $ok = $this->stock->decrementAtResolvedLocation(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    abs($delta),
+                    $location,
+                    $lockedDefault
+                );
                 if (!$ok) {
                     StockWriteScope::refuse(ValidationException::forField('quantity', 'Stock cannot go below zero.'));
                 }
             } elseif ($delta > 0) {
-                $this->stock->incrementAtResolvedLocation($context, $tenant, $variantUuid, $delta, $location);
+                $this->stock->incrementAtResolvedLocation(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $delta,
+                    $location,
+                    $lockedDefault
+                );
             }
 
             $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference, $location);

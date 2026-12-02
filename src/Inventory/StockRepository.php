@@ -6,7 +6,6 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
-use Glueful\Database\Exceptions\SerializationFailureException;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
@@ -50,10 +49,15 @@ use Psr\Log\NullLogger;
  *   (see {@see self::adopt()}).
  * - Each multi-statement write runs in {@see StockWriteScope::run()}, so a
  *   refused write undoes its own partial work and retryable failures
- *   propagate to the outermost transaction. Lock order: a receipt at an
- *   explicit location first share-locks that location row (spec §7.6), then,
- *   within a variant, level row(s) before the total row (adoption is the one
- *   exception, see {@see self::adopt()}). Claims take no location lock.
+ *   propagate to the outermost transaction. Lock order: a receipt first
+ *   share-locks its location row, the default's for a `null` location
+ *   (spec §7.6, R20), then, within a variant, level row(s) before the total
+ *   row (adoption is the one exception, see {@see self::adopt()}).
+ * - Claims take no location lock. A `null`-location claim of an already
+ *   levelled variant resolves the default by a plain read, which on MySQL
+ *   REPEATABLE READ may be the transaction snapshot's (previous) default: a
+ *   sale serialized before the default change, allowed even if that location
+ *   is archived since (R6). See {@see self::decrement()}.
  */
 final class StockRepository
 {
@@ -114,6 +118,16 @@ final class StockRepository
      * covers it but the total does not (drift: `commerce.stock.drift` is
      * logged); either way nothing is written. An untracked or missing stock
      * row is `false` at once, with no locking read.
+     *
+     * A `null` location is a claim at the default (spec §7.6, R6, A16): when
+     * the variant needs adopting it is the default adoption share-locked and
+     * put the opening balance at; otherwise it is resolved by a PLAIN read and
+     * no location lock is taken. On MySQL REPEATABLE READ that plain read can
+     * answer from a snapshot older than a committed makeDefault, so the sale
+     * comes from the previous default: a legitimate serialization of the sale
+     * before the default change, and claims at an archived location are
+     * allowed (R6). Receipts never use the plain read
+     * ({@see StockLocationResolver::resolveReceipt()}).
      */
     public function decrement(
         ApplicationContext $context,
@@ -121,6 +135,38 @@ final class StockRepository
         string $variantUuid,
         int $quantity,
         ?string $locationUuid = null
+    ): bool {
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $locationUuid, null);
+    }
+
+    /**
+     * {@see self::decrement()} at a location the caller has ALREADY resolved
+     * inside the same open transaction. `$lockedDefault`: that location is the
+     * tenant default and the caller holds it with the shared lock
+     * ({@see StockLocationResolver::freshDefaultFor()}); a needed adoption then
+     * places the opening balance exactly there instead of resolving the default
+     * again. For {@see InventoryService::adjustAt()}.
+     *
+     * @internal
+     */
+    public function decrementAtResolvedLocation(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $resolvedLocationUuid,
+        ?string $lockedDefault = null
+    ): bool {
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, $lockedDefault);
+    }
+
+    private function claim(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $locationUuid,
+        ?string $lockedDefault
     ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
@@ -140,10 +186,12 @@ final class StockRepository
             $tenant,
             $variantUuid,
             $quantity,
-            $locationUuid
+            $locationUuid,
+            $lockedDefault
         ): bool {
-            $this->adopt($context, $tenant, $variantUuid);
-            $location = $locationUuid ?? $this->locations->defaultFor($context, $tenant);
+            // A `null` location claims where adoption (if it ran) put the opening balance.
+            $adoptedAt = $this->adopt($context, $tenant, $variantUuid, $lockedDefault);
+            $location = $locationUuid ?? $adoptedAt ?? $this->locations->defaultFor($context, $tenant);
 
             if ($this->takeFromLevel($context, $tenant, $variantUuid, $location, $quantity) === 0) {
                 StockWriteScope::abort(false);
@@ -207,8 +255,9 @@ SQL,
      * {@see self::increment()} at a location the caller has ALREADY resolved
      * with {@see StockLocationResolver::resolveReceipt()} inside the same open
      * transaction, so it is active and share-locked until commit; it is not
-     * resolved again. For {@see InventoryService::adjustAt()}, which needs the
-     * resolved location itself.
+     * resolved again. `$lockedDefault`: as for
+     * {@see self::decrementAtResolvedLocation()}. For
+     * {@see InventoryService::adjustAt()}, which needs the resolved location itself.
      *
      * @internal
      */
@@ -217,9 +266,10 @@ SQL,
         string $tenant,
         string $variantUuid,
         int $quantity,
-        string $resolvedLocationUuid
+        string $resolvedLocationUuid,
+        ?string $lockedDefault = null
     ): void {
-        $this->add($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, false, true);
+        $this->add($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, false, true, $lockedDefault);
     }
 
     /**
@@ -568,10 +618,23 @@ SQL,
                 $referenceUuid,
                 $checked
             ): bool {
-                // Resolved (and an explicit line location share-locked) once, here.
+                // Resolved once, here, share-locked (the line location, or the default it
+                // falls back to). When it fell back, the default is passed down so a needed
+                // adoption places the opening balance exactly there.
                 $destination = $this->locations->restockDestination($context, $tenant, $lineLocationUuid);
+                $lockedDefault = $destination === $lineLocationUuid ? null : $destination;
 
-                if (!$this->add($context, $tenant, $variantUuid, $quantity, $destination, $checked, true) && $checked) {
+                $added = $this->add(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $quantity,
+                    $destination,
+                    $checked,
+                    true,
+                    $lockedDefault
+                );
+                if (!$added && $checked) {
                     return false;
                 }
 
@@ -674,6 +737,8 @@ SQL,
      * Shared body of {@see self::increment()} / {@see self::incrementChecked()}.
      * `$resolved`: `$locationUuid` was already resolved with a receipt check in
      * this transaction (restock, adjustAt) and is not resolved again.
+     * `$lockedDefault`: the caller resolved the default under the shared lock
+     * and `$locationUuid` is it (see {@see self::adopt()}).
      */
     private function add(
         ApplicationContext $context,
@@ -682,7 +747,8 @@ SQL,
         int $quantity,
         ?string $locationUuid,
         bool $checked,
-        bool $resolved
+        bool $resolved,
+        ?string $lockedDefault = null
     ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
@@ -695,16 +761,21 @@ SQL,
             $quantity,
             $locationUuid,
             $checked,
-            $resolved
+            $resolved,
+            $lockedDefault
         ): bool {
             if ($resolved && $locationUuid !== null) {
                 $location = $locationUuid;
             } else {
-                // A receipt: an explicit location is share-locked until commit (§7.6). A
-                // refusal is thrown by run() after the undo, never inside the transaction.
+                // A receipt: the location (the default for `null`) is share-locked until
+                // commit (§7.6, R20). A refusal is thrown by run() after the undo, never
+                // inside the transaction.
                 $location = StockWriteScope::refuseInvalid(
                     fn (): string => $this->locations->resolveReceipt($context, $tenant, $locationUuid)
                 );
+                if ($locationUuid === null) {
+                    $lockedDefault = $location;
+                }
             }
 
             $tracked = $this->trackedState($context, $tenant, $variantUuid);
@@ -725,7 +796,7 @@ SQL,
                 return $changed;
             }
 
-            $this->adopt($context, $tenant, $variantUuid);
+            $this->adopt($context, $tenant, $variantUuid, $lockedDefault);
             $this->addToLevel($context, $tenant, $variantUuid, $location, $quantity);
 
             if ($this->addToTotal($context, $tenant, $variantUuid, $quantity, $checked) === 0) {
@@ -906,35 +977,39 @@ SQL;
      * 3. re-check levels with a locking (current) read -- on MySQL REPEATABLE
      *    READ a plain SELECT keeps the old snapshot and could miss a level a
      *    concurrent adopter just committed;
-     * 4. still none: insert the opening balance at the default, read with a
-     *    shared lock ({@see StockLocationResolver::freshDefaultFor()}): a current
-     *    read that makeDefault must wait for, but that never blocks another
-     *    variant's adopter;
-     * 5. before inserting, check that this transaction's PLAIN reads see the
-     *    same default ({@see StockLocationResolver::snapshotSeesDefault()}).
-     *    Callers resolve a `null` location with a plain read; on MySQL
-     *    REPEATABLE READ that is the transaction's first snapshot, which can
-     *    predate a committed makeDefault, so the opening balance would land at
-     *    the current default and the caller's own write at the replaced one (a
-     *    sale then finds nothing at the old default). A mismatch throws a
-     *    retryable {@see SerializationFailureException} before anything is
-     *    written, and the outermost transaction replays on a fresh snapshot.
-     *    Never on PostgreSQL READ COMMITTED (each statement reads fresh, and the
-     *    shared lock keeps the default from moving under us).
-     * This takes the total-row lock before a level row (the one exception to
-     * the level-then-total order). That inversion can deadlock: an adopter
-     * whose cheap check in step 1 was stale (a level row appeared meanwhile)
-     * goes on to lock the total row while a normal writer holds that level and
-     * waits for the same total. The database then aborts one of them with a
-     * retryable deadlock, which propagates unchanged (never caught here) and is
-     * replayed by the outermost transaction frame; on replay the adopter sees
-     * the level and returns at step 1.
+     * 4. still none: insert the opening balance at the default. That is
+     *    `$lockedDefault` when the caller resolved the default itself under the
+     *    shared lock and writes there (a `null`-location receipt, a restock that
+     *    fell back to the default, a `null`-location adjustment: ruling R20), so
+     *    the opening balance and the caller's write land at the same location by
+     *    construction, on every engine; there is no second, independent
+     *    resolution. Otherwise the default is read here with the shared lock
+     *    ({@see StockLocationResolver::freshDefaultFor()}): a current read that
+     *    makeDefault must wait for, but that never blocks another variant's
+     *    adopter. A `null`-location claim resolves its location only after this
+     *    returns, from the returned default.
+     * Returns the location the opening balance was placed at, or null when
+     * nothing was adopted.
+     *
+     * Locks, in order: the total row (X), the variant's level range (a locking
+     * read; on InnoDB a next-key/gap lock on an empty range), then the default
+     * row (S) unless the caller already holds it. Taking the total row before
+     * a level row is the one exception to the level-then-total order, and the
+     * default row lock comes after a stock row here (an adopting claim or an
+     * explicit-location receipt): spec §7.6 lists the deadlock windows this
+     * opens. They are detected by the database, propagate unchanged (never
+     * caught here) and are replayed by the outermost transaction frame; on
+     * replay the adopter sees the level and returns at step 1.
      * Callers run it inside their own {@see StockWriteScope::run()}.
      */
-    private function adopt(ApplicationContext $context, string $tenant, string $variantUuid): void
-    {
+    private function adopt(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        ?string $lockedDefault = null
+    ): ?string {
         if ($this->hasLevels($context, $tenant, $variantUuid, false)) {
-            return;
+            return null;
         }
 
         $lock = $this->lockClause($context);
@@ -943,27 +1018,17 @@ SQL;
             [$tenant, $variantUuid]
         );
         if ($stock === null || (int) ($stock['tracked'] ?? 0) !== 1) {
-            return;
+            return null;
         }
 
         if ($this->hasLevels($context, $tenant, $variantUuid, true)) {
-            return;
+            return null;
         }
 
-        $default = $this->locations->freshDefaultFor($context, $tenant);
-        if (!$this->locations->snapshotSeesDefault($context, $tenant, $default)) {
-            // Step 5: the caller resolves a `null` location by a plain read, which this
-            // transaction's snapshot answers with a default that has since been replaced
-            // (MySQL REPEATABLE READ). Adopting here would put the opening balance at the
-            // current default and the caller's write at the old one. Nothing is written
-            // yet; the outermost transaction replays the whole operation on a fresh
-            // snapshot (spec §7.0), where both reads agree.
-            throw new SerializationFailureException(
-                'Stock adoption: the default location changed after this transaction\'s snapshot was taken.'
-            );
-        }
-
+        $default = $lockedDefault ?? $this->locations->freshDefaultFor($context, $tenant);
         $this->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
+
+        return $default;
     }
 
     /**
