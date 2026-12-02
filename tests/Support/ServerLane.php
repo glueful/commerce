@@ -186,24 +186,75 @@ final class ServerLane
     }
 
     /**
-     * Sessions of this database (other than `$connection`'s own) currently
-     * blocked on a row/table lock: `pg_stat_activity` on PostgreSQL,
-     * `information_schema.INNODB_TRX` (state `LOCK WAIT`) joined to the
-     * processlist on MySQL (5.7 and 8.0; performance_schema is not required).
+     * How many sessions are waiting for a lock that one of `$holders` (database
+     * session ids: `pg_backend_pid()` / `CONNECTION_ID()`) holds or is ahead of
+     * them for: on PostgreSQL the sessions whose `pg_blocking_pids()` contains
+     * a holder; on MySQL 8.0 the requesting transactions of
+     * `performance_schema.data_lock_waits` whose blocking transaction belongs to
+     * a holder, on 5.7 the same from `information_schema.INNODB_LOCK_WAITS`
+     * (holders resolved through `INNODB_TRX`). Only waits on the holders'
+     * own locks count, never another session's elsewhere on the server.
+     *
+     * @param list<int> $holders
      */
-    public static function sessionsWaitingOnLocks(Connection $connection): int
+    public static function sessionsBlockedBy(Connection $connection, array $holders): int
     {
-        $sql = $connection->getDriverName() === 'pgsql'
-            ? "SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
-                . "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
-            : "SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX t "
-                . "JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id "
-                . "WHERE t.trx_state = 'LOCK WAIT' AND p.DB = DATABASE() "
-                . "AND t.trx_mysql_thread_id <> CONNECTION_ID()";
+        if ($holders === []) {
+            return 0;
+        }
+        $in = implode(', ', array_fill(0, count($holders), '?'));
+        if ($connection->getDriverName() === 'pgsql') {
+            $sql = "SELECT COUNT(*) AS n FROM pg_stat_activity WHERE pg_blocking_pids(pid) && ARRAY[{$in}]::int[]";
+        } elseif (self::isMysql57($connection)) {
+            $sql = 'SELECT COUNT(DISTINCT w.requesting_trx_id) AS n FROM information_schema.INNODB_LOCK_WAITS w '
+                . 'JOIN information_schema.INNODB_TRX t ON t.trx_id = w.blocking_trx_id '
+                . "WHERE t.trx_mysql_thread_id IN ({$in})";
+        } else {
+            $sql = 'SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n '
+                . 'FROM performance_schema.data_lock_waits w '
+                . 'JOIN information_schema.INNODB_TRX t ON t.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID '
+                . "WHERE t.trx_mysql_thread_id IN ({$in})";
+        }
 
-        $row = $connection->getPDO()->query($sql)->fetch(\PDO::FETCH_ASSOC);
+        $statement = $connection->getPDO()->prepare($sql);
+        $statement->execute(array_map('intval', $holders));
+        $row = $statement->fetch(\PDO::FETCH_ASSOC);
 
         return (int) ($row['n'] ?? 0);
+    }
+
+    /**
+     * Polls {@see self::sessionsBlockedBy()} until it reaches `$expected`, up to
+     * `$timeoutS`; returns the last count seen. Every 150ms: InnoDB refills its
+     * `INNODB_TRX` / `INNODB_LOCK_WAITS` cache only when it was last read more
+     * than 0.1s earlier, so polling faster keeps reading the same stale answer.
+     *
+     * @param list<int> $holders
+     */
+    public static function awaitSessionsBlockedBy(
+        Connection $connection,
+        array $holders,
+        int $expected,
+        float $timeoutS = 3.0
+    ): int {
+        $deadline = microtime(true) + $timeoutS;
+        do {
+            $blocked = self::sessionsBlockedBy($connection, $holders);
+            if ($blocked >= $expected) {
+                return $blocked;
+            }
+            usleep(150_000);
+        } while (microtime(true) < $deadline);
+
+        return $blocked;
+    }
+
+    /** The database session id of `$connection` (`pg_backend_pid()` / `CONNECTION_ID()`). */
+    public static function sessionId(Connection $connection): int
+    {
+        $sql = $connection->getDriverName() === 'pgsql' ? 'SELECT pg_backend_pid()' : 'SELECT CONNECTION_ID()';
+
+        return (int) $connection->getPDO()->query($sql)->fetchColumn();
     }
 
     /** MySQL before 8.0 (no `NOWAIT`). */

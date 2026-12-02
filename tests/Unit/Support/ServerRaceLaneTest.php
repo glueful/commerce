@@ -47,6 +47,43 @@ final class ServerRaceLaneTest extends TestCase
         }
     }
 
+    public function testAwaitingASignalReturnsTheChildsReport(): void
+    {
+        $handle = $this->launchRaceChild(self::PROBE, [], 'signal', ['ms' => 300]);
+
+        $report = $this->awaitRaceChildSignal($handle, static fn (array $r): bool => $r['phase'] === 'held');
+
+        self::assertSame(['session' => 7, 'phase' => 'held', 'step' => 0], $report);
+        self::assertSame(['ok' => true], $this->collectRaceChild($handle));
+    }
+
+    public function testAChildThatExitsWithoutTheAwaitedSignalFailsTheTest(): void
+    {
+        $handle = $this->launchRaceChild(self::PROBE, [], 'result', ['value' => 'done']);
+
+        try {
+            $this->awaitRaceChildSignal($handle, static fn (array $r): bool => true);
+            self::fail('Expected a child that never signals to fail the test.');
+        } catch (AssertionFailedError $e) {
+            self::assertStringContainsString('race child exited before reaching the awaited state.', $e->getMessage());
+            self::assertStringContainsString('"echo":"done"', $e->getMessage());
+        }
+    }
+
+    public function testAChildThatNeverReachesTheAwaitedStateFailsAtTheTimeout(): void
+    {
+        $handle = $this->launchRaceChild(self::PROBE, [], 'signal', ['ms' => 3000]);
+
+        try {
+            $this->awaitRaceChildSignal($handle, static fn (array $r): bool => $r['phase'] === 'step', 0.5);
+            self::fail('Expected the wait to time out.');
+        } catch (AssertionFailedError $e) {
+            self::assertStringContainsString('did not reach the awaited state within 0.5s', $e->getMessage());
+        } finally {
+            $this->collectRaceChild($handle);
+        }
+    }
+
     public function testAChildThatFinishesInTimeReturnsItsResult(): void
     {
         $handle = $this->launchRaceChild(self::PROBE, [], 'result', ['value' => str_repeat('x', 200_000)]);

@@ -46,6 +46,15 @@
  *
  * Every action waits `args.startDelayMs` (default 0) before it starts.
  *
+ * Signal file (C11, C15): when `args.signal` is a path, the child writes its
+ * progress there as JSON (atomically, by rename), so the parent can wait for
+ * a state instead of sleeping a fixed head start:
+ * `{"session": <id>, "phase": "connected"|"step"|"held", "step": <n>}`.
+ * `session` is the child's database session (`pg_backend_pid()` /
+ * `CONNECTION_ID()`), for the parent's lock-wait probe; `connected` is written
+ * before anything else, `step` after each hold_steps step (`step` = steps
+ * done), `held` once the work is done and the transaction is held open.
+ *
  * Every action reports `attempts` (how many times the outermost frame ran the
  * work; > 1 means a retryable failure was replayed) and `retries` (the failure
  * message behind each replay, e.g. a deadlock's SQLSTATE 40P01 / MySQL 1213),
@@ -86,6 +95,19 @@ $args = json_decode($argsJson, true, 512, JSON_THROW_ON_ERROR);
 
 $connection = new Connection($config);
 $replays = TransactionLogSpy::attach($connection);
+$session = (int) $connection->getPDO()->query(
+    $connection->getDriverName() === 'pgsql' ? 'SELECT pg_backend_pid()' : 'SELECT CONNECTION_ID()'
+)->fetchColumn();
+$signalPath = isset($args['signal']) ? (string) $args['signal'] : null;
+$signal = static function (string $phase, int $step = 0) use ($signalPath, $session): void {
+    if ($signalPath === null) {
+        return;
+    }
+    $tmp = $signalPath . '.tmp';
+    file_put_contents($tmp, json_encode(['session' => $session, 'phase' => $phase, 'step' => $step]));
+    rename($tmp, $signalPath);
+};
+$signal('connected');
 $container = new class ($connection) implements ContainerInterface {
     public function __construct(private Connection $connection)
     {
@@ -197,7 +219,15 @@ $work = match ($action) {
         'defaultUuid' => (string) $locations->makeDefault($context, (string) $args['location'])['uuid'],
     ],
     'hold_archive' => null,
-    'hold_steps' => static function () use ($stock, $context, $tenant, $args, $connection, $nullableLocation): array {
+    'hold_steps' => static function () use (
+        $stock,
+        $context,
+        $tenant,
+        $args,
+        $connection,
+        $nullableLocation,
+        $signal
+    ): array {
         $stepsAt = [];
         $results = [];
         foreach ($args['steps'] as $step) {
@@ -224,6 +254,7 @@ $work = match ($action) {
                 default => throw new \RuntimeException('Unknown step: ' . $step['op']),
             };
             $stepsAt[] = microtime(true);
+            $signal('step', count($stepsAt));
         }
 
         return ['stepsAt' => $stepsAt, 'results' => $results];
@@ -237,11 +268,11 @@ $work = match ($action) {
  * runs standalone and holds from INSIDE its own transaction: this repository
  * sleeps `sleepMs` right after the archived status is written, before commit.
  */
-$archiveHold = new class ((int) ($args['sleepMs'] ?? 0)) extends StockLocationRepository {
+$archiveHold = new class ((int) ($args['sleepMs'] ?? 0), $signal) extends StockLocationRepository {
     /** @var array<string,float> */
     public array $timings = [];
 
-    public function __construct(private int $sleepMs)
+    public function __construct(private int $sleepMs, private \Closure $signal)
     {
     }
 
@@ -255,6 +286,7 @@ $archiveHold = new class ((int) ($args['sleepMs'] ?? 0)) extends StockLocationRe
         $claimed = parent::updateGuarded($context, $tenant, $uuid, $revision, $changes);
         if ($claimed && ($changes['status'] ?? null) === 'archived') {
             $this->timings['heldAt'] = microtime(true);
+            ($this->signal)('held');
             usleep($this->sleepMs * 1000);
             $this->timings['releasedAt'] = microtime(true);
         }
@@ -295,9 +327,10 @@ try {
         usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
         $timings = [];
         $startedAt = microtime(true);
-        $result = $connection->transaction(static function () use ($work, $args, &$timings): array {
+        $result = $connection->transaction(static function () use ($work, $args, $signal, &$timings): array {
             $result = $work();
             $timings['heldAt'] = microtime(true);
+            $signal('held');
             usleep((int) $args['sleepMs'] * 1000);
             $timings['releasedAt'] = microtime(true);
 

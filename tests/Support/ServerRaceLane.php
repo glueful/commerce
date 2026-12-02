@@ -28,6 +28,12 @@ trait ServerRaceLane
     /** How long {@see self::collectRaceChild()} waits for a child before killing it. */
     private const RACE_CHILD_TIMEOUT_S = 30.0;
 
+    /** How long {@see self::awaitRaceChildSignal()} waits for a child to reach a state. */
+    private const RACE_SIGNAL_TIMEOUT_S = 10.0;
+
+    /** @var array<int,string> each running child's signal file, by process resource id */
+    private array $raceSignals = [];
+
     /**
      * The lane's config with the framework default attempts and no backoff
      * (same as StockWriteScopeTest). Skips the test when no server lane is set.
@@ -57,6 +63,10 @@ trait ServerRaceLane
      */
     private function launchRaceChild(string $fixture, array $config, string $action, array $args): array
     {
+        // The child reports its progress here (see the race child fixtures); a
+        // child that ignores `signal` is unaffected.
+        $signal = (string) tempnam(sys_get_temp_dir(), 'race-signal-');
+        $args['signal'] = $signal;
         $process = proc_open(
             [
                 PHP_BINARY,
@@ -69,8 +79,57 @@ trait ServerRaceLane
             $pipes
         );
         self::assertIsResource($process);
+        $this->raceSignals[(int) $process] = $signal;
 
         return [$process, $pipes];
+    }
+
+    /**
+     * Waits until the child's signal file reports a state `$ready` accepts and
+     * returns that report (`session`, `phase`, `step`; see the race child
+     * fixture). Polls instead of sleeping a fixed head start. Fails the test,
+     * never hangs it: when the child exits without reaching the state (its
+     * output is shown) or `$timeoutS` passes.
+     *
+     * @param array{0: resource, 1: array<int,resource>} $handle
+     * @param callable(array<string,mixed>): bool $ready
+     * @return array<string,mixed>
+     */
+    private function awaitRaceChildSignal(
+        array $handle,
+        callable $ready,
+        float $timeoutS = self::RACE_SIGNAL_TIMEOUT_S
+    ): array {
+        $path = $this->raceSignals[(int) $handle[0]] ?? null;
+        self::assertNotNull($path, 'the child was not launched through launchRaceChild()');
+        $deadline = microtime(true) + $timeoutS;
+        $last = null;
+
+        while (true) {
+            $report = json_decode((string) @file_get_contents($path), true);
+            if (is_array($report)) {
+                $last = $report;
+                if ($ready($report)) {
+                    return $report;
+                }
+            }
+            if (!(proc_get_status($handle[0])['running'] ?? false)) {
+                $result = $this->collectRaceChild($handle);
+                self::fail(sprintf(
+                    "race child exited before reaching the awaited state.\nlast signal: %s\nresult: %s",
+                    json_encode($last),
+                    json_encode($result)
+                ));
+            }
+            if (microtime(true) >= $deadline) {
+                self::fail(sprintf(
+                    'race child did not reach the awaited state within %.1fs; last signal: %s',
+                    $timeoutS,
+                    json_encode($last)
+                ));
+            }
+            usleep(10_000);
+        }
     }
 
     /**
@@ -117,7 +176,13 @@ trait ServerRaceLane
         }
         fclose($pipes[1]);
         fclose($pipes[2]);
+        $signal = $this->raceSignals[(int) $process] ?? null;
+        unset($this->raceSignals[(int) $process]);
         proc_close($process);
+        if ($signal !== null) {
+            @unlink($signal);
+            @unlink($signal . '.tmp');
+        }
         [$stdout, $stderr] = [$output[1], $output[2]];
 
         if ($timedOut) {

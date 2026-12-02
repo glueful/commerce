@@ -31,7 +31,8 @@ use Glueful\Validation\ValidationException;
  *
  * Interleaving technique (as DraftFinalizationTest): the child performs its
  * write inside an open transaction and holds it for `sleepMs`; the parent
- * sleeps a head start, then performs its own write, which must contend with
+ * waits for the child's "held" signal (C15: polled, no fixed head start),
+ * then performs its own write, which must contend with
  * the child's uncommitted rows. Each test then PROVES the contention happened
  * from the child's timestamps (same host clock): the child's write was done
  * before the parent started, the parent started well before the child
@@ -51,9 +52,6 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private const A = 'slrcvariantA';
     private const B = 'slrcvariantB';
-
-    /** Parent head start: the child boots (~0.1s), writes and starts holding. */
-    private const HEAD_START_US = 400_000;
 
     /** How long a holding child keeps its transaction open after its write. */
     private const HOLD_MS = 1200;
@@ -106,7 +104,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $mine = $this->stock->decrement($this->serverContext, $tenant, self::A, 1, $wh1);
@@ -155,7 +153,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'key' => 'race-transfer-vs-sale',
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $sold = $this->stock->decrement($this->serverContext, $tenant, self::A, 1, $wh1);
@@ -198,6 +196,7 @@ final class StockLocationRaceTest extends CommerceTestCase
         $this->bootLane($tenant);
         $gate = new Connection($this->laneConfig());
         $gatePdo = $gate->getPDO();
+        $gateSession = ServerLane::sessionId($gate);
 
         try {
             $main = $this->main($tenant);
@@ -226,8 +225,9 @@ final class StockLocationRaceTest extends CommerceTestCase
                     ],
                     'key' => 'race-opposite-wh1-main',
                 ]);
-                usleep(500_000);
-                self::assertSame(1, $this->backendsWaitingOnLocks(), 'T2 must be queued on A@WH1 first');
+                $t2Session = $this->awaitSession($t2);
+                self::assertSame(1, $this->awaitBlockedBy([$gateSession], 1), 'T2 must be queued on A@WH1 first');
+                self::assertSame(0, $this->sessionsBlockedBy([$t2Session]), 'T2 blocks nobody yet');
 
                 $t1 = $this->launch('transfer', [
                     'tenant' => $tenant,
@@ -239,10 +239,10 @@ final class StockLocationRaceTest extends CommerceTestCase
                     ],
                     'key' => 'race-opposite-main-wh1',
                 ]);
-                usleep(500_000);
+                $this->awaitSession($t1);
                 self::assertSame(
                     2,
-                    $this->backendsWaitingOnLocks(),
+                    $this->awaitBlockedBy([$gateSession, $t2Session], 2),
                     'T1 must hold A@MAIN and be queued on A@WH1 behind T2'
                 );
             } finally {
@@ -317,7 +317,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'reference' => 'NOTE-1',
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $mine = $this->inventory->transfer($this->serverContext, $main, $wh1, $lines, 'race-same-key', 'NOTE-1');
@@ -378,7 +378,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'key' => 'race-claim-standalone',
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
             $log->records = [];
 
             // The hash transfer() computes for the same request, so the winner is a replay.
@@ -441,7 +441,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'key' => 'race-same-key-other-body',
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $conflict = null;
@@ -493,7 +493,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             self::assertSame(0, $this->locationRowCount($tenant));
 
             $handle = $this->launch('hold_default', ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $mine = $this->resolver->defaultFor($this->serverContext, $tenant);
@@ -527,7 +527,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
         try {
             $handle = $this->launch('hold_default', ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $mine = $this->server->transaction(function () use ($tenant): string {
@@ -574,7 +574,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'code' => 'HQ',
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $this->recordStatements();
             $parentStart = microtime(true);
@@ -632,7 +632,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             self::assertSame(0, $this->locationRowCount($tenant), 'no location yet: the default is created lazily');
 
             $handle = $this->launch('hold_default', ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $this->recordStatements();
             $parentStart = microtime(true);
@@ -694,7 +694,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh2,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $this->stock->increment($this->serverContext, $tenant, self::A, 3, $wh2);
@@ -744,7 +744,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'quantity' => 1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $this->recordStatements();
             $parentStart = microtime(true);
@@ -812,7 +812,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'quantity' => 1,
                 'sleepMs' => 1600,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($adopter);
             $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 0]);
 
             // B can only finish after A commits; collect both before the parent writes.
@@ -901,7 +901,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $this->recordStatements();
             $parentStart = microtime(true);
@@ -980,7 +980,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $refusal = null;
@@ -1029,7 +1029,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $refusal = null;
@@ -1078,7 +1078,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $refusal = null;
@@ -1138,7 +1138,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => $wh1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $shortage = null;
@@ -1225,7 +1225,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 ],
                 'sleepMs' => 0,
             ]);
-            usleep(300_000);
+            $aSession = $this->awaitStep($multi, 1);
             $holder = $this->launch('hold_steps', [
                 'tenant' => $tenant,
                 'steps' => [
@@ -1235,22 +1235,26 @@ final class StockLocationRaceTest extends CommerceTestCase
                 ],
                 'sleepMs' => 0,
             ]);
-            usleep(500_000);
+            $this->awaitStep($holder, 1);
             $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 0]);
+            $bSession = $this->awaitSession($changer);
 
-            self::assertSame(1, $this->awaitWaiting(1), 'B queues for MAIN behind A\'s share lock');
+            self::assertSame(1, $this->awaitBlockedBy([$aSession], 1), 'B queues for MAIN behind A\'s share lock');
+            // C asks for MAIN once its sleep step is done (A holds until its own 3.5s sleep ends).
+            $this->awaitStep($holder, 2);
             if ($mysql) {
                 self::assertSame(
                     2,
-                    $this->awaitWaiting(2),
+                    $this->awaitBlockedBy([$aSession, $bSession], 2),
                     'MySQL: C\'s share request on MAIN waits behind B\'s queued exclusive one'
                 );
             } else {
-                // C asks for MAIN ~1.6s in; polling past that (A holds until ~3.5s)
-                // never sees a second waiter.
+                // C's adoption of Y (its share request on MAIN included) completes while A
+                // still holds MAIN and B still waits for it.
+                $this->awaitStep($holder, 3);
                 self::assertSame(
                     1,
-                    ServerLane::awaitWaitingSessions($this->server, 2, 1.5),
+                    $this->sessionsBlockedBy([$aSession, $bSession]),
                     'PostgreSQL: C\'s share request on MAIN is granted past the waiting B'
                 );
             }
@@ -1337,11 +1341,15 @@ final class StockLocationRaceTest extends CommerceTestCase
                 ],
                 'sleepMs' => 0,
             ]);
-            usleep(300_000);
+            $pSession = $this->awaitStep($p, 1);
             $q = $this->launch('hold_adopt', ['tenant' => $tenant, 'variant' => $y, 'quantity' => 1, 'sleepMs' => 0]);
 
             if ($mysql) {
-                self::assertSame(1, $this->awaitWaiting(1), 'Q\'s adoption of Y waits on P\'s level gap');
+                self::assertSame(
+                    1,
+                    $this->awaitBlockedBy([$pSession], 1),
+                    'Q\'s adoption of Y waits on P\'s level gap'
+                );
             }
 
             $first = $this->collect($p);
@@ -1396,7 +1404,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 ] as $label => [$action, $args]
             ) {
                 $handle = $this->launch($action, ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS] + $args);
-                usleep(self::HEAD_START_US);
+                $this->awaitHeld($handle);
 
                 $parentStart = microtime(true);
                 $created = $this->createLocation('NEW' . strtoupper(substr($label, 0, 3)));
@@ -1444,7 +1452,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'quantity' => 1,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $created = $this->createLocation('WH1');
@@ -1502,7 +1510,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'steps' => [['op' => 'lock_stock', 'variant' => $x]],
                 'sleepMs' => 1500,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($holder);
             $changer = $this->launch('change_default', [
                 'tenant' => $tenant,
                 'location' => $wh1,
@@ -1575,7 +1583,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $wh1 = $this->createLocation('WH1');
 
             $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 1500]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($changer);
             $this->stock->ensureRow($this->serverContext, $tenant, 'slrcensureY1', true);
             $parentEnd = microtime(true);
 
@@ -1633,7 +1641,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'location' => null,
                 'sleepMs' => self::HOLD_MS,
             ]);
-            usleep(self::HEAD_START_US);
+            $this->awaitHeld($handle);
 
             $parentStart = microtime(true);
             $this->locationService->makeDefault($this->serverContext, $wh1);
@@ -1893,16 +1901,60 @@ final class StockLocationRaceTest extends CommerceTestCase
         return (int) ($row['n'] ?? 0);
     }
 
-    /** Polls until `$expected` other sessions wait on a lock (up to 3s); the last count seen. */
-    private function awaitWaiting(int $expected): int
+    /**
+     * Waits for the child to hold its work (its transaction still open) and
+     * returns its database session (C15: instead of a fixed head start).
+     *
+     * @param array{0: resource, 1: array<int,resource>} $handle
+     */
+    private function awaitHeld(array $handle): int
     {
-        return ServerLane::awaitWaitingSessions($this->server, $expected);
+        return (int) $this->awaitRaceChildSignal(
+            $handle,
+            static fn (array $report): bool => $report['phase'] === 'held'
+        )['session'];
     }
 
-    /** Other sessions of this database currently blocked on a row lock ({@see ServerLane}). */
-    private function backendsWaitingOnLocks(): int
+    /**
+     * Waits until a hold_steps child has done `$steps` steps; its session.
+     *
+     * @param array{0: resource, 1: array<int,resource>} $handle
+     */
+    private function awaitStep(array $handle, int $steps): int
     {
-        return ServerLane::sessionsWaitingOnLocks($this->server);
+        return (int) $this->awaitRaceChildSignal(
+            $handle,
+            static fn (array $report): bool => $report['phase'] === 'held'
+                || ($report['phase'] === 'step' && (int) $report['step'] >= $steps)
+        )['session'];
+    }
+
+    /**
+     * Waits until the child is connected; its database session.
+     *
+     * @param array{0: resource, 1: array<int,resource>} $handle
+     */
+    private function awaitSession(array $handle): int
+    {
+        return (int) $this->awaitRaceChildSignal($handle, static fn (array $report): bool => true)['session'];
+    }
+
+    /**
+     * C11: polls until `$expected` sessions wait on a lock one of `$holders`
+     * holds (or is queued ahead for), up to 3s; the last count seen
+     * ({@see ServerLane::sessionsBlockedBy()}).
+     *
+     * @param list<int> $holders
+     */
+    private function awaitBlockedBy(array $holders, int $expected): int
+    {
+        return ServerLane::awaitSessionsBlockedBy($this->server, $holders, $expected);
+    }
+
+    /** @param list<int> $holders */
+    private function sessionsBlockedBy(array $holders): int
+    {
+        return ServerLane::sessionsBlockedBy($this->server, $holders);
     }
 
     /**
