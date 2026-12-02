@@ -292,6 +292,18 @@ final class StockLocationService
      * reports every constraint failure as the parent class) propagates
      * unchanged. Runs inside the work's `run()`, after the failed write was
      * undone at its inner savepoint.
+     *
+     * Locks (R6): the shared read takes S(holder) on the location holding the
+     * code. Nothing else is held at that point: create took no lock before its
+     * insert, and update's X(L) from the failed UPDATE was taken after the inner
+     * savepoint, which releases it on rollback (PostgreSQL by definition; InnoDB
+     * measured on 5.7 and 8.0, see UntrackedDecrementLockTest). S(holder) only
+     * waits for a writer of the holder row (update, archive, makeDefault of
+     * it), none of which waits for this transaction, so it adds no cycle; it
+     * holds S(holder) until the refusal's rollback. Were InnoDB to keep X(L), the
+     * only cycle would be update(L = default) vs makeDefault(holder) holding
+     * X(holder) and waiting for X(L): detected, retryable, and replayed by the
+     * outermost frame (update and create run standalone).
      */
     private function refuseIfCodeTaken(
         ApplicationContext $context,
