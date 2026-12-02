@@ -824,7 +824,10 @@ SQL;
      * 3. re-check levels with a locking (current) read -- on MySQL REPEATABLE
      *    READ a plain SELECT keeps the old snapshot and could miss a level a
      *    concurrent adopter just committed;
-     * 4. still none: insert the opening balance at the freshly resolved default.
+     * 4. still none: insert the opening balance at the default, read with a
+     *    shared lock ({@see StockLocationResolver::freshDefaultFor()}): a current
+     *    read that makeDefault must wait for, but that never blocks another
+     *    variant's adopter.
      * This takes the total-row lock before a level row (the one exception to
      * the level-then-total order). That inversion can deadlock: an adopter
      * whose cheap check in step 1 was stale (a level row appeared meanwhile)

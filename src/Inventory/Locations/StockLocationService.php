@@ -91,6 +91,10 @@ final class StockLocationService
 
     /**
      * Moves the default marker: clear the old, set the new, in one guarded unit.
+     * It locks the target and the current default `FOR UPDATE`, so it waits for
+     * any in-flight adoption holding the default `FOR SHARE`
+     * ({@see StockLocationResolver::freshDefaultFor()}); it locks location rows
+     * only and never waits on a stock or level row.
      *
      * @return array<string,mixed>
      */

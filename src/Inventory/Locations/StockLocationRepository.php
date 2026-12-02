@@ -13,12 +13,15 @@ use Glueful\Bootstrap\ApplicationContext;
  */
 class StockLocationRepository
 {
+    private const LOCK_UPDATE = ' FOR UPDATE';
+    private const LOCK_SHARE = ' FOR SHARE';
+
     /**
      * @return array<string,mixed>|null
      */
     public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
     {
-        return $this->read($context, 'tenant_uuid = ? AND uuid = ?', [$tenant, $uuid], false);
+        return $this->read($context, 'tenant_uuid = ? AND uuid = ?', [$tenant, $uuid], null);
     }
 
     /**
@@ -28,7 +31,7 @@ class StockLocationRepository
      */
     public function findForUpdate(ApplicationContext $context, string $tenant, string $uuid): ?array
     {
-        return $this->read($context, 'tenant_uuid = ? AND uuid = ?', [$tenant, $uuid], true);
+        return $this->read($context, 'tenant_uuid = ? AND uuid = ?', [$tenant, $uuid], self::LOCK_UPDATE);
     }
 
     /**
@@ -36,7 +39,25 @@ class StockLocationRepository
      */
     public function findDefault(ApplicationContext $context, string $tenant, bool $forUpdate = false): ?array
     {
-        return $this->read($context, 'tenant_uuid = ? AND default_marker = ?', [$tenant, 1], $forUpdate);
+        return $this->read(
+            $context,
+            'tenant_uuid = ? AND default_marker = ?',
+            [$tenant, 1],
+            $forUpdate ? self::LOCK_UPDATE : null
+        );
+    }
+
+    /**
+     * Shared locking read of the tenant default (` FOR SHARE` on pgsql/mysql;
+     * MySQL 8.0+). A current read that holds the row against a concurrent
+     * `FOR UPDATE` (makeDefault) until commit, while other shared readers
+     * proceed. SQLite serializes writers, so it adds no suffix there.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function findDefaultForShare(ApplicationContext $context, string $tenant): ?array
+    {
+        return $this->read($context, 'tenant_uuid = ? AND default_marker = ?', [$tenant, 1], self::LOCK_SHARE);
     }
 
     /**
@@ -133,12 +154,13 @@ class StockLocationRepository
 
     /**
      * @param list<mixed> $bindings
+     * @param self::LOCK_*|null $lockMode a locking-read suffix, applied on pgsql/mysql only
      * @return array<string,mixed>|null
      */
-    private function read(ApplicationContext $context, string $where, array $bindings, bool $forUpdate): ?array
+    private function read(ApplicationContext $context, string $where, array $bindings, ?string $lockMode): ?array
     {
-        $lock = $forUpdate && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)
-            ? ' FOR UPDATE'
+        $lock = $lockMode !== null && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)
+            ? $lockMode
             : '';
 
         $row = db($context)->table('commerce_stock_locations')->executeRawFirst(

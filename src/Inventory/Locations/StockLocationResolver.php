@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory\Locations;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Helpers\Utils;
 use Glueful\Validation\ValidationException;
@@ -24,15 +25,39 @@ final class StockLocationResolver
     {
     }
 
+    /**
+     * The tenant default, by a plain (non-locking) read; created lazily when the
+     * tenant has none. No memo (ruling R5): every call reads the database.
+     */
     public function defaultFor(ApplicationContext $context, string $tenant): string
     {
-        return $this->freshDefaultFor($context, $tenant);
+        return $this->resolveDefault($context, $tenant, false);
     }
 
-    /** Always reads the database; kept as a distinct name for adoption callers. */
+    /**
+     * The default as adoption must see it (spec §7.3 step 4), for
+     * {@see StockRepository::adopt()} only. Unlike {@see self::defaultFor()} it
+     * reads the default row with a SHARED lock (` FOR SHARE` on pgsql/mysql):
+     * - a current read: on MySQL REPEATABLE READ a plain read would return the
+     *   transaction's first snapshot, i.e. possibly a default a committed
+     *   makeDefault already replaced;
+     * - held to commit, so a concurrent makeDefault (which takes the default row
+     *   `FOR UPDATE`) waits for in-flight adopters and the opening balance can
+     *   never land at a default that is being replaced;
+     * - shared, so adopters of different variants do not block one another
+     *   (adopters of the same variant already serialize on its total row).
+     * Falls back to the same lazy creation. Still no memo.
+     */
     public function freshDefaultFor(ApplicationContext $context, string $tenant): string
     {
-        $existing = $this->locations->findDefault($context, $tenant);
+        return $this->resolveDefault($context, $tenant, true);
+    }
+
+    private function resolveDefault(ApplicationContext $context, string $tenant, bool $shared): string
+    {
+        $existing = $shared
+            ? $this->locations->findDefaultForShare($context, $tenant)
+            : $this->locations->findDefault($context, $tenant);
         if ($existing !== null) {
             return (string) $existing['uuid'];
         }
@@ -60,8 +85,11 @@ final class StockLocationResolver
         } catch (ConstraintViolationException $violation) {
             // Parent class on purpose: SQLite reports a duplicate as the bare
             // constraint code (see DraftAttemptRepository). The savepoint is
-            // already rolled back; the concurrent winner is the default.
-            $winner = $this->locations->findDefault($context, $tenant, forUpdate: true);
+            // already rolled back; the concurrent winner is the default. Adoption keeps
+            // its shared lock here too, so concurrent adopters still do not block.
+            $winner = $shared
+                ? $this->locations->findDefaultForShare($context, $tenant)
+                : $this->locations->findDefault($context, $tenant, forUpdate: true);
             if ($winner === null) {
                 throw $violation;
             }

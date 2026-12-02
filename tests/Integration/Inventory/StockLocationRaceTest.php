@@ -571,13 +571,17 @@ final class StockLocationRaceTest extends CommerceTestCase
     }
 
     /**
-     * Lazy adoption racing a default change (spec §7.3's motivating race):
-     * child A adopts the legacy balance at MAIN and holds; child B then moves
-     * the default to WH1 and commits; the parent, whose default now resolves
-     * to WH1, makes its first write. Without serialization the parent would
-     * also see no levels and adopt the full balance at WH1 (SUM 14). The two
-     * increments may legitimately land on different locations, so no row
-     * count is asserted; the invariants are.
+     * Lazy adoption racing a default change (spec §7.3's motivating race), with
+     * adoption reading the default under a SHARED lock:
+     * 1. child A adopts the legacy balance at MAIN (share-locking the MAIN row)
+     *    and holds its transaction open;
+     * 2. child B's makeDefault(WH1) needs MAIN `FOR UPDATE`, so it blocks until
+     *    A commits -- the opening balance can never land at a default that is
+     *    being replaced;
+     * 3. the parent writes only after B committed, so its (null-location)
+     *    increment resolves the NEW default and lands at WH1.
+     * Invariants: total 8 == SUM(levels); the opening balance 6 adopted exactly
+     * once, at MAIN; WH1 holds the parent's unit. No row count is asserted.
      */
     public function testAdoptionRaceAcrossDefaultChangeAdoptsOpeningBalanceOnce(): void
     {
@@ -590,6 +594,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
         try {
             $this->seedLegacyStock($tenant, self::A, 6);
+            $main = $this->main($tenant);
             $wh1 = $this->createLocation('WH1');
             self::assertSame([], $this->levelsOf($tenant, self::A), 'legacy stock, WH1 empty');
 
@@ -601,24 +606,33 @@ final class StockLocationRaceTest extends CommerceTestCase
             ]);
             usleep(self::HEAD_START_US);
             $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 0]);
-            usleep(self::HEAD_START_US);
 
-            $parentStart = microtime(true);
-            $this->stock->increment($this->pgContext, $tenant, self::A, 1);
-            $parentEnd = microtime(true);
-
-            $adopted = $this->collect($adopter);
+            // B can only finish after A commits; collect both before the parent writes.
             $changed = $this->collect($changer);
+            $adopted = $this->collect($adopter);
             self::assertTrue($adopted['ok'] ?? false, 'adopter: ' . json_encode($adopted));
             self::assertTrue($changed['ok'] ?? false, 'default change: ' . json_encode($changed));
+            self::assertSame(1, $adopted['attempts'], 'the adopter ran once');
+            self::assertSame(1, $changed['attempts'], 'the default change ran once');
             self::assertSame($wh1, $changed['defaultUuid']);
 
-            // The interleaving really happened: A adopted before the default moved,
-            // the move committed before the parent's write began, and the parent
-            // waited on A's uncommitted adoption.
-            self::assertLessThan($changed['startedAt'], $adopted['heldAt'], 'A adopted before the default changed');
+            // The shared lock ordered them: A held its adoption before B began, B began
+            // well before A committed, and B's makeDefault completed only after A released.
+            self::assertLessThan($changed['startedAt'], $adopted['heldAt'], 'A adopted before the change began');
+            self::assertGreaterThanOrEqual(
+                self::MIN_OVERLAP_S,
+                (float) $adopted['releasedAt'] - (float) $changed['startedAt'],
+                'the default change began well before the adopter committed'
+            );
+            self::assertGreaterThanOrEqual(
+                (float) $adopted['releasedAt'],
+                (float) $changed['heldAt'],
+                'the default change blocked until the adopter committed'
+            );
+
+            $parentStart = microtime(true);
             self::assertLessThan($parentStart, $changed['committedAt'], 'the default moved before the parent wrote');
-            $this->assertParentWaitedOnChild($adopted, $parentStart, $parentEnd);
+            $this->stock->increment($this->pgContext, $tenant, self::A, 1);
 
             $levels = $this->levelsOf($tenant, self::A);
             self::assertSame(8, $this->total($tenant, self::A));
@@ -629,17 +643,11 @@ final class StockLocationRaceTest extends CommerceTestCase
             );
 
             $opening = array_filter($levels, static fn (int $quantity): bool => $quantity >= 6);
-            self::assertCount(1, $opening, 'the opening balance 6 is held by exactly one location');
-            $openingQuantity = (int) array_sum($opening);
-            $elsewhere = array_sum(array_diff_key($levels, $opening));
             self::assertSame(
-                2,
-                ($openingQuantity - 6) + $elsewhere,
-                'beyond the opening balance, the levels hold exactly the two increments'
+                [$main],
+                array_keys($opening),
+                'the opening balance 6 is held by exactly one location: MAIN, the default at adoption time'
             );
-            // The parent resolved its (null) location after the default moved, so its
-            // increment landed at the NEW default. A memoised or stale default would put
-            // it at MAIN and still satisfy the sums above.
             self::assertGreaterThanOrEqual(
                 1,
                 $levels[$wh1] ?? 0,
