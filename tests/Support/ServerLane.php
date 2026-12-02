@@ -186,26 +186,56 @@ final class ServerLane
     }
 
     /**
-     * Deadlocks detected since `$marker` ({@see self::deadlockMarker()}). On
-     * PostgreSQL and MySQL 8.0 this is an exact count. On MySQL 5.7 only the
-     * latest deadlock is recorded, so it is 1 when a new one was detected
-     * (at least one) and 0 otherwise. PostgreSQL's detecting backend flushes
-     * its statistics when it exits, which can trail the child process by a
-     * moment, so this polls briefly for the first change.
+     * Deadlocks detected since `$marker` ({@see self::deadlockMarker()}), for
+     * a test that expects `$expected` of them. What each engine can tell:
+     * - PostgreSQL: an exact count for this database. The detecting backend
+     *   flushes its statistics when it exits, which can trail the child
+     *   process by a moment, so when deadlocks are expected this polls (up to
+     *   5s) for the first change; when none are, it reads once.
+     * - MySQL 8.0: the server-wide `lock_deadlocks` counter, updated as the
+     *   deadlock is detected (read once). It is exact for the test only if
+     *   nothing else on the server deadlocks meanwhile: the lane assumes the
+     *   test server runs nothing but this suite, one test at a time.
+     * - MySQL 5.7: only the latest deadlock is recorded, so this is 1 when a
+     *   new one was detected (meaning AT LEAST one) and 0 otherwise. Assert
+     *   it with {@see self::assertDeadlocksSince()}, which knows that.
      */
-    public static function deadlocksSince(Connection $connection, string $marker): int
+    public static function deadlocksSince(Connection $connection, string $marker, int $expected): int
     {
-        $deadline = microtime(true) + 5.0;
-        while (self::deadlockMarker($connection) === $marker && microtime(true) < $deadline) {
-            usleep(100_000);
+        if ($expected > 0 && $connection->getDriverName() === 'pgsql') {
+            $deadline = microtime(true) + 5.0;
+            while (self::deadlockMarker($connection) === $marker && microtime(true) < $deadline) {
+                usleep(100_000);
+            }
         }
 
         $now = self::deadlockMarker($connection);
-        if ($connection->getDriverName() === 'mysql' && self::isMysql57($connection)) {
+        if (self::isMysql57($connection)) {
             return $now === $marker ? 0 : 1;
         }
 
         return (int) $now - (int) $marker;
+    }
+
+    /**
+     * Asserts the deadlocks detected since `$marker` as far as the engine can
+     * tell ({@see self::deadlocksSince()}): exactly `$expected` on PostgreSQL
+     * and MySQL 8.0, at least one on MySQL 5.7 when any are expected.
+     */
+    public static function assertDeadlocksSince(
+        Connection $connection,
+        string $marker,
+        int $expected,
+        string $message = ''
+    ): void {
+        $detected = self::deadlocksSince($connection, $marker, $expected);
+        if ($expected > 0 && self::isMysql57($connection)) {
+            Assert::assertGreaterThanOrEqual(1, $detected, $message . ' (MySQL 5.7 records only the latest)');
+
+            return;
+        }
+
+        Assert::assertSame($expected, $detected, $message);
     }
 
     /** MySQL before 8.0 (no `NOWAIT`, no working `lock_deadlocks` metric). */

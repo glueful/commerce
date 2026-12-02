@@ -247,7 +247,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $attempts = [(int) $first['attempts'], (int) $second['attempts']];
             sort($attempts);
             self::assertSame([1, 2], $attempts, 'exactly one transfer was replayed after the deadlock');
-            self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'the database detected exactly one deadlock');
+            $this->assertDeadlocksSince($deadlocksBefore, 1, 'the database detected the deadlock');
 
             foreach ([self::A, self::B] as $variant) {
                 self::assertSame(20, $this->total($tenant, $variant), 'transfers never change the total');
@@ -942,9 +942,10 @@ final class StockLocationRaceTest extends CommerceTestCase
      * transaction replays it. PostgreSQL grants C's share lock past the
      * waiting B (no FIFO for share-only holders), so there the same schedule
      * makes no cycle and nothing is replayed.
-     * Invariants either way: each opening balance adopted exactly once (at
-     * MAIN, the default while A and C held it), SUM(levels) == total, and the
-     * default ends at WH1.
+     * Invariants either way: each opening balance adopted exactly once, at one
+     * location (MAIN, the default while A and C held it; WH1 for both when A
+     * is the victim, see below), SUM(levels) == total, and the default ends at
+     * WH1.
      */
     public function testAdoptionMakeDefaultThreeWayCycleIsDetectedAndReplayed(): void
     {
@@ -970,7 +971,9 @@ final class StockLocationRaceTest extends CommerceTestCase
                 'tenant' => $tenant,
                 'steps' => [
                     ['op' => 'increment', 'variant' => $x, 'quantity' => 1, 'location' => null],
-                    ['op' => 'sleep', 'ms' => 2200],
+                    // Long enough that C (adopting Y ~1.6s in) is queued, and seen
+                    // queued by the parent's poll, well before A moves on to Y.
+                    ['op' => 'sleep', 'ms' => 3500],
                     ['op' => 'increment', 'variant' => $y, 'quantity' => 1, 'location' => null],
                 ],
                 'sleepMs' => 0,
@@ -989,14 +992,21 @@ final class StockLocationRaceTest extends CommerceTestCase
             $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 0]);
 
             self::assertSame(1, $this->awaitWaiting(1), 'B queues for MAIN behind A\'s share lock');
-            usleep(1_200_000);
-            self::assertSame(
-                $mysql ? 2 : 1,
-                $this->backendsWaitingOnLocks(),
-                $mysql
-                    ? 'MySQL: C\'s share request on MAIN waits behind B\'s queued exclusive one'
-                    : 'PostgreSQL: C\'s share request on MAIN is granted past the waiting B'
-            );
+            if ($mysql) {
+                self::assertSame(
+                    2,
+                    $this->awaitWaiting(2),
+                    'MySQL: C\'s share request on MAIN waits behind B\'s queued exclusive one'
+                );
+            } else {
+                // C asks for MAIN ~1.6s in; polling past that (A holds until ~3.5s)
+                // never sees a second waiter.
+                self::assertSame(
+                    1,
+                    ServerLane::awaitWaitingSessions($this->server, 2, 1.5),
+                    'PostgreSQL: C\'s share request on MAIN is granted past the waiting B'
+                );
+            }
 
             $a = $this->collect($multi);
             $c = $this->collect($holder);
@@ -1006,20 +1016,21 @@ final class StockLocationRaceTest extends CommerceTestCase
             }
 
             $attempts = [(int) $a['attempts'], (int) $b['attempts'], (int) $c['attempts']];
+            // Where the opening balances land: at MAIN, the default A and C held
+            // share-locked, unless A was the victim. Then A's adoption of X was undone,
+            // B committed WH1 as the default before C's share request on the default
+            // was granted, so C resolved (and adopted Y at) WH1, and A's replay adopted
+            // X at WH1 too. Each balance is still adopted once, at one location.
+            $openingAt = $main;
             if ($mysql) {
-                self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'MySQL detected the cycle');
+                $this->assertDeadlocksSince($deadlocksBefore, 1, 'MySQL detected the cycle');
+                self::assertSame(4, array_sum($attempts), 'exactly one of A, B, C was the victim and replayed once');
                 if ($attempts[0] === 2) {
-                    // A was the victim: B then committed WH1 as the default before C's
-                    // adoption got its share lock, so C's snapshot (MAIN) was stale and C
-                    // replayed too (the adoption snapshot check), never adopting at MAIN
-                    // through a stale read.
-                    self::assertSame([2, 1, 2], $attempts, 'A replayed after the deadlock, C after its stale snapshot');
-                } else {
-                    self::assertSame(4, array_sum($attempts), 'exactly one of B, C was the victim and replayed once');
+                    $openingAt = $wh1;
                 }
             } else {
                 self::assertSame([1, 1, 1], $attempts, 'no cycle, nothing replayed');
-                self::assertSame(0, $this->deadlocksSince($deadlocksBefore));
+                $this->assertDeadlocksSince($deadlocksBefore, 0);
             }
             self::assertSame($wh1, $b['defaultUuid']);
             self::assertSame($wh1, $this->main($tenant), 'the default ends at WH1');
@@ -1030,9 +1041,9 @@ final class StockLocationRaceTest extends CommerceTestCase
                 $levels = $this->levelsOf($tenant, $variant);
                 $this->assertLevelsSumToTotal($tenant, $variant);
                 self::assertSame(
-                    [$main],
+                    [$openingAt],
                     array_keys(array_filter($levels, static fn (int $q): bool => $q >= $opening)),
-                    "the opening balance of {$variant} was adopted once, at MAIN"
+                    "the opening balance of {$variant} was adopted once, where the default was resolved"
                 );
             }
         } finally {
@@ -1091,11 +1102,11 @@ final class StockLocationRaceTest extends CommerceTestCase
             }
             $attempts = [(int) $first['attempts'], (int) $second['attempts']];
             if ($mysql) {
-                self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'MySQL detected the cycle');
+                $this->assertDeadlocksSince($deadlocksBefore, 1, 'MySQL detected the cycle');
                 self::assertSame(3, array_sum($attempts), 'the victim replayed once');
             } else {
                 self::assertSame([1, 1], $attempts, 'no gap locks, no cycle');
-                self::assertSame(0, $this->deadlocksSince($deadlocksBefore));
+                $this->assertDeadlocksSince($deadlocksBefore, 0);
                 self::assertLessThan((float) $first['stepsAt'][2], (float) $second['committedAt'], 'Q never waited');
             }
 
@@ -1611,9 +1622,9 @@ final class StockLocationRaceTest extends CommerceTestCase
         return ServerLane::deadlockMarker($this->server);
     }
 
-    /** Deadlocks the server detected since `$marker` ({@see ServerLane::deadlocksSince()}). */
-    private function deadlocksSince(string $marker): int
+    /** {@see ServerLane::assertDeadlocksSince()} on this test's server session. */
+    private function assertDeadlocksSince(string $marker, int $expected, string $message = ''): void
     {
-        return ServerLane::deadlocksSince($this->server, $marker);
+        ServerLane::assertDeadlocksSince($this->server, $marker, $expected, $message);
     }
 }
