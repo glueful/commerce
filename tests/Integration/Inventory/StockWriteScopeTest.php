@@ -402,30 +402,96 @@ final class StockWriteScopeTest extends TestCase
     }
 
     /**
-     * A12: the manager cannot discard a callback, so an abort after the work
-     * registered one is a programming error, caught by the guard (A15: unconditional,
-     * so this passes with zend.assertions off too).
+     * A standalone run owns its transaction, so a callback its aborted work
+     * registered is discarded with that transaction: no guard failure, the
+     * abort's result is returned, the callback never fires and nothing is
+     * logged at error level.
      */
-    public function testAbortAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
+    public function testStandaloneAbortDiscardsTheCallbackItsWorkRegistered(): void
     {
+        $log = TransactionLogSpy::attach($this->connection);
         $fired = 0;
+
+        $result = StockWriteScope::run($this->context, function () use (&$fired): void {
+            $this->insert('A');
+            $this->connection->afterCommit(static function () use (&$fired): void {
+                $fired++;
+            });
+            StockWriteScope::abort('short');
+        });
+
+        self::assertSame('short', $result);
+        self::assertSame(0, $fired, 'the aborted work\'s callback was discarded');
+        self::assertSame(0, $this->rows('A'));
+        self::assertSame(0, $this->level());
+        self::assertSame(0, $this->connection->getTransactionManager()->getPendingCommitCallbackCount());
+        self::assertSame([], $log->errors());
+    }
+
+    /**
+     * The checkout / finalize / refund shape (A21): nested stock writes commit
+     * their savepoints and register callbacks, then the standalone boundary
+     * refuses. The refusal reaches the caller unchanged, nothing is kept, no
+     * callback fires and nothing is logged at error level.
+     */
+    public function testStandaloneRefusalAfterNestedCallbacksDiscardsThem(): void
+    {
+        $log = TransactionLogSpy::attach($this->connection);
+        $fired = 0;
+        $refusal = new \DomainException('short on line 2');
+
+        try {
+            StockWriteScope::run($this->context, function () use (&$fired, $refusal): void {
+                StockWriteScope::run($this->context, function () use (&$fired): void {
+                    $this->insert('L1');
+                    $this->connection->afterCommit(static function () use (&$fired): void {
+                        $fired++;
+                    });
+                });
+                StockWriteScope::refuse($refusal);
+            });
+            self::fail('Expected the refusal.');
+        } catch (\DomainException $e) {
+            self::assertSame($refusal, $e);
+        }
+
+        self::assertSame(0, $fired);
+        self::assertSame(0, $this->rows('L1'));
+        self::assertSame(0, $this->level());
+        self::assertSame([], $log->errors());
+
+        // The manager is usable afterwards and a later commit fires nothing stale.
+        StockWriteScope::run($this->context, fn () => $this->insert('later'));
+        self::assertSame(0, $fired);
+        self::assertSame(1, $this->rows('later'));
+    }
+
+    /**
+     * Nested, the callback sits at the caller's level and cannot be discarded:
+     * an abort after the work registered one is a programming error, caught
+     * by the guard. A15: unconditional, so this passes with zend.assertions off.
+     */
+    public function testNestedAbortAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $manager->begin();
         $caught = null;
 
         try {
-            StockWriteScope::run($this->context, function () use (&$fired): void {
+            StockWriteScope::run($this->context, function (): void {
                 $this->insert('A');
-                $this->connection->afterCommit(static function () use (&$fired): void {
-                    $fired++;
+                $this->connection->afterCommit(static function (): void {
                 });
                 StockWriteScope::abort(false);
             });
         } catch (\Throwable $e) {
             $caught = $e;
+        } finally {
+            $manager->rollback();
         }
 
         self::assertInstanceOf(\LogicException::class, $caught);
         self::assertStringContainsString('afterCommit', $caught->getMessage());
-        self::assertSame(0, $fired, 'the standalone transaction rolled back, so the callback never fired');
         self::assertSame(0, $this->rows('A'));
         self::assertSame(0, $this->level());
     }

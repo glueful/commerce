@@ -42,7 +42,14 @@ use PDO;
  *   so this is enforced by a guard instead: an abort or refusal whose work
  *   left more pending commit callbacks than it started with throws a
  *   \LogicException. The check is unconditional (it does not depend on
- *   `zend.assertions`), so it holds in production too.
+ *   `zend.assertions`), so it holds in production too. One exception: a
+ *   STANDALONE run owns its transaction, so every pending callback is its
+ *   work's; there an aborted or refused work's callbacks are discarded by
+ *   rolling that transaction back (with the manager's own `rollback()`, so
+ *   nothing is logged) and an empty one is begun for the framework frame to
+ *   commit. A boundary that may refuse after nested stock writes registered
+ *   their callbacks (checkout, finalize, refunds) must therefore run
+ *   standalone.
  *
  * Business refusals (an unknown location, a short transfer, a stale
  * revision) never escape a `run()` as an exception from inside the
@@ -77,10 +84,10 @@ final class StockWriteScope
             // (then empty) transaction commits instead of taking the failure path.
             // The PDO is fetched per attempt: a replay after reconnect needs the new one.
             $result = $connection->transaction(
-                static fn (): mixed => self::runInSavepoint($connection, $work)
+                static fn (): mixed => self::runInSavepoint($connection, $work, true)
             );
         } else {
-            $result = self::runInSavepoint($connection, $work);
+            $result = self::runInSavepoint($connection, $work, false);
         }
 
         if ($result instanceof StockWriteRefusal) {
@@ -122,7 +129,11 @@ final class StockWriteScope
         throw new StockWriteAborted(new StockWriteRefusal($refusal));
     }
 
-    private static function runInSavepoint(Connection $connection, callable $work): mixed
+    /**
+     * `$standalone`: this run opened the framework transaction itself, so
+     * everything pending in it was registered by `$work`.
+     */
+    private static function runInSavepoint(Connection $connection, callable $work, bool $standalone): mixed
     {
         $pdo = $connection->getPDO();
         $manager = $connection->getTransactionManager();
@@ -155,6 +166,17 @@ final class StockWriteScope
                 // Checked unconditionally (not an assert(): zend.assertions is off in
                 // production php.ini), it costs one count per aborted run.
                 if ($manager->getPendingCommitCallbackCount() > $pendingBefore) {
+                    if ($standalone) {
+                        // This run owns the transaction, so every pending callback is the
+                        // undone work's: roll the (already undone) transaction back, which
+                        // discards them, and begin an empty one for the framework frame to
+                        // commit. No failure is logged; the outcome is returned as usual.
+                        $manager->rollback();
+                        $manager->begin();
+
+                        return $failure->result;
+                    }
+
                     throw new \LogicException(
                         'Stock write aborted after registering an afterCommit callback; '
                             . 'register callbacks only after the last possible abort.'
