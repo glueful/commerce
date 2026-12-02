@@ -501,6 +501,47 @@ final class StockTransferTest extends CommerceTestCase
         $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 2]], 'k-sc');
 
         self::assertSame(0, $changed->count);
+
+        // Positive control: the same listener does see a quantity-changing write.
+        $this->stock->increment($this->context, '', self::A, 1, $wh1);
+        self::assertSame(1, $changed->count, 'the listener is wired: a receipt fires stock.changed');
+    }
+
+    /**
+     * C3: inside a caller's transaction the transfer's StockTransferred waits for
+     * the caller's commit, and a caller rollback (which undoes the transfer)
+     * drops it: nothing is dispatched for a transfer that never committed.
+     */
+    public function testStockTransferredWaitsForTheCallersCommitAndIsDroppedOnRollback(): void
+    {
+        $captured = $this->bindEventCapture();
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $lines = [['variant_uuid' => self::A, 'quantity' => 2]];
+
+        $this->connection->transaction(function () use ($captured, $main, $wh1, $lines): void {
+            $this->inventory->transfer($this->context, $main, $wh1, $lines, 'k-ev-outer-ok');
+            self::assertCount(0, $captured->events, 'nothing is dispatched while the caller is still open');
+        });
+        self::assertCount(1, $captured->events, 'dispatched once the caller committed');
+
+        try {
+            $this->connection->transaction(function () use ($main, $wh1, $lines): void {
+                $this->inventory->transfer($this->context, $main, $wh1, $lines, 'k-ev-outer-rb');
+                throw new \DomainException('caller failure');
+            });
+            self::fail('Expected the caller failure.');
+        } catch (\DomainException) {
+            // expected
+        }
+
+        self::assertCount(1, $captured->events, 'the rolled-back transfer dispatched nothing');
+        self::assertSame(
+            ['k-ev-outer-ok'],
+            array_column($this->connection->table('commerce_stock_transfers')->get(), 'idempotency_key')
+        );
+        self::assertSame(2, $this->stock->quantity($this->context, '', self::A, $wh1));
     }
 
     public function testServerLaneRunsLockingReReadAndTransfer(): void
