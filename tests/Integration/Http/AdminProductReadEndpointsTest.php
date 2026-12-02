@@ -662,11 +662,6 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
     }
 
     /**
-     * Boolean/int columns must come back as real types on the wire, not
-     * SQLite's 0/1 -- `assertTrue`/`assertFalse` are strict (`===`), so an
-     * unconverted int fails this test.
-     */
-    /**
      * Stock locations Task 8 (spec §8): each variant carries
      * `locations: [{location_uuid, quantity}]` from ONE batched
      * `levelsForVariants` read, ordered by location code; an untracked variant
@@ -732,6 +727,11 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
         self::assertSame([], $untrackedItem['locations']);
     }
 
+    /**
+     * Boolean/int columns must come back as real types on the wire, not
+     * SQLite's 0/1 -- `assertTrue`/`assertFalse` are strict (`===`), so an
+     * unconverted int fails this test.
+     */
     public function testStockForProductBooleansAreRealBooleansNotInts(): void
     {
         $product = $this->seedProduct('prodreads002');

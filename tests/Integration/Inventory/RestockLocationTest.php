@@ -117,7 +117,8 @@ final class RestockLocationTest extends CommerceTestCase
         $main = $this->mainLocation;
         $wh2 = $this->createLocation('WH2');
         $this->seedStock(4);
-        // WH2 held stock at claim time; it is empty now, so it can be archived.
+        // The order's line is stamped WH2 directly by the fixture; WH2 never held stock,
+        // so it is empty and can be archived before the refund restocks that line.
         $this->seedOrder('paid', $wh2);
         $this->locations->archive($this->context, $wh2);
 

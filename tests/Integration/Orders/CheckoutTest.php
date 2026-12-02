@@ -16,8 +16,10 @@ use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
 use Glueful\Extensions\Commerce\Orders\ExpiryService;
@@ -71,6 +73,37 @@ final class CheckoutTest extends CommerceTestCase
         $movement = $this->connection->table('commerce_stock_movements')
             ->where('reference_uuid', '=', $placed['order']['uuid'])->first();
         self::assertSame($main, $movement['location_uuid']);
+    }
+
+    /**
+     * Spec §7.5 documented limitation: a storefront checkout claims only from the
+     * tenant default. Stock held solely at another location does not satisfy it,
+     * even though the tenant total covers the cart: the ordinary insufficient-stock
+     * error is raised and nothing is claimed or recorded.
+     */
+    public function testStockHeldOnlyAtANonDefaultLocationDoesNotSatisfyCheckout(): void
+    {
+        [$token, $variantUuid] = $this->seedCartWithLine('SKU-ELSEWHERE', 3, 2, 1000);
+        $repository = new StockLocationRepository();
+        $resolver = new StockLocationResolver($repository);
+        $main = $resolver->defaultFor($this->context, '');
+        $wh1 = (string) (new StockLocationService($repository, $resolver, new SentinelTenantResolver()))
+            ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1'])['uuid'];
+        (new InventoryService(new StockRepository(null, $resolver), new SentinelTenantResolver()))
+            ->transfer($this->context, $main, $wh1, [['variant_uuid' => $variantUuid, 'quantity' => 3]], 'move-all');
+        $stock = new StockRepository(null, $resolver);
+        $movementsBefore = $this->connection->table('commerce_stock_movements')->count();
+
+        try {
+            $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+            self::fail('Stock held only at WH1 must not satisfy a storefront checkout.');
+        } catch (InsufficientStockException) {
+            self::assertSame(0, $this->connection->table('commerce_orders')->count());
+            self::assertSame(3, $stock->quantity($this->context, '', $variantUuid), 'the total is untouched');
+            self::assertSame(0, $stock->quantity($this->context, '', $variantUuid, $main));
+            self::assertSame(3, $stock->quantity($this->context, '', $variantUuid, $wh1));
+            self::assertSame($movementsBefore, $this->connection->table('commerce_stock_movements')->count());
+        }
     }
 
     public function testSameCartCannotCreateASecondOrder(): void

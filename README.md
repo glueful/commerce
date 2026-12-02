@@ -97,7 +97,14 @@ literal (escaped) substring filters.
   restocks and incoming transfers but can be drained. Storefront checkout
   claims from the default location and cart availability reads the tenant total.
   Restricted `AdminMountProfile` mounts do not expose the new keys until the
-  host adds them to its allowlist.
+  host adds them to its allowlist. An unknown or another tenant's location in a
+  request body is a 422 on that field.
+- Upgrading to 1.15: run migration 024 with stock writers stopped (or before any
+  pre-1.15 instance serves again). The backfill freezes per-location levels at
+  the totals, and older code writes totals only: a restock by old code leaves
+  stock that no location can sell, a sale by old code leaves drift warnings.
+  `commerce:diagnose` reports any total/level drift. On replicated MySQL the
+  backfill needs `binlog_format=ROW` (the MySQL 8 default).
 - Discounts: list, show, create, update, guarded delete (409 while redeemed)
 - Orders: list, show, cancel, mark paid, fulfill, notes (add + list),
   invoice data

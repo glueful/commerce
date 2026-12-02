@@ -20,8 +20,11 @@ gained optional trailing location parameters.
   (`locations.default`, `locations.archive`, `locations.unarchive`), all in domain `inventory`.
   Archiving is refused for the default location and for one that still holds stock.
 - **Per-location stock levels** (`commerce_stock_levels`): `StockRepository` claims, adjusts and
-  restocks at a location (`null` = the default), keeping the tenant total in step; drift between the
-  total and the sum of levels is logged as `commerce.stock.drift` and writes nothing.
+  restocks at a location (`null` = the default), keeping the tenant total in step. Every claim is
+  bounded by both the location's level and the tenant total. It is refused and logged as
+  `commerce.stock.drift` only when the location covers the claim but the total does not; otherwise
+  the bound is silent (a location that is short refuses the claim with no warning). A refused claim
+  writes nothing.
 - **Idempotent stock transfers** (`commerce_stock_transfers`): `stock.transfer`
   (POST `/stock/transfers`) moves lines between two locations in one transaction, keyed by
   `idempotency_key` (at most 64 characters). It returns 201 when fresh, 200 on replay, 409 when the
@@ -48,12 +51,33 @@ gained optional trailing location parameters.
   claimed from, or to the default location if that location has since been archived.
 - **Archived locations** reject claims, adjustments, restocks and incoming transfers, but can be
   drained by transferring stock out.
+- **Location references in request bodies** (`stock.adjust` `location_uuid`, `stock.transfer`
+  `from`/`to`, draft-order `stock_location_uuid`): an unknown or another tenant's location, like an
+  archived one, is a 422 field error on that field (`Unknown stock location.`). Path lookups
+  (`/locations/{uuid}`, `/stock/transfers/{uuid}`) stay a 404.
+- **`stock.adjust` edge cases**: an untracked variant has no per-location levels, so its response
+  carries `location_quantity` 0 while `quantity` still reflects the adjustment; a negative delta
+  the chosen location cannot cover is a 422 on `quantity` and writes nothing.
 
 ### Migration
+- **Upgrade: run migration 024 with stock writers stopped**, or at least before any pre-1.15 app
+  instance serves traffic again (no rolling deploy across it). The backfill freezes each tracked
+  variant's level at its total; code older than 1.15 keeps writing the total only. A restock by old
+  code afterwards leaves the total above the sum of levels, and that surplus cannot be sold from any
+  location; a sale by old code leaves the total below it, so later claims can be refused with
+  `commerce.stock.drift` warnings.
+  `commerce:diagnose` lists every variant whose total and levels disagree, with both numbers.
 - Migration 024 is idempotent. For each tenant that has stock it creates a `MAIN` default location,
-  inserts a level row at that default for every tracked `commerce_stock` row, and backfills
-  `location_uuid` on movements and `stock_location_uuid` on orders and order lines with the tenant's
-  default, so an old order's restock cannot be redirected by a later default change.
+  inserts a level row at that default for every tracked `commerce_stock` row that has no level row
+  anywhere, and backfills `location_uuid` on movements and `stock_location_uuid` on finalized orders
+  and their lines with the tenant's default, so an old order's restock cannot be redirected by a
+  later default change. Draft orders and their lines stay unstamped, so a draft still claims from
+  whatever is the default when it is finalized.
+- MySQL: the level backfill uses `RAND()` inside `INSERT ... SELECT`; replicated setups need
+  `binlog_format=ROW` (the MySQL 8 default).
+- Rolling 024 back (`down()`) drops every location, level and transfer, so the per-location split
+  and the transfer history are lost; `commerce_stock.quantity` stays the authoritative total and
+  single-location behaviour is unchanged.
 - Legacy stock without level rows is adopted into the default location the first time it is touched.
 
 ### Notes

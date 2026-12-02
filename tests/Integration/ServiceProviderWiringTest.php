@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tests\Integration;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Container\Container;
 use Glueful\Container\Definition\FactoryDefinition;
 use Glueful\Container\Loader\DefaultServicesLoader;
 use Glueful\Extensions\Commerce\Cart\CartPruner;
@@ -30,6 +31,9 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminDiscountController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminOrderController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminProductController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
+use Glueful\Extensions\Commerce\Http\DTOs\StockAdjustmentData;
+use Glueful\Extensions\Commerce\Http\DTOs\StockLocationListQuery;
 use Glueful\Extensions\Commerce\Http\Storefront\CartController;
 use Glueful\Extensions\Commerce\Http\Storefront\CategoryController;
 use Glueful\Extensions\Commerce\Http\Storefront\CheckoutController;
@@ -38,7 +42,12 @@ use Glueful\Extensions\Commerce\Http\Storefront\ProductController;
 use Glueful\Extensions\Commerce\Http\Storefront\ReviewController;
 use Glueful\Extensions\Commerce\Http\DTOs\StoreReviewData;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
 use Glueful\Extensions\Commerce\Orders\ExpiryService;
 use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
@@ -220,6 +229,82 @@ final class ServiceProviderWiringTest extends CommerceTestCase
         self::assertInstanceOf(FactoryDefinition::class, $definitions[CheckoutService::class]);
     }
 
+    /**
+     * Stock locations (1.15.0): every new or widened factory resolves through the
+     * REAL provider definitions in a real {@see Container} (production-mode
+     * loader), and the resolved graph is one shared, working object graph --
+     * not just array entries.
+     */
+    public function testStockLocationFactoriesResolveThroughTheRealProvider(): void
+    {
+        $this->bind(ApplicationContext::class, $this->context);
+        $container = new Container(
+            (new DefaultServicesLoader())->load(
+                CommerceServiceProvider::services(),
+                CommerceServiceProvider::class,
+                prod: true
+            ),
+            $this->contextContainer()
+        );
+        // Services that resolve collaborators through app($context, ...) see the same graph.
+        $this->context->setContainer($container);
+
+        foreach (
+            [
+                StockLocationRepository::class,
+                StockTransferRepository::class,
+                StockMovementRepository::class,
+                StockLocationResolver::class,
+                StockLocationService::class,
+                StockRepository::class,
+                InventoryService::class,
+                AdminStockController::class,
+                AdminStockLocationController::class,
+            ] as $id
+        ) {
+            self::assertInstanceOf($id, $container->get($id), $id);
+            self::assertSame($container->get($id), $container->get($id), "shared: {$id}");
+        }
+
+        $location = $container->get(StockLocationService::class)
+            ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1']);
+        $main = $container->get(StockLocationResolver::class)->defaultFor($this->context, '');
+
+        $index = $container->get(AdminStockLocationController::class)
+            ->index(new StockLocationListQuery(), Request::create('/x'));
+        self::assertSame(200, $index->getStatusCode());
+        self::assertSame(['MAIN', 'WH1'], array_column($this->json($index)['data'], 'code'));
+
+        $container->get(StockRepository::class)->ensureRow($this->context, '', 'varwiring001', true);
+        $adjusted = $container->get(AdminStockController::class)->adjust(
+            new StockAdjustmentData(delta: 5, location_uuid: (string) $location['uuid']),
+            Request::create('/x', 'POST'),
+            'varwiring001'
+        );
+        self::assertSame(200, $adjusted->getStatusCode(), (string) $adjusted->getContent());
+        self::assertSame(5, $this->json($adjusted)['data']['location_quantity']);
+
+        $transfer = $container->get(InventoryService::class)->transfer(
+            $this->context,
+            (string) $location['uuid'],
+            $main,
+            [['variant_uuid' => 'varwiring001', 'quantity' => 2]],
+            'wiring-key'
+        );
+        $shown = $container->get(AdminStockController::class)
+            ->showTransfer(Request::create('/x'), (string) $transfer['transfer']['uuid']);
+        self::assertSame(200, $shown->getStatusCode());
+        self::assertSame(
+            2,
+            $container->get(StockRepository::class)->quantity($this->context, '', 'varwiring001', $main)
+        );
+        self::assertSame(
+            1,
+            $container->get(StockMovementRepository::class)
+                ->paginate($this->context, '', ['reason' => 'transfer_in'], 1, 10)['total']
+        );
+    }
+
     public function testMigrationClassesAreInstantiable(): void
     {
         foreach ([
@@ -283,6 +368,13 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             AdminStockController::class,
             AdminDiscountController::class,
             AdminOrderController::class,
+            // Stock locations (1.15.0).
+            StockLocationRepository::class,
+            StockTransferRepository::class,
+            StockMovementRepository::class,
+            StockLocationResolver::class,
+            StockLocationService::class,
+            AdminStockLocationController::class,
         ];
     }
 

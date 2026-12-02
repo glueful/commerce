@@ -637,6 +637,14 @@ final class StockLocationRaceTest extends CommerceTestCase
                 ($openingQuantity - 6) + $elsewhere,
                 'beyond the opening balance, the levels hold exactly the two increments'
             );
+            // The parent resolved its (null) location after the default moved, so its
+            // increment landed at the NEW default. A memoised or stale default would put
+            // it at MAIN and still satisfy the sums above.
+            self::assertGreaterThanOrEqual(
+                1,
+                $levels[$wh1] ?? 0,
+                'the parent\'s increment landed at the new default WH1'
+            );
         } finally {
             $this->tearDownLane($tenant);
         }
