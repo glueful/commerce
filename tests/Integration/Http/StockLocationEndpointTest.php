@@ -335,6 +335,13 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
             $this->call($router, 'POST', '/stock/transfers', [...$valid, 'to' => $main])->getStatusCode(),
             'from == to is refused by the service'
         );
+        // A3: duplicate lines summing past PHP_INT_MAX are a 422 on `lines`, not a 500.
+        $overflow = $this->call($router, 'POST', '/stock/transfers', [...$valid, 'lines' => [
+            ['variant_uuid' => $variant, 'quantity' => PHP_INT_MAX],
+            ['variant_uuid' => $variant, 'quantity' => PHP_INT_MAX],
+        ]]);
+        self::assertSame(422, $overflow->getStatusCode());
+        self::assertArrayHasKey('lines', $this->json($overflow)['error']['details']);
         // Ruling R12: an unknown body location is a field-level 422, not a 404.
         foreach (['from', 'to'] as $field) {
             $unknown = $this->call($router, 'POST', '/stock/transfers', [...$valid, $field => 'nosuchlocat1']);

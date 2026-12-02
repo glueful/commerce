@@ -368,8 +368,9 @@ final class InventoryService
 
     /**
      * Validates the RAW lines first (so `[{A,5},{A,-2}]` is rejected rather than
-     * netted to a move of 3), then sums duplicate variants and sorts by variant
-     * uuid: a deterministic lock order and an order-insensitive request hash.
+     * netted to a move of 3), then sums duplicate variants (a sum past
+     * PHP_INT_MAX is a 422 on `lines`) and sorts by variant uuid: a
+     * deterministic lock order and an order-insensitive request hash.
      *
      * @param array<mixed> $lines
      * @return list<array{variant_uuid: string, quantity: int}>
@@ -390,7 +391,14 @@ final class InventoryService
                     'Each line needs a variant_uuid and a whole quantity greater than zero.'
                 );
             }
-            $merged[$variant] = ($merged[$variant] ?? 0) + $quantity;
+            // Duplicate lines are summed; a sum past PHP_INT_MAX would turn into a float
+            // (a TypeError, i.e. a 500, further down), so it is refused here. There is no
+            // house maximum-quantity rule to apply instead.
+            $sum = $merged[$variant] ?? 0;
+            if ($quantity > PHP_INT_MAX - $sum) {
+                throw ValidationException::forField('lines', 'The total quantity of a variant is too large.');
+            }
+            $merged[$variant] = $sum + $quantity;
         }
 
         ksort($merged, SORT_STRING);

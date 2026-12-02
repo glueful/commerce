@@ -268,6 +268,40 @@ final class StockTransferTest extends CommerceTestCase
         self::assertSame(5, $this->stock->quantity($this->context, '', self::A, $wh1));
     }
 
+    /** A3: duplicate lines whose sum would pass PHP_INT_MAX are a 422 on `lines`, never a TypeError. */
+    public function testDuplicateLinesSummingPastIntMaxAreAFieldError(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [
+                ['variant_uuid' => self::A, 'quantity' => PHP_INT_MAX],
+                ['variant_uuid' => self::A, 'quantity' => 1],
+            ], 'key-overflow');
+            self::fail('Expected a validation error.');
+        } catch (ValidationException $e) {
+            self::assertSame(['lines' => ['The total quantity of a variant is too large.']], $e->errors());
+        }
+
+        // Exactly PHP_INT_MAX is still a valid (here: short) request, not an overflow.
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [
+                ['variant_uuid' => self::A, 'quantity' => PHP_INT_MAX - 1],
+                ['variant_uuid' => self::A, 'quantity' => 1],
+            ], 'key-max');
+            self::fail('Expected a shortage.');
+        } catch (StockTransferShortageException $e) {
+            self::assertSame(
+                [['variant_uuid' => self::A, 'requested' => PHP_INT_MAX, 'available' => 10]],
+                $e->shortages
+            );
+        }
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::A, $main));
+    }
+
     public function testNegativeDuplicateIsRejectedNotNetted(): void
     {
         $this->seedTracked(self::A, 10);
