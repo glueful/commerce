@@ -292,11 +292,12 @@ final class StockNotNullBackfillTest extends CommerceTestCase
         $result = $catalog->stockForProduct($context, $product['uuid']);
         // Stock locations Task 8: `locations` is an additive key; the existing three are unchanged.
         // The variant was created tracked (so it got a default-location level row at 0) before the
-        // backfill flipped it to untracked, so that real level row is reported as stored.
+        // backfill flipped it to untracked. Spec §6.2 (A4): an untracked variant has no levels, so
+        // that leftover row is not reported: `locations` is empty.
         $item = $result['items'][0];
         unset($item['locations']);
         self::assertSame(['variant_uuid' => $variantUuid, 'tracked' => false, 'quantity' => 0], $item);
-        self::assertSame([0], array_column($result['items'][0]['locations'], 'quantity'));
+        self::assertSame([], $result['items'][0]['locations']);
     }
 
     /**
