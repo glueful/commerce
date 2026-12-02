@@ -110,7 +110,8 @@ final class StockRepository
      * Claims `$quantity` at the location (null = default) and from the total.
      * `false` when the location is short (no warning) or when the location
      * covers it but the total does not (drift: `commerce.stock.drift` is
-     * logged); either way nothing is written.
+     * logged); either way nothing is written. An untracked or missing stock
+     * row is `false` at once, with no locking read.
      */
     public function decrement(
         ApplicationContext $context,
@@ -121,6 +122,14 @@ final class StockRepository
     ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
+        }
+
+        // An untracked (or missing) row can never be claimed. Decided by a plain read,
+        // before any scope or locking read: adoption's `FOR UPDATE` on the stock row
+        // would otherwise run first, and MySQL keeps a row lock taken after a
+        // savepoint even when the savepoint is rolled back.
+        if ($this->trackedState($context, $tenant, $variantUuid) !== true) {
+            return false;
         }
 
         return (bool) StockWriteScope::run($context, function () use (
