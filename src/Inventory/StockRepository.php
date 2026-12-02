@@ -298,6 +298,46 @@ SQL,
     }
 
     /**
+     * What a {@see self::decrement()} at `$locationUuid` could actually take
+     * right now, for reporting "available" in a short-stock conflict.
+     *
+     * Not the raw level: a refused decrement undoes its own lazy adoption
+     * (§7.3), so an unadopted variant's level reads 0 afterwards although its
+     * legacy balance is claimable at the default; and under drift (§7.1) a claim
+     * is bounded by BOTH the level and the tenant total, so a level above the
+     * total overstates it. Therefore:
+     *  - no level rows (unadopted/untracked): the total when `$locationUuid` is
+     *    the tenant default (where adoption would place it), otherwise 0;
+     *  - otherwise `min(level at the location, total)`.
+     *
+     * A read: never adopts, creates no row, takes no lock. Callers that need
+     * the answer to agree with a claim run it in the claim's own transaction.
+     */
+    public function claimableAt(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        string $locationUuid
+    ): int {
+        $total = $this->quantity($context, $tenant, $variantUuid);
+
+        $levels = $this->levels($context, $tenant, $variantUuid);
+        if ($levels === []) {
+            return $locationUuid === $this->locations->defaultFor($context, $tenant) ? $total : 0;
+        }
+
+        $level = 0;
+        foreach ($levels as $row) {
+            if ($row['location_uuid'] === $locationUuid) {
+                $level = $row['quantity'];
+                break;
+            }
+        }
+
+        return min($level, $total);
+    }
+
+    /**
      * Whitelisted product->variant stock read projection (single-page product
      * editor plan, Task A4): the product's variants are the FROM side,
      * `commerce_stock` LEFT-joined on `variant_uuid` (never the reverse) so a

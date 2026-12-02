@@ -1,0 +1,382 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Glueful\Extensions\Commerce\Tests\Integration\Orders;
+
+use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Catalog\AddonRepository;
+use Glueful\Extensions\Commerce\Catalog\CatalogService;
+use Glueful\Extensions\Commerce\Catalog\ProductRepository;
+use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
+use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
+use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
+use Glueful\Extensions\Commerce\Discounts\DiscountService;
+use Glueful\Extensions\Commerce\Http\Admin\AdminOrderDraftController;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
+use Glueful\Extensions\Commerce\Orders\DraftAttemptRepository;
+use Glueful\Extensions\Commerce\Orders\DraftCleanupService;
+use Glueful\Extensions\Commerce\Orders\DraftConflictException;
+use Glueful\Extensions\Commerce\Orders\DraftFinalizationService;
+use Glueful\Extensions\Commerce\Orders\DraftOrderService;
+use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
+use Glueful\Extensions\Commerce\Orders\OrderRepository;
+use Glueful\Extensions\Commerce\Orders\PurchasableLineResolver;
+use Glueful\Extensions\Commerce\Pricing\PricingEngine;
+use Glueful\Extensions\Commerce\Pricing\TaxQuote;
+use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
+use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
+use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Http\Exceptions\Client\NotFoundException;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response as HttpResponse;
+
+/**
+ * Stock locations spec §7.5: admin draft orders choose the location a finalize
+ * claims from; no location means the default, resolved at finalize.
+ */
+final class DraftLocationClaimTest extends CommerceTestCase
+{
+    private const TENANT = '';
+    private const KEY = 'finalize-key-0000001';
+
+    private StockRepository $stock;
+    private StockLocationResolver $resolver;
+    private StockLocationService $locations;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $repository = new StockLocationRepository();
+        $this->resolver = new StockLocationResolver($repository);
+        $this->locations = new StockLocationService($repository, $this->resolver, new SentinelTenantResolver());
+        $this->stock = new StockRepository(null, $this->resolver);
+    }
+
+    public function testDraftCreateAcceptsAndProjectsStockLocation(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $wh2 = $this->createLocation('WH2');
+
+        $created = $this->json($this->controller()->store($this->request(['stock_location_uuid' => $wh1])));
+        self::assertSame($wh1, $created['data']['stock_location_uuid']);
+        $uuid = (string) $created['data']['uuid'];
+
+        $plain = $this->json($this->controller()->store($this->request([])));
+        self::assertNull($plain['data']['stock_location_uuid']);
+
+        // Omitted = unchanged; a value replaces; explicit null clears.
+        $kept = $this->json($this->controller()->update($this->request(['customer_name' => 'Ann']), $uuid));
+        self::assertSame($wh1, $kept['data']['stock_location_uuid']);
+        $moved = $this->json($this->controller()->update($this->request(['stock_location_uuid' => $wh2]), $uuid));
+        self::assertSame($wh2, $moved['data']['stock_location_uuid']);
+        $cleared = $this->json($this->controller()->update($this->request(['stock_location_uuid' => null]), $uuid));
+        self::assertNull($cleared['data']['stock_location_uuid']);
+    }
+
+    public function testDraftRejectsArchivedOrForeignLocation(): void
+    {
+        $archived = $this->createLocation('OLD');
+        $this->locations->archive($this->context, $archived);
+
+        $response = $this->controller()->store($this->request(['stock_location_uuid' => $archived]));
+        self::assertSame(422, $response->getStatusCode());
+        self::assertArrayHasKey('stock_location_uuid', $this->json($response)['error']['details']);
+
+        $foreign = 'foreignloc01';
+        $this->connection->table('commerce_stock_locations')->insert([
+            'uuid' => $foreign,
+            'tenant_uuid' => 'othertenant',
+            'name' => 'Elsewhere',
+            'code' => 'ELS',
+            'kind' => 'store',
+            'status' => 'active',
+            'revision' => 0,
+        ]);
+        foreach ([$foreign, 'nosuchlocat1'] as $bad) {
+            try {
+                $this->controller()->store($this->request(['stock_location_uuid' => $bad]));
+                self::fail('An unknown or foreign location must be a 404.');
+            } catch (NotFoundException) {
+                self::assertSame(0, $this->connection->table('commerce_orders')->count());
+            }
+        }
+
+        $uuid = (string) $this->json($this->controller()->store($this->request([])))['data']['uuid'];
+        $update = $this->controller()->update($this->request(['stock_location_uuid' => $archived]), $uuid);
+        self::assertSame(422, $update->getStatusCode());
+        $this->expectException(NotFoundException::class);
+        $this->controller()->update($this->request(['stock_location_uuid' => $foreign]), $uuid);
+    }
+
+    public function testFinalizeClaimsFromTheDraftLocationAndStampsLines(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $variant = $this->seedVariant('SKU-LOC-1');
+        $untracked = $this->seedVariant('SKU-LOC-U', tracked: false);
+        $this->stock->increment($this->context, self::TENANT, $variant, 5, $wh1);
+
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $variant, 2);
+        $this->addLine($uuid, $untracked, 1);
+
+        $response = $this->finalize($uuid);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getContent());
+
+        self::assertSame(3, $this->stock->quantity($this->context, self::TENANT, $variant, $wh1));
+        self::assertSame(0, $this->stock->quantity($this->context, self::TENANT, $variant, $this->main()));
+        self::assertSame(3, $this->stock->quantity($this->context, self::TENANT, $variant));
+        self::assertSame($wh1, $this->orderRow($uuid)['stock_location_uuid']);
+
+        $stamps = [];
+        foreach ($this->lines($uuid) as $line) {
+            $stamps[(string) $line['variant_uuid']] = $line['stock_location_uuid'];
+        }
+        self::assertSame([$variant => $wh1, $untracked => null], $stamps);
+
+        $movements = $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)->get();
+        self::assertCount(1, $movements);
+        self::assertSame($wh1, $movements[0]['location_uuid']);
+        self::assertSame(-2, (int) $movements[0]['delta']);
+    }
+
+    public function testFinalizeShortAtLocationReportsLocationAvailable(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $variant = $this->seedVariant('SKU-LOC-2');
+        $this->stock->increment($this->context, self::TENANT, $variant, 10);
+        $this->stock->increment($this->context, self::TENANT, $variant, 1, $wh1);
+
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $variant, 2);
+
+        $response = $this->finalize($uuid);
+
+        self::assertSame(409, $response->getStatusCode());
+        $details = $this->json($response)['error']['details'];
+        self::assertSame(DraftConflictException::LINE_CONFLICTS, $details['conflict']);
+        self::assertSame(1, $details['lines'][0]['available']);
+        self::assertSame(11, $this->stock->quantity($this->context, self::TENANT, $variant));
+        self::assertSame(10, $this->stock->quantity($this->context, self::TENANT, $variant, $this->main()));
+        self::assertSame(1, $this->stock->quantity($this->context, self::TENANT, $variant, $wh1));
+        self::assertSame('draft', (string) $this->orderRow($uuid)['status']);
+        self::assertSame(0, $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)->count());
+    }
+
+    public function testFinalizeRefusesLocationArchivedAfterDraftCreation(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $variant = $this->seedVariant('SKU-LOC-3');
+        $this->stock->increment($this->context, self::TENANT, $variant, 5);
+
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $variant, 1);
+        $this->locations->archive($this->context, $wh1);
+
+        $response = $this->finalize($uuid);
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertArrayHasKey('stock_location_uuid', $this->json($response)['error']['details']);
+        self::assertSame(5, $this->stock->quantity($this->context, self::TENANT, $variant));
+        self::assertSame(5, $this->stock->quantity($this->context, self::TENANT, $variant, $this->main()));
+        self::assertSame('draft', (string) $this->orderRow($uuid)['status']);
+        self::assertSame(0, $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)->count());
+    }
+
+    public function testDraftWithoutLocationClaimsFromDefault(): void
+    {
+        $variant = $this->seedVariant('SKU-LOC-4');
+        $this->stock->increment($this->context, self::TENANT, $variant, 5);
+
+        $uuid = $this->draft(null);
+        $this->addLine($uuid, $variant, 2);
+        self::assertNull($this->orderRow($uuid)['stock_location_uuid']);
+
+        self::assertSame(200, $this->finalize($uuid)->getStatusCode());
+
+        $main = $this->main();
+        self::assertSame(3, $this->stock->quantity($this->context, self::TENANT, $variant, $main));
+        self::assertSame($main, $this->orderRow($uuid)['stock_location_uuid']);
+        self::assertSame($main, $this->lines($uuid)[0]['stock_location_uuid']);
+    }
+
+    // --- helpers ---------------------------------------------------------
+
+    private function createLocation(string $code): string
+    {
+        return (string) $this->locations->create($this->context, ['name' => $code, 'code' => $code])['uuid'];
+    }
+
+    private function main(): string
+    {
+        return $this->resolver->defaultFor($this->context, self::TENANT);
+    }
+
+    private function seedVariant(string $sku, bool $tracked = true): string
+    {
+        $product = (new CatalogService(
+            new ProductRepository(),
+            new VariantRepository(),
+            new SentinelTenantResolver(),
+            $this->stock,
+            null,
+            new ShippingClassRepository()
+        ))->createProduct($this->context, [
+            'slug' => strtolower($sku),
+            'name' => $sku,
+            'type' => 'physical',
+            'status' => 'active',
+            'variants' => [['sku' => $sku, 'option_values' => [], 'price' => 1000, 'currency' => 'USD']],
+        ]);
+        $variant = (string) $product['variants'][0]['uuid'];
+        if (!$tracked) {
+            $this->connection->table('commerce_stock')
+                ->where('variant_uuid', '=', $variant)
+                ->update(['tracked' => false]);
+        }
+
+        return $variant;
+    }
+
+    private function draft(?string $location): string
+    {
+        $body = $location === null ? [] : ['stock_location_uuid' => $location];
+        $response = $this->controller()->store($this->request($body));
+        self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
+
+        return (string) $this->json($response)['data']['uuid'];
+    }
+
+    private function addLine(string $uuid, string $variant, int $quantity): void
+    {
+        $response = $this->controller()->storeLine(
+            $this->request(['variant_uuid' => $variant, 'quantity' => $quantity]),
+            $uuid
+        );
+        self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
+    }
+
+    private function finalize(string $uuid): HttpResponse
+    {
+        $revision = (int) $this->orderRow($uuid)['draft_revision'];
+
+        return $this->controller()->finalize(
+            Request::create(
+                '/commerce/admin/orders/drafts/' . $uuid . '/finalize',
+                'POST',
+                [],
+                [],
+                [],
+                ['CONTENT_TYPE' => 'application/json', 'HTTP_X_IDEMPOTENCY_KEY' => self::KEY],
+                json_encode(['expected_revision' => $revision], JSON_THROW_ON_ERROR)
+            ),
+            $uuid
+        );
+    }
+
+    /** @param array<string,mixed> $body */
+    private function request(array $body): Request
+    {
+        return Request::create(
+            '/commerce/admin/orders/drafts',
+            'POST',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json'],
+            json_encode($body, JSON_THROW_ON_ERROR)
+        );
+    }
+
+    private function controller(): AdminOrderDraftController
+    {
+        $tenants = new SentinelTenantResolver();
+        $discounts = new DiscountRepository();
+        $lines = new PurchasableLineResolver(
+            new VariantRepository(),
+            new ProductRepository(),
+            new AddonRepository(),
+            new ShippingClassRepository()
+        );
+        $shipping = new class implements ShippingRateProvider {
+            public function quote(ApplicationContext $context, array $lines, array $shippingAddress): array
+            {
+                return [];
+            }
+        };
+        $tax = new class implements TaxCalculator {
+            public function quote(ApplicationContext $context, int $taxableAmount, array $shippingAddress): TaxQuote
+            {
+                return new TaxQuote(0);
+            }
+        };
+
+        return new AdminOrderDraftController(
+            $this->context,
+            new DraftOrderService(
+                new OrderRepository(),
+                $lines,
+                new PricingEngine(),
+                $shipping,
+                $tax,
+                $discounts,
+                new DiscountService($discounts, $tenants),
+                new DraftCleanupService(new OrderRepository(), $tenants),
+                $tenants,
+                new MarketplaceMode(),
+                null,
+                $this->resolver
+            ),
+            new DraftFinalizationService(
+                new OrderRepository(),
+                new DraftAttemptRepository(),
+                $lines,
+                new PricingEngine(),
+                $shipping,
+                $tax,
+                $discounts,
+                new DiscountService($discounts, $tenants),
+                $this->stock,
+                new OrderNumberGenerator(),
+                $tenants,
+                new MarketplaceMode(),
+                $this->resolver
+            )
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function orderRow(string $uuid): array
+    {
+        $row = $this->connection->table('commerce_orders')->where('uuid', '=', $uuid)->first();
+        self::assertIsArray($row);
+
+        return $row;
+    }
+
+    /** @return list<array<string,mixed>> */
+    private function lines(string $uuid): array
+    {
+        return $this->connection->table('commerce_order_lines')
+            ->where('order_uuid', '=', $uuid)
+            ->orderBy('id', 'ASC')
+            ->get();
+    }
+
+    /** @return array<string,mixed> */
+    private function json(HttpResponse $response): array
+    {
+        $decoded = json_decode((string) $response->getContent(), true);
+        self::assertIsArray($decoded);
+
+        return $decoded;
+    }
+}

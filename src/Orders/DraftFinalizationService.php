@@ -12,6 +12,8 @@ use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Events\OrderPlaced;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
@@ -151,8 +153,10 @@ final class DraftFinalizationService
         private OrderNumberGenerator $numbers,
         private CurrentTenantResolver $tenants,
         private ?MarketplaceMode $marketplace = null,
+        private ?StockLocationResolver $locations = null,
     ) {
         $this->marketplace ??= new MarketplaceMode();
+        $this->locations ??= new StockLocationResolver(new StockLocationRepository());
     }
 
     /**
@@ -291,8 +295,16 @@ final class DraftFinalizationService
         $taxQuote = $this->resolveTax($context, $priced, $discount, $preTax, $shippingAddress);
         $totals = $this->pricing->price($priced, $discount, $quote, $taxQuote);
 
-        // 7. Stock, claimed atomically per tracked line.
-        $this->claimStock($context, $tenant, $resolved);
+        // 7. Stock, claimed atomically per tracked line from ONE location: the
+        //    draft's own, else the default. Resolved (and refused if archived
+        //    since the draft was written) BEFORE anything is claimed.
+        $stockLocation = $this->locations->resolveActive(
+            $context,
+            $tenant,
+            isset($order['stock_location_uuid']) ? (string) $order['stock_location_uuid'] : null,
+            'stock_location_uuid'
+        );
+        $this->claimStock($context, $tenant, $resolved, $stockLocation);
 
         // 8. The number: exactly one allocation, after every refusing check.
         $number = $this->numbers->next($context, $tenant);
@@ -300,10 +312,14 @@ final class DraftFinalizationService
         // 9. Authoritative snapshots replace the advisory ones IN PLACE (stable
         //    line uuids -- no duplicate insertion), then the movement rows.
         foreach ($resolved as $entry) {
+            $changes = $this->lineChanges($entry['resolved']);
+            if ($this->stock->isTracked($context, $tenant, $entry['resolved']->variantUuid)) {
+                $changes['stock_location_uuid'] = $stockLocation;
+            }
             db($context)->table('commerce_order_lines')
                 ->where('uuid', '=', $entry['line_uuid'])
                 ->where('order_uuid', '=', $uuid)
-                ->update($this->lineChanges($entry['resolved']));
+                ->update($changes);
         }
         foreach ($resolved as $entry) {
             if (!$this->stock->isTracked($context, $tenant, $entry['resolved']->variantUuid)) {
@@ -315,7 +331,8 @@ final class DraftFinalizationService
                 $entry['resolved']->variantUuid,
                 -$entry['resolved']->quantity,
                 'order',
-                $uuid
+                $uuid,
+                $stockLocation
             );
         }
 
@@ -342,7 +359,7 @@ final class DraftFinalizationService
         //     `not_draft` conflict an EARLY discovery of the same fact produces, so
         //     the client branches on one discriminator either way.
         try {
-            $this->stampFinalizedFields($context, $tenant, $uuid, $number, $totals, $quote, $discount);
+            $this->stampFinalizedFields($context, $tenant, $uuid, $number, $totals, $quote, $discount, $stockLocation);
             $this->orders->finalizeDraftTransition($context, $tenant, $uuid);
         } catch (DraftConflictException $e) {
             throw $e;
@@ -779,8 +796,12 @@ final class DraftFinalizationService
      *
      * @param list<array{line_uuid: string, resolved: ResolvedLine}> $resolved
      */
-    private function claimStock(ApplicationContext $context, string $tenant, array $resolved): void
-    {
+    private function claimStock(
+        ApplicationContext $context,
+        string $tenant,
+        array $resolved,
+        string $stockLocation
+    ): void {
         $conflicts = [];
 
         foreach ($resolved as $entry) {
@@ -788,7 +809,7 @@ final class DraftFinalizationService
             if (!$this->stock->isTracked($context, $tenant, $line->variantUuid)) {
                 continue;
             }
-            if ($this->stock->decrement($context, $tenant, $line->variantUuid, $line->quantity)) {
+            if ($this->stock->decrement($context, $tenant, $line->variantUuid, $line->quantity, $stockLocation)) {
                 continue;
             }
 
@@ -799,7 +820,7 @@ final class DraftFinalizationService
                 'product_name' => $line->productName,
                 'quantity' => $line->quantity,
                 'reason' => self::LINE_STOCK,
-                'available' => $this->stock->quantity($context, $tenant, $line->variantUuid),
+                'available' => $this->stock->claimableAt($context, $tenant, $line->variantUuid, $stockLocation),
             ];
         }
 
@@ -860,14 +881,15 @@ final class DraftFinalizationService
         string $number,
         Totals $totals,
         ?ShippingQuote $quote,
-        ?array $discount
+        ?array $discount,
+        string $stockLocation
     ): void {
         $isDraft = OrderScope::isDraftSql();
         $affected = db($context)->table('commerce_orders')->executeModification(
             <<<SQL
 UPDATE commerce_orders
 SET order_number = ?, placed_at = ?, subtotal = ?, discount_total = ?, shipping_total = ?,
-    tax_total = ?, grand_total = ?, shipping_method = ?, discount_code = ?, updated_at = ?
+    tax_total = ?, grand_total = ?, shipping_method = ?, discount_code = ?, stock_location_uuid = ?, updated_at = ?
 WHERE tenant_uuid = ? AND uuid = ? AND {$isDraft}
 SQL,
             [
@@ -880,6 +902,7 @@ SQL,
                 $totals->grandTotal,
                 $quote?->id,
                 $discount['code'] ?? null,
+                $stockLocation,
                 db($context)->getDriver()->formatDateTime(),
                 $tenant,
                 $uuid,

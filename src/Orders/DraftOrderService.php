@@ -12,6 +12,8 @@ use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
@@ -113,6 +115,7 @@ final class DraftOrderService
         'addresses',
         'shipping_method',
         'discount_code',
+        'stock_location_uuid',
         'subtotal',
         'discount_total',
         'shipping_total',
@@ -134,8 +137,10 @@ final class DraftOrderService
         private CurrentTenantResolver $tenants,
         private ?MarketplaceMode $marketplace = null,
         private ?UserProviderInterface $users = null,
+        private ?StockLocationResolver $locations = null,
     ) {
         $this->marketplace ??= new MarketplaceMode();
+        $this->locations ??= new StockLocationResolver(new StockLocationRepository());
     }
 
     // -----------------------------------------------------------------
@@ -227,7 +232,18 @@ final class DraftOrderService
         $customer = $this->customerChanges($input);
         $uuid = Utils::generateNanoID();
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $mode, $customer, $actorUuid) {
+        return db($context)->transaction(function () use (
+            $context,
+            $tenant,
+            $uuid,
+            $mode,
+            $customer,
+            $actorUuid,
+            $input
+        ) {
+            // Persisted as given; null stays null (the default is resolved at finalize).
+            $customer += $this->stockLocationChange($context, $tenant, $input);
+
             $this->orders->insert($context, array_merge([
                 'uuid' => $uuid,
                 'tenant_uuid' => $tenant,
@@ -299,6 +315,7 @@ final class DraftOrderService
             $draft = $this->loadDraft($context, $tenant, $uuid);
             $expected = $this->expectedRevision($input, $draft);
             $changes = $this->customerChanges($input, $draft);
+            $changes += $this->stockLocationChange($context, $tenant, $input);
 
             $mode = array_key_exists('fulfillment_mode', $input)
                 ? $this->assertMode($input['fulfillment_mode'])
@@ -1171,6 +1188,32 @@ final class DraftOrderService
         }
 
         return trim($raw);
+    }
+
+    /**
+     * The optional claim location (stock locations spec §7.5). Presence-sensitive
+     * like every other draft field: absent = unchanged/unset, explicit null (or
+     * blank) = no location (finalize then claims from the default), a string must
+     * be an ACTIVE location of this tenant -- an unknown/foreign uuid is the
+     * resolver's 404, an archived one a 422 on `stock_location_uuid`.
+     *
+     * @param array<string,mixed> $input
+     * @return array<string,string|null>
+     */
+    private function stockLocationChange(ApplicationContext $context, string $tenant, array $input): array
+    {
+        if (!array_key_exists('stock_location_uuid', $input)) {
+            return [];
+        }
+
+        $value = $this->nullableString($input['stock_location_uuid'], 'stock_location_uuid');
+        if ($value === null) {
+            return ['stock_location_uuid' => null];
+        }
+
+        return [
+            'stock_location_uuid' => $this->locations->resolveActive($context, $tenant, $value, 'stock_location_uuid'),
+        ];
     }
 
     private function nullableString(mixed $raw, string $field): ?string

@@ -674,6 +674,7 @@ SQL,
             'commission_amount' => $commissionSource !== null ? (int) $line['commission_amount'] : 0,
             'addons' => $addons === [] ? null : json_encode($addons, JSON_THROW_ON_ERROR),
             'downloads' => is_array($downloads) ? json_encode($downloads, JSON_THROW_ON_ERROR) : null,
+            'stock_location_uuid' => isset($line['stock_location_uuid']) ? (string) $line['stock_location_uuid'] : null,
         ];
     }
 

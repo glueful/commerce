@@ -16,6 +16,8 @@ use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
 use Glueful\Extensions\Commerce\Orders\ExpiryService;
@@ -50,6 +52,25 @@ final class CheckoutTest extends CommerceTestCase
         $placed = $checkout->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
 
         self::assertSame($quote['totals']->grandTotal, (int) $placed['order']['grand_total']);
+    }
+
+    public function testCheckoutClaimsFromDefaultAndStampsOrderAndLines(): void
+    {
+        [$token, $variantUuid] = $this->seedCartWithLine('SKU-LOC', 5, 2, 1000);
+        $stock = new StockRepository();
+
+        $placed = $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+
+        $main = (new StockLocationResolver(new StockLocationRepository()))->defaultFor($this->context, '');
+        self::assertSame($main, $placed['order']['stock_location_uuid']);
+        self::assertSame(3, $stock->quantity($this->context, '', $variantUuid, $main));
+        $lines = $this->connection->table('commerce_order_lines')
+            ->where('order_uuid', '=', $placed['order']['uuid'])->get();
+        self::assertCount(1, $lines);
+        self::assertSame($main, $lines[0]['stock_location_uuid']);
+        $movement = $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $placed['order']['uuid'])->first();
+        self::assertSame($main, $movement['location_uuid']);
     }
 
     public function testSameCartCannotCreateASecondOrder(): void

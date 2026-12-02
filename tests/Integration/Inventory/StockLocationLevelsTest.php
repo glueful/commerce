@@ -210,6 +210,35 @@ final class StockLocationLevelsTest extends CommerceTestCase
         self::assertSame([], $this->logger->records);
     }
 
+    public function testClaimableAtReportsTheTotalForAnUnadoptedVariantAtTheDefault(): void
+    {
+        $this->insertRawStock(self::VARIANT, 6);
+
+        self::assertSame(6, $this->stock->claimableAt($this->context, '', self::VARIANT, $this->main()));
+        self::assertSame(0, $this->levelRowCount(self::VARIANT), 'a read never adopts');
+    }
+
+    public function testClaimableAtIsZeroForAnUnadoptedVariantElsewhere(): void
+    {
+        $this->insertRawStock(self::VARIANT, 6);
+        $wh1 = $this->createLocation('WH1');
+
+        self::assertSame(0, $this->stock->claimableAt($this->context, '', self::VARIANT, $wh1));
+    }
+
+    public function testClaimableAtIsBoundedByTheTotalWhenTheLevelHasDrifted(): void
+    {
+        $this->seedTracked(100);
+        $this->setTotalDirectly(2);
+        $wh1 = $this->createLocation('WH1');
+
+        self::assertSame(2, $this->stock->claimableAt($this->context, '', self::VARIANT, $this->main()));
+        self::assertSame(0, $this->stock->claimableAt($this->context, '', self::VARIANT, $wh1));
+
+        $this->setTotalDirectly(500);
+        self::assertSame(100, $this->stock->claimableAt($this->context, '', self::VARIANT, $this->main()));
+    }
+
     public function testAdoptionCreatesOneDefaultLevelForUnlevelledStock(): void
     {
         $this->seedTracked(6);

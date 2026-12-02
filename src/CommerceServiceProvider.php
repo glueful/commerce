@@ -1272,7 +1272,8 @@ final class CommerceServiceProvider extends ServiceProvider
             webhooks: $container->get(SellerWebhookOutboxPublisher::class),
             attemptAuthority: self::makeCheckoutAttemptAuthority($container),
             returnUrls: self::makeOrderPaymentReturnUrlProvider($container),
-            logger: self::makeOptionalLogger($container)
+            logger: self::makeOptionalLogger($container),
+            locations: $container->get(StockLocationResolver::class)
         );
     }
 
@@ -1565,7 +1566,8 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(DraftCleanupService::class),
             self::tenantResolver($container),
             $container->get(MarketplaceMode::class),
-            self::makeUserProvider($container)
+            self::makeUserProvider($container),
+            $container->get(StockLocationResolver::class)
         );
     }
 
@@ -1595,7 +1597,8 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(StockRepository::class),
             $container->get(OrderNumberGenerator::class),
             self::tenantResolver($container),
-            $container->get(MarketplaceMode::class)
+            $container->get(MarketplaceMode::class),
+            $container->get(StockLocationResolver::class)
         );
     }
 

@@ -32,6 +32,9 @@ final class UpdateDraftOrderData implements RequestData
         public readonly ?string $phone = null,
         #[Rule('string')]
         public readonly ?string $user_uuid = null,
+        /** Omitted = unchanged; explicit null clears (finalize then uses the default). */
+        #[Rule('string')]
+        public readonly ?string $stock_location_uuid = null,
         public readonly ?array $addresses = null,
         #[Rule('string')]
         public readonly ?string $shipping_method = null,
