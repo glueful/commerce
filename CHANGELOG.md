@@ -91,10 +91,9 @@ gained optional trailing location parameters.
   (`commerce_discount_redemptions_buyer_unique`). The generated name exceeded MySQL's 64-character
   identifier limit, so 005 failed there. PostgreSQL and SQLite keep the generated name their
   existing installs have, so fresh and upgraded installs match.
-- MySQL: migration 024 now names its composite unique index explicitly
-  (`commerce_stock_levels_tenant_variant_location_unique`). The generated name exceeded MySQL's
-  64-character identifier limit, so 024 failed there (it left `commerce_stock_locations` created and
-  `commerce_stock_levels` missing; re-running it after upgrading completes it).
+- Migration 024 works on MySQL: it names its levels unique index explicitly
+  (`commerce_stock_levels_tenant_variant_location_unique`) on every engine, because the generated
+  name is over MySQL's 64-character identifier limit.
 
 ### Notes
 - Storefront checkout claims from the default location; cart availability still reads the tenant
