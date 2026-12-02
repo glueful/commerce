@@ -260,7 +260,8 @@ final class CatalogBreadthTenancyTest extends CommerceTestCase
 
     public function testProductJoinTablesRejectCrossTenantReferences(): void
     {
-        $categoryA = $this->categories(self::TENANT_A)->create($this->context, ['slug' => 'joincat', 'name' => 'Join Cat']);
+        $categoryA = $this->categories(self::TENANT_A)
+            ->create($this->context, ['slug' => 'joincat', 'name' => 'Join Cat']);
         $tagA = $this->tags(self::TENANT_A)->create($this->context, ['slug' => 'jointag', 'name' => 'Join Tag']);
         $attributeA = $this->attributes(self::TENANT_A)->create($this->context, [
             'slug' => 'joinattr',
@@ -269,7 +270,8 @@ final class CatalogBreadthTenancyTest extends CommerceTestCase
         $productB = $this->seedProduct(self::TENANT_B);
 
         try {
-            $this->categories(self::TENANT_B)->setProductCategories($this->context, $productB['uuid'], [$categoryA['uuid']]);
+            $this->categories(self::TENANT_B)
+                ->setProductCategories($this->context, $productB['uuid'], [$categoryA['uuid']]);
             self::fail('expected ValidationException');
         } catch (ValidationException $e) {
             self::assertArrayHasKey('category_uuids', $e->firstErrors());
@@ -544,7 +546,11 @@ final class CatalogBreadthTenancyTest extends CommerceTestCase
 
         foreach ($sentinels as $table => $row) {
             self::assertArrayHasKey($table, $result['tables']);
-            self::assertSame(1, $result['tables'][$table], "Adopter should have found exactly 1 sentinel row in {$table}.");
+            self::assertSame(
+                1,
+                $result['tables'][$table],
+                "Adopter should have found exactly 1 sentinel row in {$table}."
+            );
 
             $adopted = $this->connection->table($table)->where('uuid', '=', $row['uuid'])->first();
             self::assertNotNull($adopted);

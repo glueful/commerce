@@ -137,7 +137,10 @@ final class CheckoutTest extends CommerceTestCase
         } finally {
             self::assertSame(0, $this->connection->table('commerce_orders')->count());
             self::assertSame(1, (new StockRepository())->quantity($this->context, '', $variantUuid));
-            self::assertSame('active', $this->connection->table('commerce_carts')->where('uuid', '=', $cart['uuid'])->first()['status']);
+            self::assertSame(
+                'active',
+                $this->connection->table('commerce_carts')->where('uuid', '=', $cart['uuid'])->first()['status']
+            );
         }
     }
 
@@ -155,7 +158,10 @@ final class CheckoutTest extends CommerceTestCase
         } finally {
             self::assertSame(0, $this->connection->table('commerce_orders')->count());
             self::assertSame(2, (new StockRepository())->quantity($this->context, '', $variantUuid));
-            self::assertSame('active', $this->connection->table('commerce_carts')->where('uuid', '=', $cart['uuid'])->first()['status']);
+            self::assertSame(
+                'active',
+                $this->connection->table('commerce_carts')->where('uuid', '=', $cart['uuid'])->first()['status']
+            );
         }
     }
 
@@ -169,7 +175,8 @@ final class CheckoutTest extends CommerceTestCase
             }
         };
 
-        $placed = $this->checkout($failing)->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+        $placed = $this->checkout($failing)
+            ->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
 
         self::assertSame('pending_payment', $placed['order']['status']);
         self::assertSame('init_failed', $placed['payment']['status']);
@@ -226,7 +233,10 @@ final class CheckoutTest extends CommerceTestCase
         $this->checkoutWith($retryRecording, $this->urlProvider())
             ->retryPayment($this->context, $placed['order']);
 
-        self::assertSame("https://shop.test/checkout/return/{$number}", $retryRecording->last?->metadata['callback_url']);
+        self::assertSame(
+            "https://shop.test/checkout/return/{$number}",
+            $retryRecording->last?->metadata['callback_url']
+        );
     }
 
     public function testProviderExceptionMapsToInitFailedWithoutRollingBackTheOrder(): void

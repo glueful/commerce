@@ -147,8 +147,10 @@ final class CommerceTenantPurgeTest extends CommerceTestCase
         }
 
         // The parents themselves are gone for A, intact for B.
-        foreach (['commerce_orders', 'commerce_carts', 'commerce_products', 'commerce_attributes',
-                  'commerce_shipping_zones', 'commerce_refunds'] as $parentTable) {
+        foreach (
+            ['commerce_orders', 'commerce_carts', 'commerce_products', 'commerce_attributes',
+                  'commerce_shipping_zones', 'commerce_refunds'] as $parentTable
+        ) {
             self::assertSame(
                 0,
                 $this->connection->table($parentTable)->where('uuid', '=', $a[$parentTable])->count()

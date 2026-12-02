@@ -78,7 +78,8 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             self::assertTrue($services[$id]['shared'], "Service must be shared: {$id}");
         }
 
-        foreach ([
+        foreach (
+            [
             CatalogService::class,
             InventoryService::class,
             DiscountService::class,
@@ -96,7 +97,8 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             AdminStockController::class,
             AdminDiscountController::class,
             AdminOrderController::class,
-        ] as $id) {
+            ] as $id
+        ) {
             self::assertArrayHasKey('factory', $services[$id], "Missing factory: {$id}");
         }
 
@@ -323,13 +325,15 @@ final class ServiceProviderWiringTest extends CommerceTestCase
 
     public function testMigrationClassesAreInstantiable(): void
     {
-        foreach ([
+        foreach (
+            [
             CreateCommerceCatalogTables::class,
             CreateCommerceInventoryTables::class,
             CreateCommerceCartTables::class,
             CreateCommerceOrderTables::class,
             CreateCommerceDiscountTables::class,
-        ] as $migration) {
+            ] as $migration
+        ) {
             self::assertInstanceOf($migration, new $migration());
         }
     }

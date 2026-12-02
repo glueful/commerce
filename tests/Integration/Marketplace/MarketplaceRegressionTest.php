@@ -1734,7 +1734,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * The manual payout row shape (design spec §2.7's new revision-claim gate
      * sits in front of, but never alters) must stay byte-identical to its
      * pre-MV5b field set for a REAL, currently-`active` seller -- not merely
-     * the "untracked seller_uuid" case {@see testManualPayoutResponseRowStaysByteIdenticalToItsPreMv5aFieldSetWithNoDebt()}
+     * the "untracked seller_uuid" case
+     * {@see testManualPayoutResponseRowStaysByteIdenticalToItsPreMv5aFieldSetWithNoDebt()}
      * already proves.
      */
     public function testManualPayoutRecordStaysByteIdenticalWhenARealActiveSellerExists(): void
@@ -2146,7 +2147,11 @@ final class MarketplaceRegressionTest extends CommerceTestCase
             'GET',
             "/commerce/seller/{$seller['uuid']}/orders"
         ));
-        self::assertSame(404, $readResponse->getStatusCode(), 'a closed seller\'s key must reach NOTHING, not even a read');
+        self::assertSame(
+            404,
+            $readResponse->getStatusCode(),
+            'a closed seller\'s key must reach NOTHING, not even a read'
+        );
 
         $mutateResponse = $this->dispatch($router, $this->apiKeyRequestFor(
             $ownerUuid,
@@ -2401,7 +2406,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * non-partitioned baseline every other master-off checkout test in this
      * file already pins).
      */
-    public function testMasterOffCheckoutWithARealSellerWebhookPublisherWiredIssuesZeroWebhookTableQueriesAndStaysByteIdentical(): void
+    public function testMasterOffCheckoutWithARealWebhookPublisherIssuesNoWebhookQueriesAndStaysByteIdentical(): void
     {
         self::assertFalse((bool) config($this->context, 'commerce.marketplace.enabled', false));
 
@@ -2479,7 +2484,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * depth: the absence holds at the outermost boundary too, not merely
      * inside the database row).
      */
-    public function testMultiSellerOrderPlacedWebhookIsolatesEachSellersPoisonDataAtTheCheckoutBranchAndAcrossTheSellerDeliveryHistorySurface(): void
+    public function testMultiSellerOrderPlacedWebhookIsolatesPoisonDataAtCheckoutAndInDeliveryHistory(): void
     {
         $this->enableMarketplace();
         $this->activateWorkspace(self::TENANT);
@@ -2547,7 +2552,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * NEVER touched (their own longer, separate audit policy); the sweep is
      * cross-tenant, scoped per-DELETE by tenant.
      */
-    public function testPurgeSellerWebhooksCommandPurgesStaleTerminalRowsButKeepsPendingPausedDeliveringAndTombstones(): void
+    public function testPurgeSellerWebhooksPurgesStaleTerminalRowsKeepsPendingPausedDeliveringAndTombstones(): void
     {
         self::assertSame(
             90,
@@ -3376,7 +3381,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * above, extended with `interactive_session` (the JWT-interactive-only
      * gate {@see \Glueful\Extensions\Commerce\Http\Seller\SellerWebhookController}
      * runs behind) and a fully-wired REAL {@see SellerWebhookController},
-     * mirroring {@see \Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase::buildSellerWebhookController()}'s
+     * mirroring
+     * {@see \Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase::buildSellerWebhookController()}'s
      * exact collaborator graph.
      */
     private function freshSellerWebhookRouter(): Router

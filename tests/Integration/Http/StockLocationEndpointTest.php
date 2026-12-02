@@ -104,21 +104,24 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         // Stale revision -> 409; missing revision -> 422; current revision -> 200.
         $stale = $this->call($router, 'PATCH', '/locations/' . $wh1['uuid'], ['revision' => 7, 'name' => 'X']);
         self::assertSame(409, $stale->getStatusCode());
-        self::assertSame(422, $this->call($router, 'PATCH', '/locations/' . $wh1['uuid'], ['name' => 'X'])->getStatusCode());
-        $updated = $this->call($router, 'PATCH', '/locations/' . $wh1['uuid'], ['revision' => 0, 'name' => 'Warehouse One']);
+        $wh1Path = '/locations/' . $wh1['uuid'];
+        self::assertSame(422, $this->call($router, 'PATCH', $wh1Path, ['name' => 'X'])->getStatusCode());
+        $updated = $this->call($router, 'PATCH', $wh1Path, ['revision' => 0, 'name' => 'Warehouse One']);
         self::assertSame(200, $updated->getStatusCode(), (string) $updated->getContent());
         self::assertSame('Warehouse One', $this->json($updated)['data']['name']);
         self::assertSame(1, $this->json($updated)['data']['revision']);
         self::assertSame(['city' => 'Accra'], $this->json($updated)['data']['address'], 'absent key is left unchanged');
 
         // An explicit null clears the address (presence-sensitive partial update).
-        $cleared = $this->json($this->call($router, 'PATCH', '/locations/' . $wh1['uuid'], ['revision' => 1, 'address' => null]));
+        $cleared = $this->json($this->call($router, 'PATCH', $wh1Path, ['revision' => 1, 'address' => null]));
         self::assertNull($cleared['data']['address']);
 
         $default = $this->call($router, 'POST', '/locations/' . $wh1['uuid'] . '/default');
         self::assertSame(200, $default->getStatusCode(), (string) $default->getContent());
         self::assertTrue($this->json($default)['data']['is_default']);
-        self::assertFalse($this->json($this->call($router, 'GET', '/locations/' . $main['uuid']))['data']['is_default']);
+        self::assertFalse(
+            $this->json($this->call($router, 'GET', '/locations/' . $main['uuid']))['data']['is_default']
+        );
 
         // The default cannot be archived.
         self::assertSame(409, $this->call($router, 'POST', '/locations/' . $wh1['uuid'] . '/archive')->getStatusCode());
@@ -134,7 +137,10 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         self::assertSame(404, $this->call($router, 'GET', '/locations/nosuchlocat1')->getStatusCode());
         self::assertSame(404, $this->call($router, 'POST', '/locations/nosuchlocat1/archive')->getStatusCode());
         // A7: an unknown path location is a 404 even when the body has no revision.
-        self::assertSame(404, $this->call($router, 'PATCH', '/locations/nosuchlocat1', ['name' => 'X'])->getStatusCode());
+        self::assertSame(
+            404,
+            $this->call($router, 'PATCH', '/locations/nosuchlocat1', ['name' => 'X'])->getStatusCode()
+        );
         self::assertSame(
             404,
             $this->call($router, 'PATCH', '/locations/nosuchlocat1', ['revision' => 0, 'name' => 'X'])->getStatusCode()
@@ -147,7 +153,8 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         );
         self::assertSame(
             422,
-            $this->call($router, 'POST', '/locations', ['name' => 'K', 'code' => 'K1', 'kind' => 'depot'])->getStatusCode()
+            $this->call($router, 'POST', '/locations', ['name' => 'K', 'code' => 'K1', 'kind' => 'depot'])
+                ->getStatusCode()
         );
     }
 
@@ -159,7 +166,10 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
 
         $this->adjust($router, $variant, 4, $wh1['uuid']);
 
-        self::assertSame(4, $this->json($this->call($router, 'GET', '/locations/' . $wh1['uuid']))['data']['units_held']);
+        self::assertSame(
+            4,
+            $this->json($this->call($router, 'GET', '/locations/' . $wh1['uuid']))['data']['units_held']
+        );
         self::assertSame(409, $this->call($router, 'POST', '/locations/' . $wh1['uuid'] . '/archive')->getStatusCode());
     }
 
@@ -193,7 +203,12 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
             $this->call($router, 'POST', "/stock/{$variant}/adjust", ['delta' => -4, 'location_uuid' => $wh1['uuid']])
                 ->getStatusCode()
         );
-        $unknown = $this->call($router, 'POST', "/stock/{$variant}/adjust", ['delta' => 1, 'location_uuid' => 'nosuchlocat1']);
+        $unknown = $this->call(
+            $router,
+            'POST',
+            "/stock/{$variant}/adjust",
+            ['delta' => 1, 'location_uuid' => 'nosuchlocat1']
+        );
         self::assertSame(422, $unknown->getStatusCode());
         self::assertArrayHasKey('location_uuid', $this->json($unknown)['error']['details']);
     }
@@ -265,7 +280,10 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         $replay = $this->call($router, 'POST', '/stock/transfers', $body);
         self::assertSame(200, $replay->getStatusCode(), (string) $replay->getContent());
         self::assertSame($transfer, $this->json($replay)['data'], 'a replay returns the same transfer');
-        self::assertSame(4, $this->json($this->call($router, 'GET', '/locations/' . $wh1['uuid']))['data']['units_held']);
+        self::assertSame(
+            4,
+            $this->json($this->call($router, 'GET', '/locations/' . $wh1['uuid']))['data']['units_held']
+        );
 
         $shown = $this->call($router, 'GET', '/stock/transfers/' . $transfer['uuid']);
         self::assertSame(200, $shown->getStatusCode());
@@ -419,11 +437,17 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         }
 
         // Nothing moved on either side.
-        self::assertSame(0, $this->json($this->call($routerB, 'GET', '/locations/' . $whB['uuid']))['data']['units_held']);
+        self::assertSame(
+            0,
+            $this->json($this->call($routerB, 'GET', '/locations/' . $whB['uuid']))['data']['units_held']
+        );
         self::assertSame(0, $this->json($this->call($routerB, 'GET', '/stock/movements?reason=transfer_in'))['total']);
         $this->tenant = $tenantA;
         $routerA = $this->freshRouter();
-        self::assertSame(4, $this->json($this->call($routerA, 'GET', '/locations/' . $whA['uuid']))['data']['units_held']);
+        self::assertSame(
+            4,
+            $this->json($this->call($routerA, 'GET', '/locations/' . $whA['uuid']))['data']['units_held']
+        );
         self::assertSame(1, $this->json($this->call($routerA, 'GET', '/stock/movements?reason=transfer_in'))['total']);
     }
 
@@ -481,7 +505,10 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         $today = gmdate('Y-m-d');
         $yesterday = gmdate('Y-m-d', time() - 86400);
         $tomorrow = gmdate('Y-m-d', time() + 86400);
-        self::assertSame(4, $this->json($this->call($router, 'GET', "/stock/movements?from={$today}&to={$today}"))['total']);
+        self::assertSame(
+            4,
+            $this->json($this->call($router, 'GET', "/stock/movements?from={$today}&to={$today}"))['total']
+        );
         self::assertSame(0, $this->json($this->call($router, 'GET', "/stock/movements?to={$yesterday}"))['total']);
         self::assertSame(0, $this->json($this->call($router, 'GET', "/stock/movements?from={$tomorrow}"))['total']);
         self::assertSame(422, $this->call($router, 'GET', '/stock/movements?from=yesterday')->getStatusCode());
@@ -511,7 +538,9 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
 
         $digital = $this->seedProductWith('breakdown-digital', 'digital');
 
-        $item = $this->json($this->call($router, 'GET', '/products/' . $product['uuid'] . '/stock'))['data']['items'][0];
+        $item = $this->json(
+            $this->call($router, 'GET', '/products/' . $product['uuid'] . '/stock')
+        )['data']['items'][0];
         self::assertSame(['variant_uuid', 'tracked', 'quantity', 'locations'], array_keys($item));
         self::assertSame(10, $item['quantity']);
         self::assertSame(
@@ -519,7 +548,9 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
             $item['locations']
         );
 
-        $digitalItem = $this->json($this->call($router, 'GET', '/products/' . $digital['uuid'] . '/stock'))['data']['items'][0];
+        $digitalItem = $this->json(
+            $this->call($router, 'GET', '/products/' . $digital['uuid'] . '/stock')
+        )['data']['items'][0];
         self::assertSame([], $digitalItem['locations']);
     }
 
@@ -547,7 +578,9 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         self::assertSame([0, 1], array_column($filtered['data'], 'quantity'), 'the level quantity, not the total');
         self::assertSame(['out_of_stock', 'low_stock'], array_column($filtered['data'], 'status'));
 
-        $outOnly = $this->json($this->call($router, 'GET', '/reports/stock?status=out_of_stock&location_uuid=' . $wh1['uuid']));
+        $outOnly = $this->json(
+            $this->call($router, 'GET', '/reports/stock?status=out_of_stock&location_uuid=' . $wh1['uuid'])
+        );
         self::assertSame([$emptiedAtWh1], array_column($outOnly['data'], 'variant_uuid'));
     }
 

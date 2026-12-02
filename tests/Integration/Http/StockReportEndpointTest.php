@@ -168,7 +168,11 @@ final class StockReportEndpointTest extends CommerceTestCase
         $overrideBody = $this->call(threshold: 5);
         self::assertSame(1, $overrideBody['total']);
         self::assertSame(5, $overrideBody['data'][0]['quantity']);
-        self::assertSame(5, $overrideBody['data'][0]['threshold'], 'override value must be echoed, not the config default');
+        self::assertSame(
+            5,
+            $overrideBody['data'][0]['threshold'],
+            'override value must be echoed, not the config default'
+        );
     }
 
     public function testThresholdOverrideAboveMaxReturns422NotServerError(): void
@@ -277,7 +281,16 @@ final class StockReportEndpointTest extends CommerceTestCase
         $tenants = $this->tenantResolver(self::TENANT);
         $locationRepository = new StockLocationRepository();
         $resolver = new StockLocationResolver($locationRepository);
-        $inventory = new InventoryService(new StockRepository(null, $resolver), $tenants, null, null, null, null, null, $resolver);
+        $inventory = new InventoryService(
+            new StockRepository(null, $resolver),
+            $tenants,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $resolver
+        );
         $wh1 = (new StockLocationService($locationRepository, $resolver, $tenants))
             ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1'])['uuid'];
         $catalog = new CatalogService(

@@ -58,13 +58,11 @@ use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\TestPayoutCollector;
+use Glueful\Extensions\Commerce\Tests\Support\ThrowingQueueManager;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
-use Glueful\Extensions\Contracts\Payments\DestinationStatus;
 use Glueful\Extensions\Contracts\Payments\PayoutCollector;
-use Glueful\Extensions\Contracts\Payments\PayoutDestination;
-use Glueful\Extensions\Contracts\Payments\PayoutRequest;
 use Glueful\Extensions\Contracts\Payments\PayoutResult;
-use Glueful\Extensions\Contracts\Payments\PayoutStatusResult;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Queue\QueueManager;
 use Symfony\Component\HttpFoundation\Request;
@@ -80,7 +78,8 @@ use Symfony\Component\HttpFoundation\Request;
  * stock movements never do; a suspended seller's capture starts `paused`;
  * both capture-vs-suspension orderings (DETERMINISTIC/sequential here --
  * this single-connection SQLite harness cannot produce a genuine concurrent
- * race; see this class's own note on {@see self::testCaptureFirstThenSuspensionOrderingLeavesTheAlreadyWrittenDeliveryPendingAndSubsequentCapturesPaused()}
+ * race; see this class's own note on
+ * {@see self::testCaptureThenSuspensionLeavesTheWrittenDeliveryPendingAndLaterCapturesPaused()}
  * for exactly what a live pgsql two-connection lane (Task 8) must still
  * verify); an injected outbox failure rolls back the enclosing business
  * transition; master-off is a zero-query no-op and an active marketplace
@@ -435,7 +434,8 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
 
         // Checkout decrement -- StockRepository::decrement() directly, never InventoryService::adjust().
         $token = $this->cartWithLines([[$product, 1]]);
-        $order = $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std')['order'];
+        $order = $this->checkout()
+            ->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std')['order'];
         self::assertCount(1, $this->eventsFor('sellerAAAA01'), 'checkout decrement must not emit stock.adjusted');
 
         // Operator cancel restock -- AdminOrderController::releaseStock(), never InventoryService::adjust().
@@ -576,7 +576,7 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
      * suspend() issued from two separate connections racing to claim the SAME seller revision,
      * proving the row-level lock itself (not just sequential ordering) is what serializes them.
      */
-    public function testCaptureFirstThenSuspensionOrderingLeavesTheAlreadyWrittenDeliveryPendingAndSubsequentCapturesPaused(): void
+    public function testCaptureThenSuspensionLeavesTheWrittenDeliveryPendingAndLaterCapturesPaused(): void
     {
         $this->activateMarketplace();
         $this->seedSeller('sellerAAAA01', 'Seller A');
@@ -692,7 +692,11 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
             static fn (string $sql): bool => str_starts_with($sql, 'SELECT')
                 && (str_contains($sql, 'commerce_product_variants') || str_contains($sql, 'commerce_products'))
         ));
-        self::assertSame([], $payloadReads, 'master-off adjust() must not run the webhook payload variant/product SELECTs');
+        self::assertSame(
+            [],
+            $payloadReads,
+            'master-off adjust() must not run the webhook payload variant/product SELECTs'
+        );
         self::assertSame(0, $this->connection->table('commerce_seller_webhook_events')->count());
     }
 
@@ -1046,7 +1050,8 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
                 'currency' => 'USD',
             ]],
         ]);
-        (new StockRepository())->increment($this->context, self::TENANT, (string) $product['variants'][0]['uuid'], $stock);
+        (new StockRepository())
+            ->increment($this->context, self::TENANT, (string) $product['variants'][0]['uuid'], $stock);
 
         $this->connection->table('commerce_products')
             ->where('uuid', '=', $product['uuid'])
@@ -1209,49 +1214,5 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
         self::assertNotEmpty($matching, "No captured event of type '{$eventType}'.");
 
         return $matching[count($matching) - 1];
-    }
-}
-
-/** Minimal collector: only transfer() (PAID) is exercised by this suite's provider-payout test. */
-final class TestPayoutCollector implements PayoutCollector
-{
-    /** @param list<PayoutResult> $queue */
-    public function __construct(private array $queue)
-    {
-    }
-
-    public function transfer(ApplicationContext $context, PayoutDestination $destination, PayoutRequest $request): PayoutResult
-    {
-        if ($this->queue === []) {
-            throw new \RuntimeException('TestPayoutCollector queue exhausted.');
-        }
-
-        return array_shift($this->queue);
-    }
-
-    public function status(ApplicationContext $context, PayoutDestination $destination, string $idempotencyKey): PayoutStatusResult
-    {
-        throw new \LogicException('TestPayoutCollector::status() is not exercised by this suite.');
-    }
-
-    public function inspectDestination(ApplicationContext $context, PayoutDestination $destination): DestinationStatus
-    {
-        throw new \LogicException('TestPayoutCollector::inspectDestination() is not exercised by this suite.');
-    }
-}
-
-/** A QueueManager whose push() always fails -- proves a lost enqueue hint never threatens the durable row. */
-final class ThrowingQueueManager extends QueueManager
-{
-    public function __construct()
-    {
-        // Deliberately never calls parent::__construct() -- this fake only ever needs push()
-        // to throw; every other QueueManager internal (driver registry, plugin manager, config)
-        // stays uninitialized and is never touched.
-    }
-
-    public function push(string $job, array $data = [], ?string $queue = null, ?string $connection = null): string
-    {
-        throw new \RuntimeException('queue unavailable');
     }
 }

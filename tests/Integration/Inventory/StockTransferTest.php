@@ -228,10 +228,22 @@ final class StockTransferTest extends CommerceTestCase
         $main = $this->main();
         $wh1 = $this->createLocation('WH1');
 
-        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 4]], 'key-c');
+        $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 4]],
+            'key-c'
+        );
 
         try {
-            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 5]], 'key-c');
+            $this->inventory->transfer(
+                $this->context,
+                $main,
+                $wh1,
+                [['variant_uuid' => self::A, 'quantity' => 5]],
+                'key-c'
+            );
             self::fail('Expected a conflict.');
         } catch (StockTransferConflictException) {
             // expected
@@ -358,7 +370,13 @@ final class StockTransferTest extends CommerceTestCase
         $wh1 = $this->createLocation('WH1');
 
         try {
-            $this->inventory->transfer($this->context, $main, $main, [['variant_uuid' => self::A, 'quantity' => 1]], 'k1');
+            $this->inventory->transfer(
+                $this->context,
+                $main,
+                $main,
+                [['variant_uuid' => self::A, 'quantity' => 1]],
+                'k1'
+            );
             self::fail('Expected a validation error.');
         } catch (ValidationException $e) {
             self::assertTrue($e->hasError('to'));
@@ -366,7 +384,13 @@ final class StockTransferTest extends CommerceTestCase
 
         foreach ([self::B, 'trfnostock01'] as $i => $variant) {
             try {
-                $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => $variant, 'quantity' => 1]], 'k2' . $i);
+                $this->inventory->transfer(
+                    $this->context,
+                    $main,
+                    $wh1,
+                    [['variant_uuid' => $variant, 'quantity' => 1]],
+                    'k2' . $i
+                );
                 self::fail('Expected a validation error.');
             } catch (ValidationException $e) {
                 self::assertTrue($e->hasError('lines'));
@@ -400,7 +424,10 @@ final class StockTransferTest extends CommerceTestCase
             }
         }
         self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
-        self::assertSame([['location_uuid' => $main, 'quantity' => 10]], $this->stock->levels($this->context, '', self::A));
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 10]],
+            $this->stock->levels($this->context, '', self::A)
+        );
     }
 
     public function testArchivedSourceCanBeDrainedButArchivedDestinationRefused(): void
@@ -408,7 +435,13 @@ final class StockTransferTest extends CommerceTestCase
         $this->seedTracked(self::A, 10);
         $main = $this->main();
         $wh1 = $this->createLocation('WH1');
-        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 4]], 'k-fill');
+        $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 4]],
+            'k-fill'
+        );
         $this->archive($wh1);
 
         $drain = $this->inventory->transfer(
@@ -423,7 +456,13 @@ final class StockTransferTest extends CommerceTestCase
         self::assertSame(10, $this->stock->quantity($this->context, '', self::A, $main));
 
         try {
-            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 1]], 'k-into');
+            $this->inventory->transfer(
+                $this->context,
+                $main,
+                $wh1,
+                [['variant_uuid' => self::A, 'quantity' => 1]],
+                'k-into'
+            );
             self::fail('Expected a validation error.');
         } catch (ValidationException $e) {
             self::assertTrue($e->hasError('to'));
@@ -439,7 +478,13 @@ final class StockTransferTest extends CommerceTestCase
         $wh1 = $this->createLocation('WH1');
 
         try {
-            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 99]], 'k-ev-fail');
+            $this->inventory->transfer(
+                $this->context,
+                $main,
+                $wh1,
+                [['variant_uuid' => self::A, 'quantity' => 99]],
+                'k-ev-fail'
+            );
             self::fail('Expected a shortage.');
         } catch (ValidationException) {
             // expected
@@ -597,7 +642,13 @@ final class StockTransferTest extends CommerceTestCase
             self::assertSame($first['transfer']['uuid'], $winner['uuid'] ?? null);
 
             try {
-                $inventory->transfer($context, $main, $wh1, [['variant_uuid' => 'trfpgvar0001', 'quantity' => 1]], 'pg-key-1');
+                $inventory->transfer(
+                    $context,
+                    $main,
+                    $wh1,
+                    [['variant_uuid' => 'trfpgvar0001', 'quantity' => 1]],
+                    'pg-key-1'
+                );
                 self::fail('Expected a conflict.');
             } catch (StockTransferConflictException) {
                 // expected

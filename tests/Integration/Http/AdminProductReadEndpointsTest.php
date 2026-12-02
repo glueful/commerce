@@ -694,7 +694,16 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
         $wh1 = (new StockLocationService($locationRepository, $resolver, $tenants))
             ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1'])['uuid'];
         $main = $resolver->defaultFor($this->context, '');
-        $inventory = new InventoryService(new StockRepository(null, $resolver), $tenants, null, null, null, null, null, $resolver);
+        $inventory = new InventoryService(
+            new StockRepository(null, $resolver),
+            $tenants,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $resolver
+        );
         $inventory->adjust($this->context, $first, 6);
         $inventory->adjust($this->context, $first, 4, 'adjustment', null, $wh1);
         $inventory->adjust($this->context, $second, 2, 'adjustment', null, $wh1);
