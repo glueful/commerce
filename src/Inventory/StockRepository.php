@@ -667,6 +667,20 @@ SQL,
     }
 
     /**
+     * The location an order line claimed its stock from (`stock_location_uuid`),
+     * as {@see self::restock()} takes it: `null` for a line claimed before
+     * locations existed (or with no stored location), else the uuid as a string.
+     *
+     * @param array<string,mixed> $line an order line row
+     */
+    public static function lineLocation(array $line): ?string
+    {
+        $location = $line['stock_location_uuid'] ?? null;
+
+        return $location === null ? null : (string) $location;
+    }
+
+    /**
      * Returns stock to the location an order line claimed it from and records
      * the movement at the ACTUAL destination. The destination is the line's
      * location while it exists and is active, otherwise the tenant default

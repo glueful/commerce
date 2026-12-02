@@ -165,13 +165,12 @@ final class ExpiryService
                         continue;
                     }
 
-                    $locationUuid = $line['stock_location_uuid'] ?? null;
                     $this->stock->restock(
                         $context,
                         $tenant,
                         $variantUuid,
                         (int) $line['quantity'],
-                        $locationUuid === null ? null : (string) $locationUuid,
+                        StockRepository::lineLocation($line),
                         'release',
                         (string) $locked['uuid']
                     );

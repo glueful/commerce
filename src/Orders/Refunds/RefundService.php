@@ -849,14 +849,13 @@ SQL,
                 continue;
             }
 
-            $locationUuid = $orderLine['stock_location_uuid'] ?? null;
             if (
                 !$this->stock->restock(
                     $c,
                     $tenant,
                     $variantUuid,
                     (int) $line['quantity'],
-                    $locationUuid === null ? null : (string) $locationUuid,
+                    StockRepository::lineLocation($orderLine),
                     'refund_restock',
                     (string) $refund['uuid'],
                     true

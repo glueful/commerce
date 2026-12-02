@@ -591,13 +591,12 @@ final class AdminOrderController
             if (!$this->stock->isTracked($this->context, $tenant, $variantUuid)) {
                 continue;
             }
-            $locationUuid = $line['stock_location_uuid'] ?? null;
             $this->stock->restock(
                 $this->context,
                 $tenant,
                 $variantUuid,
                 (int) $line['quantity'],
-                $locationUuid === null ? null : (string) $locationUuid,
+                StockRepository::lineLocation($line),
                 'release',
                 $orderUuid
             );
