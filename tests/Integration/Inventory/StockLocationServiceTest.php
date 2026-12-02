@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
+use Glueful\Database\Exceptions\NotNullConstraintViolationException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
@@ -79,14 +80,24 @@ final class StockLocationServiceTest extends CommerceTestCase
         $this->resolver->defaultFor($this->context, '');
         $target = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
 
-        // Sees no current default, so it skips the clear and the marker write hits the unique.
+        // Its locked read of the default misses it (as if the racing default committed
+        // just after that read), so it skips the clear and the marker write hits the
+        // unique; the confirming re-read then sees the racing default.
         $blind = new class extends StockLocationRepository {
+            private bool $missed = false;
+
             public function findDefault(
                 \Glueful\Bootstrap\ApplicationContext $context,
                 string $tenant,
                 bool $forUpdate = false
             ): ?array {
-                return null;
+                if (!$this->missed) {
+                    $this->missed = true;
+
+                    return null;
+                }
+
+                return parent::findDefault($context, $tenant, $forUpdate);
             }
         };
         $service = new StockLocationService($blind, $this->resolver, new SentinelTenantResolver());
@@ -97,6 +108,49 @@ final class StockLocationServiceTest extends CommerceTestCase
         } catch (StockLocationConflictException) {
             self::assertNull($this->locations->find($this->context, '', $target['uuid'])['default_marker']);
         }
+    }
+
+    /**
+     * A11: only a collision on the default-marker index, confirmed by re-reading
+     * another default, is a 409. Any other constraint failure during the marker
+     * write propagates unchanged, and the marker move is undone.
+     */
+    public function testMakeDefaultLetsANonDefaultConstraintFailurePropagate(): void
+    {
+        $main = $this->resolver->defaultFor($this->context, '');
+        $target = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
+
+        $failing = new class extends StockLocationRepository {
+            public function updateGuarded(
+                \Glueful\Bootstrap\ApplicationContext $context,
+                string $tenant,
+                string $uuid,
+                int $revision,
+                array $changes,
+            ): bool {
+                if (($changes['default_marker'] ?? null) === 1) {
+                    throw new NotNullConstraintViolationException(
+                        'NOT NULL constraint failed: commerce_stock_locations.updated_at'
+                    );
+                }
+
+                return parent::updateGuarded($context, $tenant, $uuid, $revision, $changes);
+            }
+        };
+        $service = new StockLocationService($failing, $this->resolver, new SentinelTenantResolver());
+
+        try {
+            $service->makeDefault($this->context, $target['uuid']);
+            self::fail('Expected the constraint failure.');
+        } catch (StockLocationConflictException) {
+            self::fail('A non-default constraint failure must not be reported as a 409 conflict.');
+        } catch (NotNullConstraintViolationException $e) {
+            self::assertStringContainsString('NOT NULL', $e->getMessage());
+        }
+
+        // The clear of MAIN's marker was undone with the failed write.
+        self::assertSame(1, (int) $this->locations->find($this->context, '', $main)['default_marker']);
+        self::assertNull($this->locations->find($this->context, '', $target['uuid'])['default_marker']);
     }
 
     public function testCreateRejectsBadKindAndNonStringFields(): void

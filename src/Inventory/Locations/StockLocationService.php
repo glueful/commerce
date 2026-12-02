@@ -107,13 +107,7 @@ final class StockLocationService
     public function makeDefault(ApplicationContext $context, string $uuid): array
     {
         $tenant = $this->tenants->tenantUuid($context);
-
-        try {
-            $this->moveDefaultMarker($context, $tenant, $uuid);
-        } catch (ConstraintViolationException) {
-            // A racing writer installed a default between our read and the marker write.
-            throw new StockLocationConflictException('Stock location was modified by another request.');
-        }
+        $this->moveDefaultMarker($context, $tenant, $uuid);
 
         return $this->require($context, $tenant, $uuid);
     }
@@ -131,29 +125,51 @@ final class StockLocationService
             }
 
             $current = $this->locations->findDefault($context, $tenant, forUpdate: true);
-            if (
-                $current !== null
-                && !$this->locations->updateGuarded(
-                    $context,
-                    $tenant,
-                    (string) $current['uuid'],
-                    (int) $current['revision'],
-                    ['default_marker' => null]
-                )
-            ) {
-                StockWriteScope::refuse(
-                    new StockLocationConflictException('Stock location was modified by another request.')
-                );
-            }
-            if (
-                !$this->locations->updateGuarded(
-                    $context,
-                    $tenant,
-                    $uuid,
-                    (int) $target['revision'],
-                    ['default_marker' => 1]
-                )
-            ) {
+            $currentUuid = $current === null ? null : (string) $current['uuid'];
+
+            try {
+                // Inner scope: a constraint failure is undone at its savepoint, so the
+                // re-read below runs in a usable transaction (PostgreSQL included).
+                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $target, $current): void {
+                    if (
+                        $current !== null
+                        && !$this->locations->updateGuarded(
+                            $context,
+                            $tenant,
+                            (string) $current['uuid'],
+                            (int) $current['revision'],
+                            ['default_marker' => null]
+                        )
+                    ) {
+                        StockWriteScope::refuse(
+                            new StockLocationConflictException('Stock location was modified by another request.')
+                        );
+                    }
+                    if (
+                        !$this->locations->updateGuarded(
+                            $context,
+                            $tenant,
+                            $uuid,
+                            (int) $target['revision'],
+                            ['default_marker' => 1]
+                        )
+                    ) {
+                        StockWriteScope::refuse(
+                            new StockLocationConflictException('Stock location was modified by another request.')
+                        );
+                    }
+                });
+            } catch (ConstraintViolationException $violation) {
+                // Parent class on purpose: SQLite reports a unique violation as the bare
+                // constraint code, so the class cannot tell it from any other failure.
+                // Confirm instead: only another default appearing since our locked read
+                // (e.g. a concurrent lazy creation when the tenant had none) collides on
+                // the default-marker index. Anything else propagates unchanged.
+                $winner = $this->locations->findDefault($context, $tenant, forUpdate: true);
+                if ($winner === null || (string) $winner['uuid'] === $currentUuid) {
+                    throw $violation;
+                }
+
                 StockWriteScope::refuse(
                     new StockLocationConflictException('Stock location was modified by another request.')
                 );
