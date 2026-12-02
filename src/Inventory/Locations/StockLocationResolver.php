@@ -6,7 +6,6 @@ namespace Glueful\Extensions\Commerce\Inventory\Locations;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
-use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Helpers\Utils;
 use Glueful\Validation\ValidationException;
