@@ -173,6 +173,12 @@ final class StockLocationResolver
         return $this->defaultFor($context, $tenant);
     }
 
+    /** Whether the location exists for the tenant, in any status (a plain read). */
+    public function exists(ApplicationContext $context, string $tenant, string $locationUuid): bool
+    {
+        return $this->locations->find($context, $tenant, $locationUuid) !== null;
+    }
+
     private function resolve(
         ApplicationContext $context,
         string $tenant,

@@ -57,7 +57,9 @@ gained optional trailing location parameters.
 - **Location references in request bodies** (`stock.adjust` `location_uuid`, `stock.transfer`
   `from`/`to`, draft-order `stock_location_uuid`): an unknown or another tenant's location, like an
   archived one, is a 422 field error on that field (`Unknown stock location.`). Path lookups
-  (`/locations/{uuid}`, `/stock/transfers/{uuid}`) stay a 404.
+  (`/locations/{uuid}`, `/stock/transfers/{uuid}`) stay a 404, including `PATCH /locations/{uuid}`
+  whose body has no `revision`. Finalizing a draft whose stored stock location no longer exists
+  (only possible after a purge) is a 409 asking for a new stock location on the draft.
 - **`stock.adjust` edge cases**: an untracked variant has no per-location levels, so its response
   carries `location_quantity` 0 while `quantity` still reflects the adjustment; a negative delta
   the chosen location cannot cover is a 422 on `quantity` and writes nothing.

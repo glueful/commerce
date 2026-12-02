@@ -10,6 +10,7 @@ use Glueful\Extensions\Commerce\Http\DTOs\CreateDraftOrderData;
 use Glueful\Extensions\Commerce\Http\DTOs\DraftOrderListQuery;
 use Glueful\Extensions\Commerce\Http\DTOs\UpdateDraftLineData;
 use Glueful\Extensions\Commerce\Http\DTOs\UpdateDraftOrderData;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Orders\DraftConflictException;
 use Glueful\Extensions\Commerce\Orders\DraftFinalizationService;
 use Glueful\Extensions\Commerce\Orders\DraftLineRejectedException;
@@ -274,6 +275,9 @@ final class AdminOrderDraftController
             return Response::error($e->getMessage(), 422, ['reason' => $e->reason]);
         } catch (DraftConflictException $e) {
             return Response::error($e->getMessage(), 409, ['conflict' => $e->conflict] + $e->details);
+        } catch (StockLocationConflictException $e) {
+            // Finalize: the draft's stored stock location no longer exists.
+            return Response::error($e->getMessage(), 409);
         } catch (ValidationException $e) {
             return Response::validation($e->firstErrors());
         }

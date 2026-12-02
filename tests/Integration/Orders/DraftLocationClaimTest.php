@@ -198,6 +198,35 @@ final class DraftLocationClaimTest extends CommerceTestCase
             ->where('reference_uuid', '=', $uuid)->count());
     }
 
+    /**
+     * A8: the draft's stored location no longer exists (a purge removed the row).
+     * The request never sent a location, so this is a 409 conflict with the
+     * draft's state, not a 422 on a field; nothing is claimed.
+     */
+    public function testFinalizeWithAVanishedDraftLocationIsAConflict(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $variant = $this->seedVariant('SKU-LOC-5');
+        $this->stock->increment($this->context, self::TENANT, $variant, 5);
+
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $variant, 1);
+        $this->connection->table('commerce_stock_locations')->where('uuid', '=', $wh1)->delete();
+
+        $response = $this->finalize($uuid);
+
+        self::assertSame(409, $response->getStatusCode(), (string) $response->getContent());
+        $body = $this->json($response);
+        self::assertSame(
+            "The draft's stock location no longer exists; set a new stock location on the draft.",
+            $body['message']
+        );
+        self::assertSame(5, $this->stock->quantity($this->context, self::TENANT, $variant));
+        self::assertSame('draft', (string) $this->orderRow($uuid)['status']);
+        self::assertSame(0, $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)->count());
+    }
+
     public function testDraftWithoutLocationClaimsFromDefault(): void
     {
         $variant = $this->seedVariant('SKU-LOC-4');

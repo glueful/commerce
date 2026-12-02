@@ -12,6 +12,7 @@ use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Events\OrderPlaced;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
@@ -297,13 +298,17 @@ final class DraftFinalizationService
 
         // 7. Stock, claimed atomically per tracked line from ONE location: the
         //    draft's own, else the default. Resolved (and refused if archived
-        //    since the draft was written) BEFORE anything is claimed.
-        $stockLocation = $this->locations->resolveActive(
-            $context,
-            $tenant,
-            isset($order['stock_location_uuid']) ? (string) $order['stock_location_uuid'] : null,
-            'stock_location_uuid'
-        );
+        //    since the draft was written) BEFORE anything is claimed. A stored
+        //    location that no longer exists at all (only after a purge: locations
+        //    are never deleted) is a conflict with the draft's state, not an error
+        //    in a field this request did not send.
+        $storedLocation = isset($order['stock_location_uuid']) ? (string) $order['stock_location_uuid'] : null;
+        if ($storedLocation !== null && !$this->locations->exists($context, $tenant, $storedLocation)) {
+            throw new StockLocationConflictException(
+                "The draft's stock location no longer exists; set a new stock location on the draft."
+            );
+        }
+        $stockLocation = $this->locations->resolveActive($context, $tenant, $storedLocation, 'stock_location_uuid');
         $this->claimStock($context, $tenant, $resolved, $stockLocation);
 
         // 8. The number: exactly one allocation, after every refusing check.
