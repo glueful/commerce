@@ -49,6 +49,8 @@ use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
+use Glueful\Extensions\Commerce\Orders\DraftFinalizationService;
+use Glueful\Extensions\Commerce\Orders\DraftOrderService;
 use Glueful\Extensions\Commerce\Orders\ExpiryService;
 use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
 use Glueful\Extensions\Commerce\Orders\OrderPaymentService;
@@ -230,10 +232,11 @@ final class ServiceProviderWiringTest extends CommerceTestCase
     }
 
     /**
-     * Stock locations (1.15.0): every new or widened factory resolves through the
-     * REAL provider definitions in a real {@see Container} (production-mode
-     * loader), and the resolved graph is one shared, working object graph --
-     * not just array entries.
+     * Stock locations (1.15.0): every new or widened factory (including the
+     * checkout, draft-order and draft-finalization services that now take the
+     * StockLocationResolver) resolves through the REAL provider definitions in a
+     * real {@see Container} (production-mode loader), and the resolved graph is
+     * one shared, working object graph -- not just array entries.
      */
     public function testStockLocationFactoriesResolveThroughTheRealProvider(): void
     {
@@ -260,6 +263,10 @@ final class ServiceProviderWiringTest extends CommerceTestCase
                 InventoryService::class,
                 AdminStockController::class,
                 AdminStockLocationController::class,
+                // Widened in Task 6 to take the StockLocationResolver.
+                CheckoutService::class,
+                DraftOrderService::class,
+                DraftFinalizationService::class,
             ] as $id
         ) {
             self::assertInstanceOf($id, $container->get($id), $id);

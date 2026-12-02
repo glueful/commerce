@@ -187,8 +187,12 @@ final class InventoryService
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
             $locationQuantity = $this->stock->quantity($context, $tenant, $variantUuid, $location);
 
-            // Last: the outbox capture may register an afterCommit callback, which a
-            // savepoint rollback could not un-register (StockWriteScope rules).
+            // The outbox capture (which may register an afterCommit callback) comes after
+            // every business refusal above. It is not strictly the only callback: when this
+            // runs nested, decrement()/increment() have already registered their
+            // stock.changed callback, and recordMovement()/captureStockAdjusted() can still
+            // throw infrastructure errors. A caller that swallows such an error and commits
+            // then fires that callback once more -- a harmless extra catalog purge.
             $this->captureStockAdjusted($context, $tenant, $variantUuid, $delta, $quantityAfter, $reason, $reference);
 
             return [

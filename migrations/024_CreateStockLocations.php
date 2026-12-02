@@ -6,7 +6,6 @@ namespace Glueful\Extensions\Commerce\Database\Migrations;
 
 use Glueful\Database\Migrations\MigrationInterface;
 use Glueful\Database\Schema\Interfaces\SchemaBuilderInterface;
-use Glueful\Extensions\Commerce\Orders\OrderScope;
 use Glueful\Helpers\Utils;
 
 /**
@@ -178,8 +177,10 @@ final class CreateStockLocations implements MigrationInterface
         $movements = $pdo->prepare(
             'UPDATE commerce_stock_movements SET location_uuid = ? WHERE tenant_uuid = ? AND location_uuid IS NULL'
         );
-        // Drafts stay unstamped (ruling R13): the same predicate every finalized-order reader uses.
-        $notDraft = OrderScope::excludeDraftsSql();
+        // Drafts stay unstamped (ruling R13). The predicate is inlined on purpose: a migration
+        // must not depend on src/ code that can change later. Source of truth for the draft
+        // predicate: Glueful\Extensions\Commerce\Orders\OrderScope::excludeDraftsSql().
+        $notDraft = "status <> 'draft'";
         $orders = $pdo->prepare(
             'UPDATE commerce_orders SET stock_location_uuid = ? WHERE tenant_uuid = ? AND stock_location_uuid IS NULL '
             . "AND {$notDraft}"
