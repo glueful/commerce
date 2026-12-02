@@ -180,8 +180,10 @@ final class StockRepository
      * out-of-stock. Instead a retryable {@see SerializationFailureException} is
      * thrown before anything is written, and the outermost transaction replays
      * the whole operation from a fresh transaction, whose plain read sees the
-     * new default. A variant that is already levelled claims at `$plainDefault`
-     * as any claim does (no location lock; R6).
+     * new default. So does a variant another session adopted after this claim's
+     * plain "has levels?" check (R7; see {@see self::adopt()} for what that
+     * covers per engine). A variant that is already levelled claims at
+     * `$plainDefault` as any claim does (no location lock; R6).
      */
     public function decrementAtDefault(
         ApplicationContext $context,
@@ -1075,6 +1077,13 @@ SQL;
      *    written; the outermost transaction replays from a fresh transaction.
      *    Every other caller either passes `null` (its location IS the default
      *    returned here) or an explicit location it chose, so it needs no check.
+     *    R7: with `$plainDefault`, levels that the locking re-check (step 3)
+     *    finds although the cheap check (step 1) found none were committed by
+     *    another adopter inside the caller's window, possibly at a new default;
+     *    the same retryable failure is thrown, before any write. Levels the
+     *    cheap check already sees are not re-checked: on PostgreSQL READ
+     *    COMMITTED that includes an adoption (and a makeDefault) committed
+     *    between the caller's plain read and step 1 (spec §7.3 step 5).
      * Returns the location the opening balance was placed at, or null when
      * nothing was adopted.
      *
@@ -1110,6 +1119,18 @@ SQL;
         }
 
         if ($this->hasLevels($context, $tenant, $variantUuid, true)) {
+            if ($plainDefault !== null) {
+                // R7: another adopter levelled the variant after this transaction's plain
+                // check (step 1) said it had none, so it committed inside this caller's
+                // window, possibly at a default that moved since the caller's plain read.
+                // Claiming at the plain-read default could then find nothing there. Same
+                // retryable failure as step 5, before any write; the replay sees the
+                // levels at step 1 and claims at a freshly read default.
+                throw new SerializationFailureException(
+                    'Stock adoption: the variant was adopted after the caller read the default.'
+                );
+            }
+
             return null;
         }
 

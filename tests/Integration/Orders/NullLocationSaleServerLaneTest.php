@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Orders;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Database\Exceptions\SerializationFailureException;
+use Glueful\Database\Execution\QueryExecutor;
 use Glueful\Extensions\Commerce\Cart\CartRepository;
 use Glueful\Extensions\Commerce\Cart\CartService;
 use Glueful\Extensions\Commerce\Catalog\AddonRepository;
@@ -143,6 +144,69 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
     }
 
     /**
+     * R7 (batch A3 review, Minor 1): the default moves AND another session
+     * adopts the variant at the new default, both committed inside this
+     * checkout's window. Here they commit just before the claim's adoption
+     * locks the total row, i.e. after its plain "has levels?" check said no
+     * (an interceptor runs them right before that locking read). Adoption's
+     * locking re-check then finds levels and used to return early, leaving the
+     * claim at the plain-read default, which holds nothing: a spurious
+     * InsufficientStockException. Now levels that appeared between the plain
+     * and the locking check make a plain-default claim replay, and the replay
+     * sells from the new default.
+     */
+    public function testCheckoutReplaysWhenAnotherSessionAdoptsAtTheNewDefaultInsideItsWindow(): void
+    {
+        $tenant = 'r7salechk001';
+        $this->bootLane($tenant);
+
+        try {
+            $variant = $this->seedPurchasable($tenant, 'r7chkprd0001', 'r7chkvar0001');
+            $this->seedLegacyStock($tenant, $variant, 5);
+            $main = $this->resolver->defaultFor($this->serverContext, $tenant);
+            $wh1 = $this->createLocation('WH1');
+
+            $carts = $this->carts($tenant);
+            ['cart' => $cart, 'token' => $token] = $carts->create($this->serverContext);
+            $carts->addLine($this->serverContext, $cart, $variant, 2);
+
+            $fired = false;
+            QueryExecutor::addQueryInterceptorCallback(
+                function (string $sql) use ($tenant, $variant, $wh1, &$fired): void {
+                    if ($fired || stripos($sql, 'SELECT quantity, tracked FROM commerce_stock WHERE') === false) {
+                        return;
+                    }
+                    $fired = true;
+                    $this->makeDefaultElsewhere($tenant, $wh1);
+                    $this->receiveElsewhere($tenant, $variant, 1);
+                }
+            );
+            $this->repository->afterNextPlainRead(static function (): void {
+            });
+            $placed = $this->checkout($tenant)->placeOrder(
+                $this->serverContext,
+                (string) $token,
+                ['email' => 'buyer@example.com', 'user_uuid' => null],
+                ['shipping' => ['country' => 'US'], 'billing' => ['country' => 'US']],
+                'std'
+            );
+
+            self::assertTrue($fired, 'the other session must have adopted inside the window');
+            self::assertSame(
+                [$main, $wh1],
+                $this->repository->plainReads,
+                'the first attempt read the old default, the replay the new one'
+            );
+            self::assertSame([$wh1 => 4], $this->levelsOf($tenant, $variant), 'adopted at wh1 (5 + 1), sold 2 there');
+            self::assertSame(4, $this->stock->quantity($this->serverContext, $tenant, $variant));
+            self::assertSame($wh1, $this->lineLocation((string) $placed['order']['uuid']));
+        } finally {
+            QueryExecutor::clearQueryInterceptors();
+            $this->purgeOrderTenant($tenant);
+        }
+    }
+
+    /**
      * The replay terminates: it is bounded by the outermost frame's RetryBudget
      * (the framework default, 3 attempts in all). Here the default moves after
      * EVERY attempt's plain read, so every attempt refuses before writing; the
@@ -208,6 +272,14 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
         $repository = new StockLocationRepository();
         (new StockLocationService($repository, new StockLocationResolver($repository), $this->tenantResolver($tenant)))
             ->makeDefault($this->laneContext($other), $location);
+    }
+
+    /** Another session receives `$quantity` at the default (adopting the variant there) and commits. */
+    private function receiveElsewhere(string $tenant, string $variant, int $quantity): void
+    {
+        $other = new Connection($this->laneConfig());
+        (new StockRepository(null, new StockLocationResolver(new StockLocationRepository())))
+            ->increment($this->laneContext($other), $tenant, $variant, $quantity);
     }
 
     private function seedPurchasable(string $tenant, string $product, string $variant): string
