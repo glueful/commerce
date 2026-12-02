@@ -13,6 +13,8 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand(name: 'commerce:diagnose', description: 'Diagnose Commerce extension bindings and database state')]
 final class DiagnoseCommand extends BaseCommand
 {
+    private const MAX_FINDINGS = 50;
+
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $report = DiagnosticsReport::build($this->getContext());
@@ -37,9 +39,16 @@ final class DiagnoseCommand extends BaseCommand
         $clean = true;
         foreach ($problems as $key => $label) {
             $count = count($stock[$key]);
-            if ($count > 0) {
-                $clean = false;
-                $this->line("<comment>{$label}: {$count}</comment>");
+            if ($count === 0) {
+                continue;
+            }
+            $clean = false;
+            $this->line("<comment>{$label}: {$count}</comment>");
+            foreach (array_slice($stock[$key], 0, self::MAX_FINDINGS) as $finding) {
+                $this->line('  ' . $this->describe($key, $finding));
+            }
+            if ($count > self::MAX_FINDINGS) {
+                $this->line('  ... and ' . ($count - self::MAX_FINDINGS) . ' more');
             }
         }
         if ($clean) {
@@ -47,5 +56,27 @@ final class DiagnoseCommand extends BaseCommand
         }
 
         return self::SUCCESS;
+    }
+
+    /** @param array<string,mixed>|string $finding */
+    private function describe(string $key, array|string $finding): string
+    {
+        if (is_string($finding)) {
+            return 'tenant=' . $this->tenant($finding);
+        }
+
+        $where = 'tenant=' . $this->tenant((string) $finding['tenant_uuid'])
+            . ' variant=' . $finding['variant_uuid'];
+
+        if ($key === 'level_drift') {
+            return "{$where} total={$finding['total']} levels_sum={$finding['levels_sum']}";
+        }
+
+        return "{$where} location={$finding['location_uuid']} quantity={$finding['quantity']}";
+    }
+
+    private function tenant(string $uuid): string
+    {
+        return $uuid === '' ? '(sentinel)' : $uuid;
     }
 }
