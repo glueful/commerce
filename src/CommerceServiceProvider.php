@@ -1149,7 +1149,9 @@ final class CommerceServiceProvider extends ServiceProvider
     public static function makeStockRepository(ContainerInterface $container): StockRepository
     {
         return new StockRepository(
-            $container->get(StorefrontCatalogChangeDispatcher::class)
+            $container->get(StorefrontCatalogChangeDispatcher::class),
+            $container->get(StockLocationResolver::class),
+            self::makeOptionalLogger($container)
         );
     }
 
@@ -1162,7 +1164,8 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(ProductRepository::class),
             $container->get(SellerRepository::class),
             $container->get(SellerWebhookOutboxPublisher::class),
-            $container->get(MarketplaceMode::class)
+            $container->get(MarketplaceMode::class),
+            $container->get(StockLocationResolver::class)
         );
     }
 

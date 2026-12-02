@@ -7,6 +7,8 @@ namespace Glueful\Extensions\Commerce\Inventory;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
 use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Marketplace\SellerRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerWebhookOutboxPublisher;
@@ -30,6 +32,10 @@ use Glueful\Validation\ValidationException;
  * never emit it). `adjust()` never claims a `LedgerAccountLock` (stock
  * adjustment posts no ledger entries), so there is no lock-order constraint
  * on where the capture call lands inside its transaction.
+ *
+ * `$locations` (stock locations spec §7.4): the SAME convention, resolving the
+ * location {@see self::adjustAt()} writes at (null = the tenant default; an
+ * unknown location is a 404, an archived one a 422 on `location_uuid`).
  */
 final class InventoryService
 {
@@ -41,11 +47,13 @@ final class InventoryService
         private ?SellerRepository $sellers = null,
         private ?SellerWebhookOutboxPublisher $webhooks = null,
         private ?MarketplaceMode $marketplaceMode = null,
+        private ?StockLocationResolver $locations = null,
     ) {
         $this->variants ??= new VariantRepository();
         $this->products ??= new ProductRepository();
         $this->sellers ??= new SellerRepository();
         $this->marketplaceMode ??= new MarketplaceMode();
+        $this->locations ??= new StockLocationResolver(new StockLocationRepository());
     }
 
     /**
@@ -105,39 +113,71 @@ final class InventoryService
         }
     }
 
+    /**
+     * Adjusts stock at a location (null = default) and returns the tenant
+     * total afterwards, unchanged in meaning for existing callers.
+     */
     public function adjust(
         ApplicationContext $context,
         string $variantUuid,
         int $delta,
         string $reason = 'adjustment',
         ?string $reference = null,
+        ?string $locationUuid = null,
     ): int {
+        return $this->adjustAt($context, $variantUuid, $delta, $reason, $reference, $locationUuid)['quantity'];
+    }
+
+    /**
+     * {@see self::adjust()} with the location outcome: `quantity` is the
+     * tenant TOTAL, `location_quantity` the level at the resolved
+     * `location_uuid`. A negative delta the location cannot cover is a 422 on
+     * `quantity`, and nothing is written.
+     *
+     * @return array{quantity: int, location_quantity: int, location_uuid: string}
+     */
+    public function adjustAt(
+        ApplicationContext $context,
+        string $variantUuid,
+        int $delta,
+        string $reason = 'adjustment',
+        ?string $reference = null,
+        ?string $locationUuid = null,
+    ): array {
         $tenant = $this->tenants->tenantUuid($context);
 
-        return (int) db($context)->transaction(function () use (
+        /** @var array{quantity: int, location_quantity: int, location_uuid: string} */
+        return db($context)->transaction(function () use (
             $context,
             $tenant,
             $variantUuid,
             $delta,
             $reason,
-            $reference
-        ): int {
+            $reference,
+            $locationUuid
+        ): array {
+            $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+
             if ($delta < 0) {
-                $ok = $this->stock->decrement($context, $tenant, $variantUuid, abs($delta));
+                $ok = $this->stock->decrement($context, $tenant, $variantUuid, abs($delta), $location);
                 if (!$ok) {
                     throw ValidationException::forField('quantity', 'Stock cannot go below zero.');
                 }
             } elseif ($delta > 0) {
-                $this->stock->increment($context, $tenant, $variantUuid, $delta);
+                $this->stock->increment($context, $tenant, $variantUuid, $delta, $location);
             }
 
-            $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference);
+            $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference, $location);
 
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
 
             $this->captureStockAdjusted($context, $tenant, $variantUuid, $delta, $quantityAfter, $reason, $reference);
 
-            return $quantityAfter;
+            return [
+                'quantity' => $quantityAfter,
+                'location_quantity' => $this->stock->quantity($context, $tenant, $variantUuid, $location),
+                'location_uuid' => $location,
+            ];
         });
     }
 
