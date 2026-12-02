@@ -252,6 +252,73 @@ final class StockWriteScopeTest extends TestCase
         self::assertSame(1, $this->rows('Z'));
     }
 
+    public function testAbortWhoseUndoFailedIsNotReportedAsCleanOutcome(): void
+    {
+        $caught = null;
+        try {
+            StockWriteScope::run($this->context, function (): void {
+                $this->insert('A');
+                // Releasing our own savepoint makes the scope's ROLLBACK TO fail, so
+                // the write above can no longer be undone at the savepoint.
+                $this->connection->getPDO()->exec('RELEASE SAVEPOINT ' . $this->currentSavepointName());
+                StockWriteScope::abort('x');
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        self::assertInstanceOf(\LogicException::class, $caught);
+        self::assertSame('Stock write abort could not be undone.', $caught->getMessage());
+        self::assertInstanceOf(\PDOException::class, $caught->getPrevious());
+        // The standalone transaction took its failure path: nothing was committed.
+        self::assertSame(0, $this->rows('A'));
+        self::assertSame(0, $this->level());
+    }
+
+    public function testInnerRunAbortReturnsResultAndOuterWriteCommits(): void
+    {
+        $inner = null;
+
+        $outer = StockWriteScope::run($this->context, function () use (&$inner): string {
+            $this->insert('O');
+            $inner = StockWriteScope::run($this->context, function (): void {
+                $this->insert('I');
+                StockWriteScope::abort('x');
+            });
+
+            return 'outer-done';
+        });
+
+        self::assertSame('x', $inner);
+        self::assertSame('outer-done', $outer);
+        self::assertSame(1, $this->rows('O'));
+        self::assertSame(0, $this->rows('I'));
+        self::assertSame(0, $this->level());
+    }
+
+    public function testInnerRunFailureUnwindsBothScopes(): void
+    {
+        $original = new \RuntimeException('inner failure');
+        $caught = null;
+
+        try {
+            StockWriteScope::run($this->context, function () use ($original): void {
+                $this->insert('O');
+                StockWriteScope::run($this->context, function () use ($original): void {
+                    $this->insert('I');
+                    throw $original;
+                });
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($original, $caught);
+        self::assertSame(0, $this->rows('O'));
+        self::assertSame(0, $this->rows('I'));
+        self::assertSame(0, $this->level());
+    }
+
     private function insert(string $label): void
     {
         $this->connection->getPDO()

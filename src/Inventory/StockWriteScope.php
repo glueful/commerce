@@ -68,6 +68,10 @@ final class StockWriteScope
      * Undo the enclosing `run()`'s work and make that `run()` return `$result`.
      * Used for business outcomes (e.g. "location short") that must discard
      * partial writes without an exception escaping to the caller.
+     *
+     * Call it only from within a `run()` work callable; anywhere else nothing catches it.
+     *
+     * @throws \LogicException from the enclosing `run()` if the work could not be undone
      */
     public static function abort(mixed $result): never
     {
@@ -85,29 +89,46 @@ final class StockWriteScope
 
             return $result;
         } catch (\Throwable $failure) {
-            self::rollBackToSavepoint($pdo, $name);
+            $undoFailure = self::rollBackToSavepoint($pdo, $name);
 
             if ($failure instanceof StockWriteAborted) {
+                if ($undoFailure !== null) {
+                    // The partial writes are still in place: returning the result would
+                    // report a clean outcome (and a standalone frame would commit them).
+                    throw new \LogicException('Stock write abort could not be undone.', 0, $undoFailure);
+                }
+
                 return $failure->result;
             }
 
+            // A real failure is in flight: the undo failure (e.g. the savepoint
+            // vanished because the database aborted the whole transaction) is
+            // dropped so the original reaches the outermost frame, whose own
+            // recovery rolls back the real transaction.
             throw $failure;
         }
     }
 
     /**
-     * Best-effort undo of this scope's own work. A failure here (the
-     * savepoint vanished because the database aborted the whole transaction)
-     * is swallowed so the original failure reaches the outermost frame, whose
-     * own recovery rolls back the real transaction.
+     * Undo this scope's own work. Returns null on success, or the failure of
+     * `ROLLBACK TO SAVEPOINT` when the work could not be undone. A failed
+     * `RELEASE` after a successful rollback is ignored: the work is undone and
+     * the leftover savepoint name is never reused.
      */
-    private static function rollBackToSavepoint(PDO $pdo, string $name): void
+    private static function rollBackToSavepoint(PDO $pdo, string $name): ?\Throwable
     {
         try {
             $pdo->exec("ROLLBACK TO SAVEPOINT {$name}");
+        } catch (\Throwable $rollbackFailure) {
+            return $rollbackFailure;
+        }
+
+        try {
             $pdo->exec("RELEASE SAVEPOINT {$name}");
         } catch (\Throwable) {
-            // Deliberately swallowed; see the method docblock.
+            // Work already undone; see the method docblock.
         }
+
+        return null;
     }
 }
