@@ -74,6 +74,9 @@ final class StockLocationRaceTest extends CommerceTestCase
     /** @var list<array{0: resource, 1: array<int,resource>}> children not yet collected */
     private array $openChildren = [];
 
+    /** The first child that failed to collect in {@see self::tearDownLane()}. */
+    private ?\Throwable $laneTeardownFailure = null;
+
     private Connection $server;
     private ApplicationContext $serverContext;
     private StockLocationResolver $resolver;
@@ -1700,14 +1703,37 @@ final class StockLocationRaceTest extends CommerceTestCase
         $this->purgeStockTenant($this->server, $tenant);
     }
 
-    /** Collects every child still running (so none writes after the purge), then purges. */
+    /**
+     * Collects every child still running (so none writes after the purge), then
+     * purges, always (C12): a child that fails to collect (timeout, garbage
+     * output) does not stop the others being reaped or the purge. Its failure
+     * is kept for {@see self::tearDown()}, which reports it only when the test
+     * body passed, so it never masks the body's own failure.
+     */
     private function tearDownLane(string $tenant): void
     {
+        $failure = null;
         foreach ($this->openChildren as $handle) {
-            $this->collectRaceChild($handle);
+            try {
+                $this->collectRaceChild($handle);
+            } catch (\Throwable $e) {
+                $failure ??= $e;
+            }
         }
         $this->openChildren = [];
         $this->purgeStockTenant($this->server, $tenant);
+        $this->laneTeardownFailure ??= $failure;
+    }
+
+    protected function tearDown(): void
+    {
+        $failure = $this->laneTeardownFailure;
+        $this->laneTeardownFailure = null;
+        parent::tearDown();
+
+        if ($failure !== null && $this->status()->isSuccess()) {
+            throw $failure;
+        }
     }
 
     /**
