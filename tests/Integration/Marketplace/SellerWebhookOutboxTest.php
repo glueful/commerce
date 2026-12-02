@@ -48,6 +48,7 @@ use Glueful\Extensions\Commerce\Orders\ExpiryService;
 use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
 use Glueful\Extensions\Commerce\Orders\OrderPaymentService;
 use Glueful\Extensions\Commerce\Orders\OrderRepository;
+use Glueful\Extensions\Commerce\Orders\Refunds\ConcurrentRefundException;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundInput;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundRepository;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundService;
@@ -248,6 +249,65 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
         self::assertGreaterThan(0, $payload['amount']);
         self::assertNotEmpty($payload['lines']);
         self::assertCount(1, $this->deliveriesForEndpoint($ep));
+    }
+
+    /**
+     * R10 (batch A3 review, Minor 4): `refund.completed` is captured (an outbox
+     * row and a pending delivery, whose queue hint is an after-commit callback)
+     * BEFORE the restock, which can still refuse. Nested in a caller's open
+     * transaction, the refused refund must reach the caller as its own
+     * refusal, with the capture undone and its hint dropped; the hint used to
+     * be registered directly with the transaction manager, so the scope guard
+     * threw a LogicException instead.
+     */
+    public function testRefundRefusedAfterCaptureInsideACallersTransactionDropsTheCapture(): void
+    {
+        $this->activateMarketplace();
+        $this->seedSeller('sellerAAAA01', 'Seller A');
+        $ep = $this->seedEndpoint('sellerAAAA01', ['refund.completed']);
+        $product = $this->seedProduct('refund-nested', 3000, 'sellerAAAA01');
+        $order = $this->placeOneSellerOrder($product);
+        $this->paymentService()->markPaid($this->context, self::TENANT, (string) $order['uuid']);
+        // The restock (after the capture) refuses: the variant's stock row is gone.
+        $this->connection->table('commerce_stock')
+            ->where('variant_uuid', '=', (string) $product['variants'][0]['uuid'])
+            ->delete();
+        $line = $this->connection->table('commerce_order_lines')
+            ->where('order_uuid', '=', (string) $order['uuid'])
+            ->first();
+        self::assertIsArray($line);
+        $refundLines = [[
+            'order_line_uuid' => (string) $line['uuid'],
+            'quantity' => (int) $line['quantity'],
+            'amount' => (int) $line['line_total'],
+        ]];
+        $manager = $this->connection->getTransactionManager();
+        $pendingBefore = $manager->getPendingCommitCallbackCount();
+
+        $caught = null;
+        $manager->begin();
+        try {
+            $this->refundService()->issue(
+                $this->context,
+                (string) $order['uuid'],
+                new RefundInput(null, 'full refund', $refundLines, true),
+                'idem-refund-nested-1'
+            );
+        } catch (ConcurrentRefundException $refusal) {
+            $caught = $refusal;
+        } finally {
+            self::assertSame(
+                $pendingBefore,
+                $manager->getPendingCommitCallbackCount(),
+                'the capture\'s queue hint is not left with the manager'
+            );
+            $manager->commit();
+        }
+
+        self::assertNotNull($caught, 'the refusal reaches the caller, not the scope guard');
+        self::assertSame([], $this->eventsFor('sellerAAAA01'), 'the capture is undone');
+        self::assertCount(0, $this->deliveriesForEndpoint($ep));
+        self::assertSame(0, $this->connection->table('commerce_refunds')->count());
     }
 
     public function testManualPayoutRecordCapturesPayoutRecorded(): void

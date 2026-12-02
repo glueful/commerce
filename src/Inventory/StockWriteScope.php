@@ -54,8 +54,12 @@ use PDO;
  *   outermost `run()` hands them to the TransactionManager, so they fire at
  *   the real commit (and are dropped by its rollback); an aborted, refused or
  *   failed work's callbacks are dropped with its savepoint, nested or
- *   standalone (A26). Stock code (`stock.changed` through
- *   StorefrontCatalogChangeDispatcher, `StockTransferred`) registers this way.
+ *   standalone (A26). Registered this way: `stock.changed` (through
+ *   StorefrontCatalogChangeDispatcher), `StockTransferred`, and the seller
+ *   webhook outbox's queue hint (SellerWebhookOutboxPublisher::capture(),
+ *   which a refund runs before its restock; R10). RefundService's own
+ *   RefundCompleted / RefundFailed dispatches still go to the manager
+ *   directly; each is registered after its scope's last possible refusal.
  * - a callback registered DIRECTLY with the manager (`db()->afterCommit()`)
  *   cannot be un-registered by a savepoint rollback, and the framework's
  *   TransactionManager has no API to remove one, so such a callback must be
