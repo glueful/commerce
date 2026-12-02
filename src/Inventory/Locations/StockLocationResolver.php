@@ -189,10 +189,32 @@ final class StockLocationResolver
         return $this->freshDefaultFor($context, $tenant);
     }
 
-    /** Whether the location exists for the tenant, in any status (a plain read). */
-    public function exists(ApplicationContext $context, string $tenant, string $locationUuid): bool
-    {
-        return $this->locations->find($context, $tenant, $locationUuid) !== null;
+    /**
+     * A location STORED on a record (a draft's `stock_location_uuid`), resolved
+     * for a claim with ONE plain read: `null` resolves to the default; an
+     * archived location is a 422 on `$field`, as in {@see self::resolveActive()}.
+     * A stored location that no longer exists at all returns null: the caller
+     * decides what that means (it is not an error in a field the request sent).
+     */
+    public function resolveStored(
+        ApplicationContext $context,
+        string $tenant,
+        ?string $storedUuid,
+        string $field,
+    ): ?string {
+        if ($storedUuid === null) {
+            return $this->defaultFor($context, $tenant);
+        }
+
+        $row = $this->locations->find($context, $tenant, $storedUuid);
+        if ($row === null) {
+            return null;
+        }
+        if (($row['status'] ?? '') !== 'active') {
+            throw ValidationException::forField($field, 'Location is archived.');
+        }
+
+        return (string) $row['uuid'];
     }
 
     private function resolve(

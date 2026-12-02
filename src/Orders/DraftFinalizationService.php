@@ -303,12 +303,10 @@ final class DraftFinalizationService
         //    are never deleted) is a conflict with the draft's state, not an error
         //    in a field this request did not send.
         $storedLocation = isset($order['stock_location_uuid']) ? (string) $order['stock_location_uuid'] : null;
-        if ($storedLocation !== null && !$this->locations->exists($context, $tenant, $storedLocation)) {
-            throw new StockLocationConflictException(
+        $stockLocation = $this->locations->resolveStored($context, $tenant, $storedLocation, 'stock_location_uuid')
+            ?? throw new StockLocationConflictException(
                 "The draft's stock location no longer exists; set a new stock location on the draft."
             );
-        }
-        $stockLocation = $this->locations->resolveActive($context, $tenant, $storedLocation, 'stock_location_uuid');
         $this->claimStock($context, $tenant, $resolved, $stockLocation);
 
         // 8. The number: exactly one allocation, after every refusing check.

@@ -227,6 +227,45 @@ final class DraftLocationClaimTest extends CommerceTestCase
             ->where('reference_uuid', '=', $uuid)->count());
     }
 
+    /** A19: finalize reads the draft's stored location row once (existence and status together). */
+    public function testFinalizeReadsTheStoredLocationOnce(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $variant = $this->seedVariant('SKU-LOC-6');
+        $this->stock->increment($this->context, self::TENANT, $variant, 5, $wh1);
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $variant, 2);
+
+        $lookups = [];
+        $counting = new class ($lookups) extends StockLocationRepository {
+            /** @param list<string> $lookups */
+            public function __construct(private array &$lookups)
+            {
+            }
+
+            public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
+            {
+                $this->lookups[] = $uuid;
+
+                return parent::find($context, $tenant, $uuid);
+            }
+
+            public function findForShare(ApplicationContext $context, string $tenant, string $uuid): ?array
+            {
+                $this->lookups[] = $uuid;
+
+                return parent::findForShare($context, $tenant, $uuid);
+            }
+        };
+        $this->resolver = new StockLocationResolver($counting);
+        $this->stock = new StockRepository(null, $this->resolver);
+
+        self::assertSame(200, $this->finalize($uuid)->getStatusCode());
+
+        self::assertSame([$wh1], $lookups, 'one read of the stored location');
+        self::assertSame(3, $this->stock->quantity($this->context, self::TENANT, $variant, $wh1));
+    }
+
     public function testDraftWithoutLocationClaimsFromDefault(): void
     {
         $variant = $this->seedVariant('SKU-LOC-4');
