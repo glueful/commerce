@@ -789,18 +789,21 @@ SQL,
                 continue;
             }
 
-            if (!$this->stock->incrementChecked($c, $tenant, $variantUuid, (int) $line['quantity'])) {
+            $locationUuid = $orderLine['stock_location_uuid'] ?? null;
+            if (
+                !$this->stock->restock(
+                    $c,
+                    $tenant,
+                    $variantUuid,
+                    (int) $line['quantity'],
+                    $locationUuid === null ? null : (string) $locationUuid,
+                    'refund_restock',
+                    (string) $refund['uuid'],
+                    true
+                )
+            ) {
                 throw new ConcurrentRefundException('Stock state changed during refund; retry.');
             }
-
-            $this->stock->recordMovement(
-                $c,
-                $tenant,
-                $variantUuid,
-                (int) $line['quantity'],
-                'refund_restock',
-                (string) $refund['uuid']
-            );
         }
     }
 

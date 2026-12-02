@@ -591,12 +591,13 @@ final class AdminOrderController
             if (!$this->stock->isTracked($this->context, $tenant, $variantUuid)) {
                 continue;
             }
-            $this->stock->increment($this->context, $tenant, $variantUuid, (int) $line['quantity']);
-            $this->stock->recordMovement(
+            $locationUuid = $line['stock_location_uuid'] ?? null;
+            $this->stock->restock(
                 $this->context,
                 $tenant,
                 $variantUuid,
                 (int) $line['quantity'],
+                $locationUuid === null ? null : (string) $locationUuid,
                 'release',
                 $orderUuid
             );

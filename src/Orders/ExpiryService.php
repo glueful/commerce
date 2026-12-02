@@ -165,12 +165,13 @@ final class ExpiryService
                         continue;
                     }
 
-                    $this->stock->increment($context, $tenant, $variantUuid, (int) $line['quantity']);
-                    $this->stock->recordMovement(
+                    $locationUuid = $line['stock_location_uuid'] ?? null;
+                    $this->stock->restock(
                         $context,
                         $tenant,
                         $variantUuid,
                         (int) $line['quantity'],
+                        $locationUuid === null ? null : (string) $locationUuid,
                         'release',
                         (string) $locked['uuid']
                     );

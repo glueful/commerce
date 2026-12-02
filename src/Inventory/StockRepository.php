@@ -435,6 +435,65 @@ SQL,
         ], $rows);
     }
 
+    /**
+     * Returns stock to the location an order line claimed it from and records
+     * the movement at the ACTUAL destination. The destination is the line's
+     * location while it exists and is active, otherwise the tenant default
+     * (spec §7.5), so a restock never fails because a location was archived
+     * after the claim. The increment and the movement are one unit: atomic when
+     * called standalone, a savepoint inside the caller's transaction.
+     *
+     * `$checked` selects the affected-row-checked increment (refunds); the
+     * result is `false` only when that checked increment failed, in which case
+     * no movement is written.
+     */
+    public function restock(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $lineLocationUuid,
+        string $reason,
+        string $referenceUuid,
+        bool $checked = false
+    ): bool {
+        return (bool) StockWriteScope::run(
+            $context,
+            function () use (
+                $context,
+                $tenant,
+                $variantUuid,
+                $quantity,
+                $lineLocationUuid,
+                $reason,
+                $referenceUuid,
+                $checked
+            ): bool {
+                $destination = $this->locations->restockDestination($context, $tenant, $lineLocationUuid);
+
+                if ($checked) {
+                    if (!$this->incrementChecked($context, $tenant, $variantUuid, $quantity, $destination)) {
+                        return false;
+                    }
+                } else {
+                    $this->increment($context, $tenant, $variantUuid, $quantity, $destination);
+                }
+
+                $this->recordMovement(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $quantity,
+                    $reason,
+                    $referenceUuid,
+                    $destination
+                );
+
+                return true;
+            }
+        );
+    }
+
     public function recordMovement(
         ApplicationContext $context,
         string $tenant,
