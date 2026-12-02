@@ -99,6 +99,62 @@ final class ServerLane
         return $connection;
     }
 
+    /** Removes every stock-location fixture row of `$tenant` (the lane database is shared). */
+    public static function purgeStockTenant(Connection $connection, string $tenant): void
+    {
+        foreach (
+            [
+                'commerce_stock_transfers',
+                'commerce_stock_movements',
+                'commerce_stock_levels',
+                'commerce_stock',
+                'commerce_stock_locations',
+            ] as $table
+        ) {
+            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
+        }
+    }
+
+    /**
+     * Tries to lock the rows `$select` (a SELECT with no locking clause) reads,
+     * from `$other`, without waiting for another session's lock: `NOWAIT`
+     * where the engine has it, otherwise a 1 second lock wait (MySQL 5.7 has
+     * no NOWAIT, and 8.0 takes none after `LOCK IN SHARE MODE`). True when
+     * exactly one row was locked, false when it is held elsewhere. The probe's
+     * transaction is rolled back either way.
+     *
+     * @param list<mixed> $params
+     */
+    public static function tryLock(Connection $other, string $select, array $params, bool $exclusive = true): bool
+    {
+        $pdo = $other->getPDO();
+        if ($other->getDriverName() === 'pgsql') {
+            $clause = $exclusive ? ' FOR UPDATE NOWAIT' : ' FOR SHARE NOWAIT';
+        } elseif ($exclusive && !self::isMysql57($other)) {
+            $clause = ' FOR UPDATE NOWAIT';
+        } else {
+            $clause = $exclusive ? ' FOR UPDATE' : ' LOCK IN SHARE MODE';
+            $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $probe = $pdo->prepare($select . $clause);
+            $probe->execute($params);
+
+            return count($probe->fetchAll()) === 1;
+        } catch (\PDOException $e) {
+            // 55P03 (pgsql NOWAIT), 3572 (MySQL 8.0 NOWAIT), 1205 (MySQL lock wait timeout).
+            if (in_array((string) ($e->errorInfo[1] ?? ''), ['3572', '1205'], true) || $e->getCode() === '55P03') {
+                return false;
+            }
+
+            throw $e;
+        } finally {
+            $pdo->rollBack();
+        }
+    }
+
     /** An application context whose `database` service is `$connection`. */
     public static function context(Connection $connection): ApplicationContext
     {

@@ -60,7 +60,7 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
     public function testUntrackedDecrementHoldsNoRowLock(): void
     {
         $tenant = 'untrkdectn01';
-        $server = $this->migratedConnection($this->laneConfig());
+        $server = ServerLane::migratedConnection();
         $context = $this->laneContext($server);
         $other = new Connection($this->laneConfig());
         $this->purgeStockTenant($server, $tenant);
@@ -108,7 +108,7 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
     public function testAnUndoneScopeReleasesTheRowLockItsWorkTook(): void
     {
         $tenant = 'untrkdectn02';
-        $server = $this->migratedConnection($this->laneConfig());
+        $server = ServerLane::migratedConnection();
         $context = $this->laneContext($server);
         $other = new Connection($this->laneConfig());
         $this->purgeStockTenant($server, $tenant);
@@ -142,35 +142,13 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
         }
     }
 
-    /**
-     * Tries to lock the stock row from `$other` without waiting for another
-     * session's lock: true when locked, false when it is held elsewhere.
-     */
+    /** {@see ServerLane::tryLock()} on the stock row. */
     private function lockRowWithoutWaiting(Connection $other, string $tenant, string $variant): bool
     {
-        $pdo = $other->getPDO();
-        $sql = 'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE';
-        if (ServerLane::isMysql57($other)) {
-            $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
-        } else {
-            $sql .= ' NOWAIT';
-        }
-
-        $pdo->beginTransaction();
-        try {
-            $probe = $pdo->prepare($sql);
-            $probe->execute([$tenant, $variant]);
-
-            return count($probe->fetchAll()) === 1;
-        } catch (\PDOException $e) {
-            // 55P03 (pgsql NOWAIT), 3572 (MySQL 8.0 NOWAIT), 1205 (MySQL lock wait timeout).
-            if (in_array((string) ($e->errorInfo[1] ?? ''), ['3572', '1205'], true) || $e->getCode() === '55P03') {
-                return false;
-            }
-
-            throw $e;
-        } finally {
-            $pdo->rollBack();
-        }
+        return ServerLane::tryLock(
+            $other,
+            'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ?',
+            [$tenant, $variant]
+        );
     }
 }

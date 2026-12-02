@@ -508,7 +508,7 @@ final class StockTransferTest extends CommerceTestCase
         $connection = ServerLane::migratedConnection(retry: false);
         $context = ServerLane::context($connection);
         $tenant = 'trfpgtenant1';
-        $this->purgeServerLane($connection, $tenant);
+        ServerLane::purgeStockTenant($connection, $tenant);
 
         try {
             $repository = new StockLocationRepository();
@@ -562,7 +562,7 @@ final class StockTransferTest extends CommerceTestCase
                 // expected
             }
         } finally {
-            $this->purgeServerLane($connection, $tenant);
+            ServerLane::purgeStockTenant($connection, $tenant);
         }
     }
 
@@ -618,20 +618,5 @@ final class StockTransferTest extends CommerceTestCase
         $this->bind(EventService::class, $eventService);
 
         return $capture;
-    }
-
-    private function purgeServerLane(Connection $connection, string $tenant): void
-    {
-        foreach (
-            [
-                'commerce_stock_transfers',
-                'commerce_stock_movements',
-                'commerce_stock_levels',
-                'commerce_stock',
-                'commerce_stock_locations',
-            ] as $table
-        ) {
-            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
-        }
     }
 }

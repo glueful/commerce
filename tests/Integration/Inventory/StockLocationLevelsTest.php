@@ -449,7 +449,7 @@ final class StockLocationLevelsTest extends CommerceTestCase
         $connection = ServerLane::migratedConnection(retry: false);
         $context = ServerLane::context($connection);
         $tenant = 'lvlpgtenant1';
-        $this->purgeServerLane($connection, $tenant);
+        ServerLane::purgeStockTenant($connection, $tenant);
 
         try {
             $repository = new StockLocationRepository();
@@ -508,7 +508,7 @@ final class StockLocationLevelsTest extends CommerceTestCase
             self::assertSame(5, $stock->quantity($context, $tenant, 'lvlpgvar0002', $main));
             self::assertSame(['commerce.stock.drift'], array_column($this->logger->records, 'message'));
         } finally {
-            $this->purgeServerLane($connection, $tenant);
+            ServerLane::purgeStockTenant($connection, $tenant);
         }
     }
 
@@ -553,13 +553,6 @@ final class StockLocationLevelsTest extends CommerceTestCase
     private function levelRowCount(string $variantUuid): int
     {
         return $this->connection->table('commerce_stock_levels')->where('variant_uuid', '=', $variantUuid)->count();
-    }
-
-    private function purgeServerLane(Connection $connection, string $tenant): void
-    {
-        foreach (['commerce_stock_levels', 'commerce_stock', 'commerce_stock_locations'] as $table) {
-            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
-        }
     }
 
     /** @return object{events: list<StorefrontCatalogChanged>} */

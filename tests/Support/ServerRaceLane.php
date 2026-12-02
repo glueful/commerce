@@ -20,7 +20,8 @@ use Glueful\Database\Connection;
  * `Connection::transaction()` (stock locations spec §7.0, §7.6).
  *
  * The lane runs against a shared database: every fixture lives under its
- * own tenant and {@see self::purgeStockTenant()} is scoped to it.
+ * own tenant and {@see ServerLane::purgeStockTenant()} is scoped to it.
+ * Connections come from {@see ServerLane::migratedConnection()}.
  */
 trait ServerRaceLane
 {
@@ -35,37 +36,15 @@ trait ServerRaceLane
         return ServerLane::config();
     }
 
-    /** @param array<string,mixed> $config */
-    private function migratedConnection(array $config): Connection
-    {
-        $connection = new Connection($config);
-        $schema = $connection->getSchemaBuilder();
-        foreach (CommerceTestCase::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
-
-        return $connection;
-    }
-
     private function laneContext(Connection $connection): ApplicationContext
     {
         return ServerLane::context($connection);
     }
 
-    /** Removes every stock-location fixture row of `$tenant`. */
+    /** {@see ServerLane::purgeStockTenant()} */
     private function purgeStockTenant(Connection $connection, string $tenant): void
     {
-        foreach (
-            [
-                'commerce_stock_transfers',
-                'commerce_stock_movements',
-                'commerce_stock_levels',
-                'commerce_stock',
-                'commerce_stock_locations',
-            ] as $table
-        ) {
-            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
-        }
+        ServerLane::purgeStockTenant($connection, $tenant);
     }
 
     /**

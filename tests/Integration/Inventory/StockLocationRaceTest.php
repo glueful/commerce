@@ -18,6 +18,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
+use Glueful\Extensions\Commerce\Tests\Support\StockLaneFixtures;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Validation\ValidationException;
@@ -43,6 +44,7 @@ use Glueful\Validation\ValidationException;
 final class StockLocationRaceTest extends CommerceTestCase
 {
     use ServerRaceLane;
+    use StockLaneFixtures;
 
     private const FIXTURE = __DIR__ . '/fixtures/stock_location_race_child.php';
 
@@ -1379,7 +1381,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function bootLane(string $tenant): void
     {
-        $this->server = $this->migratedConnection($this->laneConfig());
+        $this->server = ServerLane::migratedConnection();
         $this->serverContext = $this->laneContext($this->server);
 
         $tenants = new class ($tenant) implements CurrentTenantResolver {
@@ -1479,29 +1481,9 @@ final class StockLocationRaceTest extends CommerceTestCase
         $this->stock->increment($this->serverContext, $tenant, $variant, $quantity);
     }
 
-    /**
-     * Legacy (pre-levels) stock: the only way to recreate a tracked total
-     * with no level rows is to delete them directly.
-     */
-    private function seedLegacyStock(string $tenant, string $variant, int $quantity): void
-    {
-        $this->seedTracked($tenant, $variant, $quantity);
-        $this->server->table('commerce_stock_levels')
-            ->where('tenant_uuid', '=', $tenant)
-            ->where('variant_uuid', '=', $variant)
-            ->delete();
-    }
-
     private function main(string $tenant): string
     {
         return $this->resolver->defaultFor($this->serverContext, $tenant);
-    }
-
-    private function createLocation(string $code): string
-    {
-        $created = $this->locationService->create($this->serverContext, ['name' => $code, 'code' => $code]);
-
-        return (string) $created['uuid'];
     }
 
     private function total(string $tenant, string $variant): int
@@ -1512,22 +1494,6 @@ final class StockLocationRaceTest extends CommerceTestCase
     private function levelAt(string $tenant, string $variant, string $location): int
     {
         return $this->stock->quantity($this->serverContext, $tenant, $variant, $location);
-    }
-
-    /** @return array<string,int> location_uuid => quantity, straight from the table */
-    private function levelsOf(string $tenant, string $variant): array
-    {
-        $rows = $this->server->table('commerce_stock_levels')
-            ->where('tenant_uuid', '=', $tenant)
-            ->where('variant_uuid', '=', $variant)
-            ->get();
-
-        $levels = [];
-        foreach ($rows as $row) {
-            $levels[(string) $row['location_uuid']] = (int) $row['quantity'];
-        }
-
-        return $levels;
     }
 
     private function assertLevelsSumToTotal(string $tenant, string $variant): void

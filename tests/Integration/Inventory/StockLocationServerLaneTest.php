@@ -16,6 +16,7 @@ use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
+use Glueful\Extensions\Commerce\Tests\Support\StockLaneFixtures;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 
 /**
@@ -31,6 +32,7 @@ use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 final class StockLocationServerLaneTest extends CommerceTestCase
 {
     use ServerRaceLane;
+    use StockLaneFixtures;
 
     private const A = 'slsvvariantA';
 
@@ -345,7 +347,7 @@ final class StockLocationServerLaneTest extends CommerceTestCase
 
     private function bootLane(string $tenant): void
     {
-        $this->server = $this->migratedConnection($this->laneConfig());
+        $this->server = ServerLane::migratedConnection();
         $this->serverContext = $this->laneContext($this->server);
 
         $repository = new StockLocationRepository();
@@ -389,79 +391,14 @@ final class StockLocationServerLaneTest extends CommerceTestCase
         return $repository->findDefault($this->serverContext, $tenant)['uuid'] ?? null;
     }
 
-    /**
-     * Legacy (pre-levels) stock: a tracked total with no level rows, the only
-     * state in which a write adopts.
-     */
-    private function seedLegacyStock(string $tenant, string $variant, int $quantity): void
-    {
-        $this->stock->ensureRow($this->serverContext, $tenant, $variant, true);
-        $this->stock->increment($this->serverContext, $tenant, $variant, $quantity);
-        $this->server->table('commerce_stock_levels')
-            ->where('tenant_uuid', '=', $tenant)
-            ->where('variant_uuid', '=', $variant)
-            ->delete();
-    }
-
-    private function createLocation(string $code): string
-    {
-        $created = $this->locationService->create($this->serverContext, ['name' => $code, 'code' => $code]);
-
-        return (string) $created['uuid'];
-    }
-
-    /** @return array<string,int> location_uuid => quantity */
-    private function levelsOf(string $tenant, string $variant): array
-    {
-        $levels = [];
-        foreach (
-            $this->server->table('commerce_stock_levels')
-                ->where('tenant_uuid', '=', $tenant)
-                ->where('variant_uuid', '=', $variant)
-                ->get() as $row
-        ) {
-            $levels[(string) $row['location_uuid']] = (int) $row['quantity'];
-        }
-        ksort($levels);
-
-        return $levels;
-    }
-
-    /**
-     * Tries to lock a location row from `$other` without waiting on another
-     * session: `NOWAIT` where the engine has it, otherwise a 1 second lock
-     * wait. True when locked, false when held elsewhere.
-     */
+    /** {@see ServerLane::tryLock()} on a location row. */
     private function tryLockLocation(Connection $other, string $tenant, string $location, bool $exclusive): bool
     {
-        $pdo = $other->getPDO();
-        if ($other->getDriverName() === 'pgsql') {
-            $clause = $exclusive ? ' FOR UPDATE NOWAIT' : ' FOR SHARE NOWAIT';
-        } elseif ($exclusive && !ServerLane::isMysql57($other)) {
-            $clause = ' FOR UPDATE NOWAIT';
-        } else {
-            // MySQL 5.7 has no NOWAIT, and 8.0 takes none after LOCK IN SHARE MODE.
-            $clause = $exclusive ? ' FOR UPDATE' : ' LOCK IN SHARE MODE';
-            $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
-        }
-
-        $pdo->beginTransaction();
-        try {
-            $probe = $pdo->prepare(
-                "SELECT uuid FROM commerce_stock_locations WHERE tenant_uuid = ? AND uuid = ?{$clause}"
-            );
-            $probe->execute([$tenant, $location]);
-
-            return count($probe->fetchAll()) === 1;
-        } catch (\PDOException $e) {
-            // 55P03 (pgsql NOWAIT), 3572 (MySQL 8.0 NOWAIT), 1205 (MySQL lock wait timeout).
-            if (in_array((string) ($e->errorInfo[1] ?? ''), ['3572', '1205'], true) || $e->getCode() === '55P03') {
-                return false;
-            }
-
-            throw $e;
-        } finally {
-            $pdo->rollBack();
-        }
+        return ServerLane::tryLock(
+            $other,
+            'SELECT uuid FROM commerce_stock_locations WHERE tenant_uuid = ? AND uuid = ?',
+            [$tenant, $location],
+            $exclusive
+        );
     }
 }

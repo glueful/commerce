@@ -195,7 +195,7 @@ final class StockIntegrityScannerTest extends CommerceTestCase
         $connection = ServerLane::migratedConnection(retry: false);
         $context = ServerLane::context($connection);
         $tenant = 'scanpgtenant';
-        $this->purgeServerLane($connection, $tenant);
+        ServerLane::purgeStockTenant($connection, $tenant);
 
         try {
             $connection->table('commerce_stock')->insert([
@@ -238,7 +238,7 @@ final class StockIntegrityScannerTest extends CommerceTestCase
             self::assertSame(4, $archived[0]['quantity']);
             self::assertContains($tenant, $scanner->tenantsWithoutDefault($context));
         } finally {
-            $this->purgeServerLane($connection, $tenant);
+            ServerLane::purgeStockTenant($connection, $tenant);
         }
     }
 
@@ -289,12 +289,5 @@ final class StockIntegrityScannerTest extends CommerceTestCase
             'default_marker' => $defaultMarker,
             'revision' => 0,
         ]);
-    }
-
-    private function purgeServerLane(Connection $connection, string $tenant): void
-    {
-        foreach (['commerce_stock_levels', 'commerce_stock', 'commerce_stock_locations'] as $table) {
-            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
-        }
     }
 }
