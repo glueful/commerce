@@ -290,7 +290,7 @@ merged. Nothing moves when it refuses.
 - `commerce:downloads:backfill`
 - `commerce:customers:link-guests`
 - `commerce:tenancy:adopt`
-- `commerce:diagnose [--strict]` — reports bindings, sentinel rows and stock-location integrity findings; exits 0 by default even with findings, and `--strict` exits 1 when any section reports a finding (for cron or CI gates)
+- `commerce:diagnose [--strict]` — reports bindings, sentinel rows and stock-location integrity findings; exits 0 by default even with findings, and `--strict` exits 1 on any finding (for cron or CI gates)
 
 Marketplace (host-cron; all no-ops while the master switch is off):
 
