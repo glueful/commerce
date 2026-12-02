@@ -1,0 +1,250 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Glueful\Extensions\Commerce\Inventory\Locations;
+
+use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
+use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
+use Glueful\Helpers\Utils;
+use Glueful\Http\Exceptions\Client\NotFoundException;
+use Glueful\Validation\ValidationException;
+
+/**
+ * Location CRUD and lifecycle (stock locations spec §6.1). Every mutation is
+ * revision-guarded; a stale revision or refused archive throws
+ * {@see StockLocationConflictException} (409), an unknown or foreign location
+ * a {@see NotFoundException} (404).
+ */
+final class StockLocationService
+{
+    private const KINDS = ['store', 'warehouse', 'other'];
+
+    public function __construct(
+        private StockLocationRepository $locations,
+        private StockLocationResolver $resolver,
+        private CurrentTenantResolver $tenants,
+    ) {
+    }
+
+    /**
+     * @param array<string,mixed> $input name, code, kind?, address?
+     * @return array<string,mixed>
+     */
+    public function create(ApplicationContext $context, array $input): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+        $fields = $this->validated($input, requireAll: true);
+
+        // A tenant's first location is always the default, never the one being created.
+        $this->resolver->defaultFor($context, $tenant);
+
+        $uuid = Utils::generateNanoID();
+        $now = db($context)->getDriver()->formatDateTime();
+
+        try {
+            StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
+                $this->locations->insert($context, $fields + [
+                    'uuid' => $uuid,
+                    'tenant_uuid' => $tenant,
+                    'status' => 'active',
+                    'default_marker' => null,
+                    'revision' => 0,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            });
+        } catch (ConstraintViolationException) {
+            throw ValidationException::forField('code', 'Code is already in use.');
+        }
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    /**
+     * @param array<string,mixed> $input any of name, code, kind, address
+     * @return array<string,mixed>
+     */
+    public function update(ApplicationContext $context, string $uuid, int $revision, array $input): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+        $this->require($context, $tenant, $uuid);
+        $changes = $this->validated($input, requireAll: false);
+
+        try {
+            $claimed = StockWriteScope::run(
+                $context,
+                fn (): bool => $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes)
+            );
+        } catch (ConstraintViolationException) {
+            throw ValidationException::forField('code', 'Code is already in use.');
+        }
+
+        if ($claimed !== true) {
+            throw new StockLocationConflictException('Stock location was modified by another request.');
+        }
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    /**
+     * Moves the default marker: clear the old, set the new, in one guarded unit.
+     *
+     * @return array<string,mixed>
+     */
+    public function makeDefault(ApplicationContext $context, string $uuid): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+
+        StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
+            $target = $this->locations->findForUpdate($context, $tenant, $uuid)
+                ?? throw new NotFoundException('Stock location not found.');
+            if (($target['status'] ?? '') !== 'active') {
+                throw ValidationException::forField('location_uuid', 'Location is archived.');
+            }
+            if ((int) ($target['default_marker'] ?? 0) === 1) {
+                return;
+            }
+
+            $current = $this->locations->findDefault($context, $tenant, forUpdate: true);
+            if (
+                $current !== null
+                && !$this->locations->updateGuarded(
+                    $context,
+                    $tenant,
+                    (string) $current['uuid'],
+                    (int) $current['revision'],
+                    ['default_marker' => null]
+                )
+            ) {
+                throw new StockLocationConflictException('Stock location was modified by another request.');
+            }
+            if (
+                !$this->locations->updateGuarded(
+                    $context,
+                    $tenant,
+                    $uuid,
+                    (int) $target['revision'],
+                    ['default_marker' => 1]
+                )
+            ) {
+                throw new StockLocationConflictException('Stock location was modified by another request.');
+            }
+        });
+
+        $this->resolver->forget($tenant);
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    /** @return array<string,mixed> */
+    public function archive(ApplicationContext $context, string $uuid): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+
+        StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
+            $row = $this->locations->findForUpdate($context, $tenant, $uuid)
+                ?? throw new NotFoundException('Stock location not found.');
+            if (($row['status'] ?? '') === 'archived') {
+                return;
+            }
+            if ((int) ($row['default_marker'] ?? 0) === 1) {
+                throw new StockLocationConflictException('The default location cannot be archived.');
+            }
+            if ($this->locations->unitsHeld($context, $tenant, $uuid) !== 0) {
+                throw new StockLocationConflictException('A location holding stock cannot be archived.');
+            }
+            if (
+                !$this->locations->updateGuarded(
+                    $context,
+                    $tenant,
+                    $uuid,
+                    (int) $row['revision'],
+                    ['status' => 'archived']
+                )
+            ) {
+                throw new StockLocationConflictException('Stock location was modified by another request.');
+            }
+        });
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    /** @return array<string,mixed> */
+    public function unarchive(ApplicationContext $context, string $uuid): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+
+        StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
+            $row = $this->locations->findForUpdate($context, $tenant, $uuid)
+                ?? throw new NotFoundException('Stock location not found.');
+            if (($row['status'] ?? '') === 'active') {
+                return;
+            }
+            if (
+                !$this->locations->updateGuarded(
+                    $context,
+                    $tenant,
+                    $uuid,
+                    (int) $row['revision'],
+                    ['status' => 'active']
+                )
+            ) {
+                throw new StockLocationConflictException('Stock location was modified by another request.');
+            }
+        });
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @return array<string,mixed>
+     */
+    private function validated(array $input, bool $requireAll): array
+    {
+        $fields = [];
+
+        if ($requireAll || array_key_exists('name', $input)) {
+            $name = trim((string) ($input['name'] ?? ''));
+            if ($name === '' || mb_strlen($name) > 120) {
+                throw ValidationException::forField('name', 'Name is required (max 120 characters).');
+            }
+            $fields['name'] = $name;
+        }
+
+        if ($requireAll || array_key_exists('code', $input)) {
+            $code = strtoupper(trim((string) ($input['code'] ?? '')));
+            if (preg_match('/^[A-Z0-9_-]{1,32}$/', $code) !== 1) {
+                throw ValidationException::forField('code', 'Code must be 1-32 characters of A-Z, 0-9, _ or -.');
+            }
+            $fields['code'] = $code;
+        }
+
+        if (array_key_exists('kind', $input) || $requireAll) {
+            $kind = (string) ($input['kind'] ?? 'store');
+            if (!in_array($kind, self::KINDS, true)) {
+                throw ValidationException::forField('kind', 'Kind must be store, warehouse or other.');
+            }
+            $fields['kind'] = $kind;
+        }
+
+        if (array_key_exists('address', $input)) {
+            if ($input['address'] !== null && !is_array($input['address'])) {
+                throw ValidationException::forField('address', 'Address must be an object.');
+            }
+            $fields['address'] = $input['address'];
+        }
+
+        return $fields;
+    }
+
+    /** @return array<string,mixed> */
+    private function require(ApplicationContext $context, string $tenant, string $uuid): array
+    {
+        return $this->locations->find($context, $tenant, $uuid)
+            ?? throw new NotFoundException('Stock location not found.');
+    }
+}

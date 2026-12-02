@@ -1,0 +1,223 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
+
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
+use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Http\Exceptions\Client\NotFoundException;
+use Glueful\Validation\ValidationException;
+
+final class StockLocationServiceTest extends CommerceTestCase
+{
+    private StockLocationRepository $locations;
+    private StockLocationResolver $resolver;
+    private StockLocationService $service;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->locations = new StockLocationRepository();
+        $this->resolver = new StockLocationResolver($this->locations);
+        $this->service = new StockLocationService($this->locations, $this->resolver, new SentinelTenantResolver());
+    }
+
+    public function testDefaultIsCreatedLazilyOnce(): void
+    {
+        $first = $this->resolver->defaultFor($this->context, '');
+        $this->resolver->forget('');
+        $second = $this->resolver->defaultFor($this->context, '');
+
+        self::assertSame($first, $second);
+        $rows = $this->connection->table('commerce_stock_locations')->get();
+        self::assertCount(1, $rows);
+        self::assertSame('MAIN', $rows[0]['code']);
+        self::assertSame('Main', $rows[0]['name']);
+        self::assertSame('store', $rows[0]['kind']);
+        self::assertSame(1, (int) $rows[0]['default_marker']);
+    }
+
+    public function testDefaultRecoversWhenAnotherWriterWonTheInsert(): void
+    {
+        $winner = $this->resolver->freshDefaultFor($this->context, '');
+        // A second resolver (another request) has an empty memo and must adopt the existing row.
+        $other = new StockLocationResolver($this->locations);
+
+        self::assertSame($winner, $other->defaultFor($this->context, ''));
+        self::assertCount(1, $this->connection->table('commerce_stock_locations')->get());
+    }
+
+    public function testCreateNormalisesCodeAndRejectsCaseDuplicate(): void
+    {
+        $created = $this->service->create($this->context, ['name' => 'Warehouse 1', 'code' => ' wh1 ']);
+
+        self::assertSame('WH1', $created['code']);
+        self::assertNull($created['default_marker']);
+        self::assertSame('active', $created['status']);
+
+        try {
+            $this->service->create($this->context, ['name' => 'Again', 'code' => 'WH1']);
+            self::fail('Duplicate code accepted.');
+        } catch (ValidationException $e) {
+            self::assertArrayHasKey('code', $e->errors());
+        }
+
+        // The failed insert must not have left the connection unusable.
+        self::assertSame('WH1', $this->locations->find($this->context, '', $created['uuid'])['code']);
+    }
+
+    public function testCreateRejectsBadCodeAndKind(): void
+    {
+        $this->expectException(ValidationException::class);
+        $this->service->create($this->context, ['name' => 'X', 'code' => 'no spaces']);
+    }
+
+    public function testFirstCreatedLocationIsNotTheDefault(): void
+    {
+        $created = $this->service->create($this->context, ['name' => 'Shop', 'code' => 'SHOP']);
+
+        self::assertNull($created['default_marker']);
+        self::assertNotSame($created['uuid'], $this->resolver->defaultFor($this->context, ''));
+    }
+
+    public function testUpdateIsRevisionGuarded(): void
+    {
+        $created = $this->service->create($this->context, ['name' => 'Old', 'code' => 'UPD']);
+
+        $updated = $this->service->update($this->context, $created['uuid'], 0, [
+            'name' => 'New',
+            'address' => ['city' => 'Accra'],
+        ]);
+        self::assertSame('New', $updated['name']);
+        self::assertSame(1, (int) $updated['revision']);
+        self::assertSame(['city' => 'Accra'], $updated['address']);
+
+        $this->expectException(StockLocationConflictException::class);
+        $this->service->update($this->context, $created['uuid'], 0, ['name' => 'Stale']);
+    }
+
+    public function testUpdateUnknownLocationIsNotFound(): void
+    {
+        $this->expectException(NotFoundException::class);
+        $this->service->update($this->context, 'nope00000000', 0, ['name' => 'X']);
+    }
+
+    public function testMakeDefaultMovesTheMarker(): void
+    {
+        $old = $this->resolver->defaultFor($this->context, '');
+        $new = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
+
+        $result = $this->service->makeDefault($this->context, $new['uuid']);
+
+        self::assertSame(1, (int) $result['default_marker']);
+        self::assertNull($this->locations->find($this->context, '', $old)['default_marker']);
+        self::assertSame($new['uuid'], $this->resolver->defaultFor($this->context, ''));
+    }
+
+    public function testArchiveRefusesDefaultAndStockedLocations(): void
+    {
+        $default = $this->resolver->defaultFor($this->context, '');
+        try {
+            $this->service->archive($this->context, $default);
+            self::fail('Default archived.');
+        } catch (StockLocationConflictException) {
+            self::assertSame('active', $this->locations->find($this->context, '', $default)['status']);
+        }
+
+        $stocked = $this->service->create($this->context, ['name' => 'Stocked', 'code' => 'STK']);
+        $this->seedLevel($stocked['uuid'], 3);
+        try {
+            $this->service->archive($this->context, $stocked['uuid']);
+            self::fail('Stocked location archived.');
+        } catch (StockLocationConflictException) {
+            self::assertSame('active', $this->locations->find($this->context, '', $stocked['uuid'])['status']);
+        }
+
+        $empty = $this->service->create($this->context, ['name' => 'Empty', 'code' => 'EMP']);
+        self::assertSame('archived', $this->service->archive($this->context, $empty['uuid'])['status']);
+    }
+
+    public function testUnarchiveRestoresActive(): void
+    {
+        $created = $this->service->create($this->context, ['name' => 'Temp', 'code' => 'TMP']);
+        $this->service->archive($this->context, $created['uuid']);
+
+        self::assertSame('active', $this->service->unarchive($this->context, $created['uuid'])['status']);
+    }
+
+    public function testUnitsHeldSumsLevelsAtTheLocation(): void
+    {
+        $a = $this->service->create($this->context, ['name' => 'A', 'code' => 'AAA']);
+        $b = $this->service->create($this->context, ['name' => 'B', 'code' => 'BBB']);
+        $this->seedLevel($a['uuid'], 3, 'var000000001');
+        $this->seedLevel($a['uuid'], 4, 'var000000002');
+        $this->seedLevel($b['uuid'], 9, 'var000000001');
+
+        self::assertSame(7, $this->locations->unitsHeld($this->context, '', $a['uuid']));
+        self::assertSame(9, $this->locations->unitsHeld($this->context, '', $b['uuid']));
+        self::assertSame(0, $this->locations->unitsHeld($this->context, '', 'none00000000'));
+    }
+
+    public function testPaginateFiltersByStatus(): void
+    {
+        $this->resolver->defaultFor($this->context, '');
+        $gone = $this->service->create($this->context, ['name' => 'Gone', 'code' => 'GON']);
+        $this->service->archive($this->context, $gone['uuid']);
+
+        self::assertSame(2, $this->locations->paginate($this->context, '', null, 1, 10)['total']);
+        $active = $this->locations->paginate($this->context, '', 'active', 1, 10);
+        self::assertSame(1, $active['total']);
+        self::assertSame('MAIN', $active['items'][0]['code']);
+    }
+
+    public function testResolveActiveRejectsArchivedAndForeignLocations(): void
+    {
+        $default = $this->resolver->defaultFor($this->context, '');
+        self::assertSame($default, $this->resolver->resolveActive($this->context, '', null));
+
+        $archived = $this->service->create($this->context, ['name' => 'Old', 'code' => 'OLD']);
+        $this->service->archive($this->context, $archived['uuid']);
+        try {
+            $this->resolver->resolveActive($this->context, '', $archived['uuid']);
+            self::fail('Archived accepted.');
+        } catch (ValidationException $e) {
+            self::assertArrayHasKey('location_uuid', $e->errors());
+        }
+
+        $foreign = $this->resolver->freshDefaultFor($this->context, 'tenantother1');
+        $this->expectException(NotFoundException::class);
+        $this->resolver->resolveActive($this->context, '', $foreign);
+    }
+
+    public function testRestockDestinationFallsBackToDefaultForArchived(): void
+    {
+        $default = $this->resolver->defaultFor($this->context, '');
+        $live = $this->service->create($this->context, ['name' => 'Live', 'code' => 'LIV']);
+        $dead = $this->service->create($this->context, ['name' => 'Dead', 'code' => 'DED']);
+        $this->service->archive($this->context, $dead['uuid']);
+
+        self::assertSame($live['uuid'], $this->resolver->restockDestination($this->context, '', $live['uuid']));
+        self::assertSame($default, $this->resolver->restockDestination($this->context, '', $dead['uuid']));
+        self::assertSame($default, $this->resolver->restockDestination($this->context, '', 'unknown00000'));
+        self::assertSame($default, $this->resolver->restockDestination($this->context, '', null));
+    }
+
+    private function seedLevel(string $locationUuid, int $quantity, string $variant = 'var000000001'): void
+    {
+        $now = $this->connection->getDriver()->formatDateTime();
+        $this->connection->table('commerce_stock_levels')->insert([
+            'uuid' => substr(md5($locationUuid . $variant), 0, 12),
+            'tenant_uuid' => '',
+            'variant_uuid' => $variant,
+            'location_uuid' => $locationUuid,
+            'quantity' => $quantity,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+    }
+}

@@ -97,6 +97,9 @@ use Glueful\Extensions\Commerce\Http\Storefront\ReviewController;
 use Glueful\Extensions\Commerce\Invoices\ConfigSellerIdentityProvider;
 use Glueful\Extensions\Commerce\Invoices\SellerIdentityProvider;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Mail\CommerceMailer;
 use Glueful\Extensions\Commerce\Mail\NotificationCommerceMailer;
@@ -317,6 +320,18 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             StorefrontCatalogChangeDispatcher::class => [
                 'class' => StorefrontCatalogChangeDispatcher::class,
+                'shared' => true,
+            ],
+            StockLocationRepository::class => [
+                'class' => StockLocationRepository::class,
+                'shared' => true,
+            ],
+            StockLocationResolver::class => [
+                'factory' => [self::class, 'makeStockLocationResolver'],
+                'shared' => true,
+            ],
+            StockLocationService::class => [
+                'factory' => [self::class, 'makeStockLocationService'],
                 'shared' => true,
             ],
             StockRepository::class => [
@@ -1105,6 +1120,20 @@ final class CommerceServiceProvider extends ServiceProvider
         return new ReviewService(
             $container->get(ReviewRepository::class),
             $container->get(ProductRepository::class),
+            self::tenantResolver($container)
+        );
+    }
+
+    public static function makeStockLocationResolver(ContainerInterface $container): StockLocationResolver
+    {
+        return new StockLocationResolver($container->get(StockLocationRepository::class));
+    }
+
+    public static function makeStockLocationService(ContainerInterface $container): StockLocationService
+    {
+        return new StockLocationService(
+            $container->get(StockLocationRepository::class),
+            $container->get(StockLocationResolver::class),
             self::tenantResolver($container)
         );
     }
