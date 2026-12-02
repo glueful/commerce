@@ -189,7 +189,7 @@ final class StockLocationRaceTest extends CommerceTestCase
                 $this->seedTracked($tenant, $variant, 10);
                 $this->stock->increment($this->serverContext, $tenant, $variant, 10, $wh1);
             }
-            $deadlocksBefore = $this->deadlockCount();
+            $deadlocksBefore = $this->deadlockMarker();
 
             $gatePdo->beginTransaction();
             $lock = $gatePdo->prepare(
@@ -1031,14 +1031,14 @@ final class StockLocationRaceTest extends CommerceTestCase
         return ServerLane::sessionsWaitingOnLocks($this->server);
     }
 
-    private function deadlockCount(): int
+    private function deadlockMarker(): string
     {
-        return ServerLane::deadlockCount($this->server);
+        return ServerLane::deadlockMarker($this->server);
     }
 
-    /** Deadlocks the server detected since `$before` ({@see ServerLane::deadlocksSince()}). */
-    private function deadlocksSince(int $before): int
+    /** Deadlocks the server detected since `$marker` ({@see ServerLane::deadlocksSince()}). */
+    private function deadlocksSince(string $marker): int
     {
-        return ServerLane::deadlocksSince($this->server, $before);
+        return ServerLane::deadlocksSince($this->server, $marker);
     }
 }

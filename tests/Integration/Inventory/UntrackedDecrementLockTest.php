@@ -10,6 +10,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
 
 /**
@@ -93,9 +94,7 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
     {
         $pdo = $other->getPDO();
         $sql = 'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE';
-        $mysql57 = $other->getDriverName() === 'mysql'
-            && version_compare((string) $pdo->getAttribute(\PDO::ATTR_SERVER_VERSION), '8.0.1', '<');
-        if ($mysql57) {
+        if (ServerLane::isMysql57($other)) {
             $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
         } else {
             $sql .= ' NOWAIT';

@@ -151,39 +151,68 @@ final class ServerLane
     }
 
     /**
-     * Deadlocks the server has detected so far: `pg_stat_database.deadlocks`
-     * for this database on PostgreSQL; the server-wide InnoDB metric
-     * `lock_deadlocks` on MySQL (enabled by default on 5.7 and 8.0).
+     * An opaque snapshot of the server's deadlock record, for
+     * {@see self::deadlocksSince()}:
+     * - PostgreSQL: `pg_stat_database.deadlocks` for this database;
+     * - MySQL 8.0: the server-wide InnoDB metric `lock_deadlocks`;
+     * - MySQL 5.7: that metric exists but stays 0 (measured on 5.7.44), so
+     *   the marker is the header of `SHOW ENGINE INNODB STATUS`'s
+     *   LATEST DETECTED DEADLOCK section (timestamp and thread).
      */
-    public static function deadlockCount(Connection $connection): int
+    public static function deadlockMarker(Connection $connection): string
     {
         $pdo = $connection->getPDO();
         if ($connection->getDriverName() === 'pgsql') {
             $pdo->query('SELECT pg_stat_clear_snapshot()');
             $row = $pdo->query('SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()')
                 ->fetch(\PDO::FETCH_ASSOC);
-        } else {
+
+            return (string) (int) ($row['n'] ?? 0);
+        }
+        if (!self::isMysql57($connection)) {
             $row = $pdo->query(
                 "SELECT `count` AS n FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'"
             )->fetch(\PDO::FETCH_ASSOC);
+
+            return (string) (int) ($row['n'] ?? 0);
         }
 
-        return (int) ($row['n'] ?? 0);
+        $status = (string) ($pdo->query('SHOW ENGINE INNODB STATUS')->fetch(\PDO::FETCH_ASSOC)['Status'] ?? '');
+        if (preg_match('/LATEST DETECTED DEADLOCK\n-+\n([^\n]+)/', $status, $match) !== 1) {
+            return '';
+        }
+
+        return $match[1];
     }
 
     /**
-     * Deadlocks detected since `$before`. PostgreSQL's detecting backend
-     * flushes its statistics when it exits, which can trail the child process
-     * by a moment, so this polls briefly for the first increment.
+     * Deadlocks detected since `$marker` ({@see self::deadlockMarker()}). On
+     * PostgreSQL and MySQL 8.0 this is an exact count. On MySQL 5.7 only the
+     * latest deadlock is recorded, so it is 1 when a new one was detected
+     * (at least one) and 0 otherwise. PostgreSQL's detecting backend flushes
+     * its statistics when it exits, which can trail the child process by a
+     * moment, so this polls briefly for the first change.
      */
-    public static function deadlocksSince(Connection $connection, int $before): int
+    public static function deadlocksSince(Connection $connection, string $marker): int
     {
         $deadline = microtime(true) + 5.0;
-        while (self::deadlockCount($connection) === $before && microtime(true) < $deadline) {
+        while (self::deadlockMarker($connection) === $marker && microtime(true) < $deadline) {
             usleep(100_000);
         }
 
-        return self::deadlockCount($connection) - $before;
+        $now = self::deadlockMarker($connection);
+        if ($connection->getDriverName() === 'mysql' && self::isMysql57($connection)) {
+            return $now === $marker ? 0 : 1;
+        }
+
+        return (int) $now - (int) $marker;
+    }
+
+    /** MySQL before 8.0 (no `NOWAIT`, no working `lock_deadlocks` metric). */
+    public static function isMysql57(Connection $connection): bool
+    {
+        return $connection->getDriverName() === 'mysql'
+            && version_compare((string) $connection->getPDO()->getAttribute(\PDO::ATTR_SERVER_VERSION), '8.0.0', '<');
     }
 
     /**
