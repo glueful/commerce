@@ -679,7 +679,9 @@ SQL,
                 // Resolved once, here, share-locked (the line location, or the default it
                 // falls back to). When it fell back, the default is passed down so a needed
                 // adoption places the opening balance exactly there.
-                $destination = $this->locations->restockDestination($context, $tenant, $lineLocationUuid);
+                $destination = StockWriteScope::refuseInvalid(
+                    fn (): string => $this->locations->restockDestination($context, $tenant, $lineLocationUuid)
+                );
                 $lockedDefault = $destination === $lineLocationUuid ? null : $destination;
 
                 $added = $this->add(

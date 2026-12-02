@@ -141,6 +141,39 @@ final class RestockLocationTest extends CommerceTestCase
         $this->assertRestockedTo($this->mainLocation, 2, 'release');
     }
 
+    /**
+     * R4: a restock falling back to the default checks the default is active
+     * under its shared lock, like any receipt with no location (R20). Archive
+     * refuses the default, so the archived default is simulated by a direct
+     * update. Both fallbacks (no stamp, and a stamped location since archived)
+     * are refused with "Location is archived." and write nothing.
+     */
+    public function testRestockFallbackRefusesAnArchivedDefault(): void
+    {
+        $wh2 = $this->createLocation('WH2');
+        $this->seedStock(4);
+        $this->locations->archive($this->context, $wh2);
+        $this->connection->table('commerce_stock_locations')
+            ->where('uuid', '=', $this->mainLocation)
+            ->update(['status' => 'archived']);
+
+        foreach ([null, $wh2] as $lineLocation) {
+            try {
+                $this->stock->restock($this->context, '', self::VARIANT, 2, $lineLocation, 'release', 'ref-r4');
+                self::fail('Expected the archived default to be refused.');
+            } catch (\Glueful\Validation\ValidationException $e) {
+                self::assertSame(['location_uuid' => ['Location is archived.']], $e->errors());
+            }
+        }
+
+        self::assertSame(4, $this->stock->quantity($this->context, '', self::VARIANT));
+        self::assertSame(4, $this->stock->quantity($this->context, '', self::VARIANT, $this->mainLocation));
+        self::assertSame(
+            0,
+            $this->connection->table('commerce_stock_movements')->where('reference_uuid', '=', 'ref-r4')->count()
+        );
+    }
+
     // --- assertions -------------------------------------------------------
 
     /** Seeded stock is 4 at MAIN; a restock of `$qty` lands at `$location` and raises the total. */

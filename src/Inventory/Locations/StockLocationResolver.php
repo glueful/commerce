@@ -175,7 +175,11 @@ final class StockLocationResolver
      * the default. A restock is a receipt: an explicit line location is read
      * with the shared lock {@see self::resolveReceipt()} takes, so it cannot be
      * archived under the restock; if it already is, the stock goes to the
-     * default, which is read with that shared lock too ({@see self::freshDefaultFor()}).
+     * default, which is read with that shared lock too and checked active under
+     * it, exactly as a `null`-location receipt (R20, R4).
+     *
+     * @throws ValidationException on `location_uuid` if the default is archived
+     *         (unreachable while archive refuses the default)
      */
     public function restockDestination(ApplicationContext $context, string $tenant, ?string $lineLocationUuid): string
     {
@@ -186,7 +190,7 @@ final class StockLocationResolver
             }
         }
 
-        return $this->freshDefaultFor($context, $tenant);
+        return $this->activeDefaultForReceipt($context, $tenant, 'location_uuid');
     }
 
     /**
@@ -217,6 +221,21 @@ final class StockLocationResolver
         return (string) $row['uuid'];
     }
 
+    /**
+     * The default for a receipt: read with the shared lock
+     * ({@see self::freshDefaultFor()}) and checked active under it (R20).
+     */
+    private function activeDefaultForReceipt(ApplicationContext $context, string $tenant, string $field): string
+    {
+        $row = $this->resolveDefault($context, $tenant, true);
+        if (($row['status'] ?? '') !== 'active') {
+            // Unreachable while archive refuses the default; checked under the lock anyway.
+            throw ValidationException::forField($field, 'Location is archived.');
+        }
+
+        return (string) $row['uuid'];
+    }
+
     private function resolve(
         ApplicationContext $context,
         string $tenant,
@@ -225,16 +244,9 @@ final class StockLocationResolver
         bool $receipt,
     ): string {
         if ($locationUuid === null) {
-            if (!$receipt) {
-                return $this->defaultFor($context, $tenant);
-            }
-            $row = $this->resolveDefault($context, $tenant, true);
-            if (($row['status'] ?? '') !== 'active') {
-                // Unreachable while archive refuses the default; checked under the lock anyway.
-                throw ValidationException::forField($field, 'Location is archived.');
-            }
-
-            return (string) $row['uuid'];
+            return $receipt
+                ? $this->activeDefaultForReceipt($context, $tenant, $field)
+                : $this->defaultFor($context, $tenant);
         }
 
         $row = $receipt
