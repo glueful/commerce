@@ -522,6 +522,41 @@ final class StockWriteScopeTest extends TestCase
         }
     }
 
+    /**
+     * R2: the standalone discard (rollback + begin) is only correct at manager
+     * level 1. Work that leaked a transaction frame of its own and then aborted
+     * after a direct manager callback is the guard's case, never a silent
+     * partial discard.
+     */
+    public function testStandaloneDiscardRefusesWhenTheWorkLeakedATransactionFrame(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $caught = null;
+
+        try {
+            StockWriteScope::run($this->context, function () use ($manager): void {
+                $this->connection->afterCommit(static function (): void {
+                });
+                $manager->begin();
+                StockWriteScope::abort(false);
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        while ($manager->getLevel() > 0) {
+            try {
+                $manager->rollback();
+            } catch (\Throwable) {
+                $this->connection->getPDO()->rollBack();
+                break;
+            }
+        }
+
+        self::assertInstanceOf(\LogicException::class, $caught);
+        self::assertStringContainsString('afterCommit', $caught->getMessage());
+    }
+
     /** A12: callbacks registered before the run, or after a clean inner abort, are not the aborted work's. */
     public function testGuardIgnoresCallbacksTheAbortedWorkDidNotRegister(): void
     {

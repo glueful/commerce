@@ -200,11 +200,14 @@ final class StockWriteScope
                 // Checked unconditionally (not an assert(): zend.assertions is off in
                 // production php.ini), it costs one count per aborted run.
                 if ($manager->getPendingCommitCallbackCount() > $pendingBefore) {
-                    if ($standalone) {
-                        // This run owns the transaction, so every pending callback is the
-                        // undone work's: roll the (already undone) transaction back, which
-                        // discards them, and begin an empty one for the framework frame to
-                        // commit. No failure is logged; the outcome is returned as usual.
+                    // Standalone at manager level 1 this run owns the transaction, so every
+                    // pending callback is the undone work's: roll the (already undone)
+                    // transaction back, which discards them, and begin an empty one for the
+                    // framework frame to commit. No failure is logged; the outcome is
+                    // returned as usual. At any deeper level the work leaked a transaction
+                    // frame of its own, rollback() would only reach that frame's savepoint
+                    // and the level-1 callbacks would survive: that is the guard's case (R2).
+                    if ($standalone && $manager->getLevel() === 1) {
                         $manager->rollback();
                         $manager->begin();
 
