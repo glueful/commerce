@@ -14,6 +14,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferConflictException;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
@@ -796,6 +797,348 @@ final class StockLocationRaceTest extends CommerceTestCase
         }
     }
 
+    /**
+     * A2 under a real concurrent claim: the child sells 2 of WH1's 3 units and
+     * holds. The parent's transfer of 3 out of WH1 takes its snapshot while the
+     * sale is uncommitted (WH1 = 3 in that snapshot), blocks on the level row,
+     * and is refused once the sale commits. The shortage reports what WH1 held
+     * when the move was refused (1), read with a locking (current) read. On
+     * MySQL REPEATABLE READ a plain read here would return the snapshot's 3; on
+     * PostgreSQL READ COMMITTED it would not (each statement reads fresh).
+     */
+    public function testShortTransferReportsTheLockedAvailableNotTheSnapshot(): void
+    {
+        $tenant = 'slrcshortage';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedTracked($tenant, self::A, 2);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            $this->stock->increment($this->serverContext, $tenant, self::A, 3, $wh1);
+
+            $handle = $this->launch('hold_decrement', [
+                'tenant' => $tenant,
+                'variant' => self::A,
+                'quantity' => 2,
+                'location' => $wh1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $shortage = null;
+            try {
+                $this->inventory->transfer(
+                    $this->serverContext,
+                    $wh1,
+                    $main,
+                    [['variant_uuid' => self::A, 'quantity' => 3]],
+                    'race-short-transfer'
+                );
+            } catch (StockTransferShortageException $e) {
+                $shortage = $e;
+            }
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            self::assertTrue($child['decremented']);
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertNotNull($shortage, 'the transfer waited for the sale and was then short');
+            self::assertSame(
+                [['variant_uuid' => self::A, 'requested' => 3, 'available' => 1]],
+                $shortage->shortages,
+                'available is the locked value after the sale, not the snapshot\'s 3'
+            );
+            self::assertSame(1, $this->levelAt($tenant, self::A, $wh1));
+            self::assertSame(2, $this->levelAt($tenant, self::A, $main));
+            self::assertSame(3, $this->total($tenant, self::A));
+            $this->assertLevelsSumToTotal($tenant, self::A);
+            self::assertSame(0, $this->transferRowCount($tenant));
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * The MySQL three-way cycle (final-fix report, M5 point 5), forced:
+     * - A (one transaction, two variants) adopts X, so it holds the default
+     *   MAIN share-locked, then pauses;
+     * - C holds Y's stock row (as any earlier writer of Y in its transaction
+     *   would), then pauses;
+     * - B, makeDefault(WH1), queues for MAIN `FOR UPDATE` behind A's share lock;
+     * - C adopts Y and asks for MAIN share-locked: InnoDB queues row-lock
+     *   requests FIFO, so C waits behind B's queued exclusive request;
+     * - A moves on to Y and waits for C's stock row: A -> C -> B -> A.
+     * MySQL detects the deadlock and aborts one of the three; its outermost
+     * transaction replays it. PostgreSQL grants C's share lock past the
+     * waiting B (no FIFO for share-only holders), so there the same schedule
+     * makes no cycle and nothing is replayed.
+     * Invariants either way: each opening balance adopted exactly once (at
+     * MAIN, the default while A and C held it), SUM(levels) == total, and the
+     * default ends at WH1.
+     */
+    public function testAdoptionMakeDefaultThreeWayCycleIsDetectedAndReplayed(): void
+    {
+        $tenant = 'slrc3waycycl';
+        $this->bootLane($tenant);
+        $mysql = ServerLane::driver() === 'mysql';
+
+        try {
+            // X and Y are adopted; M is already levelled and sorts between them, so
+            // the two adoptions' empty level ranges fall in different index gaps.
+            // Without it they share one gap, and their gap locks add a second,
+            // two-way cycle ({@see self::testFirstAdoptionsOfTwoVariantsCanDeadlockOnTheLevelGap()}).
+            [$x, $m, $y] = ['slrc3wayvarA', 'slrc3wayvarM', 'slrc3wayvarZ'];
+            self::assertTrue($x < $m && $m < $y);
+            $this->seedLegacyStock($tenant, $x, 5);
+            $this->seedTracked($tenant, $m, 1);
+            $this->seedLegacyStock($tenant, $y, 4);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            $deadlocksBefore = $this->deadlockMarker();
+
+            $multi = $this->launch('hold_steps', [
+                'tenant' => $tenant,
+                'steps' => [
+                    ['op' => 'increment', 'variant' => $x, 'quantity' => 1, 'location' => null],
+                    ['op' => 'sleep', 'ms' => 2200],
+                    ['op' => 'increment', 'variant' => $y, 'quantity' => 1, 'location' => null],
+                ],
+                'sleepMs' => 0,
+            ]);
+            usleep(300_000);
+            $holder = $this->launch('hold_steps', [
+                'tenant' => $tenant,
+                'steps' => [
+                    ['op' => 'lock_stock', 'variant' => $y],
+                    ['op' => 'sleep', 'ms' => 1300],
+                    ['op' => 'increment', 'variant' => $y, 'quantity' => 1, 'location' => null],
+                ],
+                'sleepMs' => 0,
+            ]);
+            usleep(500_000);
+            $changer = $this->launch('change_default', ['tenant' => $tenant, 'location' => $wh1, 'sleepMs' => 0]);
+
+            self::assertSame(1, $this->awaitWaiting(1), 'B queues for MAIN behind A\'s share lock');
+            usleep(1_200_000);
+            self::assertSame(
+                $mysql ? 2 : 1,
+                $this->backendsWaitingOnLocks(),
+                $mysql
+                    ? 'MySQL: C\'s share request on MAIN waits behind B\'s queued exclusive one'
+                    : 'PostgreSQL: C\'s share request on MAIN is granted past the waiting B'
+            );
+
+            $a = $this->collect($multi);
+            $c = $this->collect($holder);
+            $b = $this->collect($changer);
+            foreach (['A' => $a, 'B' => $b, 'C' => $c] as $name => $child) {
+                self::assertTrue($child['ok'] ?? false, $name . ': ' . json_encode($child));
+            }
+
+            $attempts = [(int) $a['attempts'], (int) $b['attempts'], (int) $c['attempts']];
+            if ($mysql) {
+                self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'MySQL detected the cycle');
+                if ($attempts[0] === 2) {
+                    // A was the victim: B then committed WH1 as the default before C's
+                    // adoption got its share lock, so C's snapshot (MAIN) was stale and C
+                    // replayed too (the adoption snapshot check), never adopting at MAIN
+                    // through a stale read.
+                    self::assertSame([2, 1, 2], $attempts, 'A replayed after the deadlock, C after its stale snapshot');
+                } else {
+                    self::assertSame(4, array_sum($attempts), 'exactly one of B, C was the victim and replayed once');
+                }
+            } else {
+                self::assertSame([1, 1, 1], $attempts, 'no cycle, nothing replayed');
+                self::assertSame(0, $this->deadlocksSince($deadlocksBefore));
+            }
+            self::assertSame($wh1, $b['defaultUuid']);
+            self::assertSame($wh1, $this->main($tenant), 'the default ends at WH1');
+
+            self::assertSame(6, $this->total($tenant, $x));
+            self::assertSame(6, $this->total($tenant, $y));
+            foreach ([$x => 5, $y => 4] as $variant => $opening) {
+                $levels = $this->levelsOf($tenant, $variant);
+                $this->assertLevelsSumToTotal($tenant, $variant);
+                self::assertSame(
+                    [$main],
+                    array_keys(array_filter($levels, static fn (int $q): bool => $q >= $opening)),
+                    "the opening balance of {$variant} was adopted once, at MAIN"
+                );
+            }
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * MySQL gap locks and first adoption, measured: adoption's locking re-check
+     * of a variant's (empty) level range takes a next-key lock on the first
+     * index record after it, gap included, and the opening-balance insert then
+     * holds that gap (inherited). A second variant whose level falls in the
+     * same gap waits for it, whatever its stock row: here P adopts X and holds
+     * its transaction, Q adopts Y (Y sorts just after X, no level after them)
+     * and waits on P. When P then writes Y it waits for Q's stock row: P -> Q
+     * -> P, a deadlock between two adoptions of different variants. InnoDB
+     * detects it and the victim's outermost transaction replays. Any two
+     * variants whose first levels fall between the same two index records
+     * qualify (index order is tenant, variant, location; adjacent tenants with
+     * no levels between them included). PostgreSQL has no gap locks: Q never
+     * waits and nothing is replayed.
+     */
+    public function testFirstAdoptionsOfTwoVariantsCanDeadlockOnTheLevelGap(): void
+    {
+        $tenant = 'slrcgapadopt';
+        $this->bootLane($tenant);
+        $mysql = ServerLane::driver() === 'mysql';
+
+        try {
+            [$x, $y] = ['slrcgapadopX', 'slrcgapadopY'];
+            $this->seedLegacyStock($tenant, $x, 3);
+            $this->seedLegacyStock($tenant, $y, 2);
+            $main = $this->main($tenant);
+            $deadlocksBefore = $this->deadlockMarker();
+
+            $p = $this->launch('hold_steps', [
+                'tenant' => $tenant,
+                'steps' => [
+                    ['op' => 'increment', 'variant' => $x, 'quantity' => 1, 'location' => null],
+                    ['op' => 'sleep', 'ms' => 1200],
+                    ['op' => 'increment', 'variant' => $y, 'quantity' => 1, 'location' => null],
+                ],
+                'sleepMs' => 0,
+            ]);
+            usleep(300_000);
+            $q = $this->launch('hold_adopt', ['tenant' => $tenant, 'variant' => $y, 'quantity' => 1, 'sleepMs' => 0]);
+
+            if ($mysql) {
+                self::assertSame(1, $this->awaitWaiting(1), 'Q\'s adoption of Y waits on P\'s level gap');
+            }
+
+            $first = $this->collect($p);
+            $second = $this->collect($q);
+            foreach (['P' => $first, 'Q' => $second] as $name => $child) {
+                self::assertTrue($child['ok'] ?? false, $name . ': ' . json_encode($child));
+            }
+            $attempts = [(int) $first['attempts'], (int) $second['attempts']];
+            if ($mysql) {
+                self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'MySQL detected the cycle');
+                self::assertSame(3, array_sum($attempts), 'the victim replayed once');
+            } else {
+                self::assertSame([1, 1], $attempts, 'no gap locks, no cycle');
+                self::assertSame(0, $this->deadlocksSince($deadlocksBefore));
+                self::assertLessThan((float) $first['stepsAt'][2], (float) $second['committedAt'], 'Q never waited');
+            }
+
+            self::assertSame(4, $this->total($tenant, $x));
+            self::assertSame(4, $this->total($tenant, $y));
+            self::assertSame([$main => 4], $this->levelsOf($tenant, $x), 'X adopted once');
+            self::assertSame([$main => 4], $this->levelsOf($tenant, $y), 'Y adopted once');
+            $this->assertLevelsSumToTotal($tenant, $x);
+            $this->assertLevelsSumToTotal($tenant, $y);
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * Gap locks (MySQL REPEATABLE READ) and location creation, measured: a
+     * location created while another transaction holds an adoption (the
+     * default share-locked, the stock row and the empty level range locked)
+     * or a receipt at an explicit location (that row share-locked) does not
+     * wait at all. Creation inserts one `commerce_stock_locations` row; those
+     * transactions hold record locks on existing location rows (unique-index
+     * equality reads), never a gap the new row falls into.
+     */
+    public function testCreatingALocationDoesNotWaitForAnInFlightAdoptionOrReceipt(): void
+    {
+        $tenant = 'slrcgapcreat';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedLegacyStock($tenant, self::A, 3);
+            $this->seedTracked($tenant, self::B, 2);
+            $wh1 = $this->createLocation('WH1');
+
+            foreach (
+                [
+                    'adoption' => ['hold_adopt', ['variant' => self::A, 'quantity' => 1]],
+                    'receipt' => ['hold_increment', ['variant' => self::B, 'quantity' => 1, 'location' => $wh1]],
+                ] as $label => [$action, $args]
+            ) {
+                $handle = $this->launch($action, ['tenant' => $tenant, 'sleepMs' => self::HOLD_MS] + $args);
+                usleep(self::HEAD_START_US);
+
+                $parentStart = microtime(true);
+                $created = $this->createLocation('NEW' . strtoupper(substr($label, 0, 3)));
+                $parentEnd = microtime(true);
+
+                $child = $this->collect($handle);
+                self::assertTrue($child['ok'] ?? false, $label . ': ' . json_encode($child));
+                self::assertLessThan($parentStart, (float) $child['heldAt'], "{$label}: the child held first");
+                self::assertLessThan(
+                    (float) $child['releasedAt'],
+                    $parentEnd,
+                    "{$label}: the location was created while the child still held its transaction"
+                );
+                self::assertSame('active', $this->locationStatus($tenant, $created));
+            }
+            self::assertSame(4, $this->locationRowCount($tenant));
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * The one measured case where creating a location waits: the tenant has no
+     * default yet, and an in-flight first write (here an adoption) has just
+     * created it lazily, uncommitted. Creation first resolves the default:
+     * its own lazy insert of the default row waits on that uncommitted row
+     * (the unique `(tenant_uuid, default_marker)` check), then takes the
+     * duplicate path and re-reads the winner. Bound: it waits only for that
+     * one transaction, then succeeds; nothing fails or deadlocks, and the
+     * tenant has exactly one default.
+     */
+    public function testCreatingALocationWaitsOnlyForAnUncommittedLazyDefault(): void
+    {
+        $tenant = 'slrcgapdeflt';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedLegacyStock($tenant, self::A, 3);
+            $this->server->table('commerce_stock_locations')->where('tenant_uuid', '=', $tenant)->delete();
+            self::assertSame(0, $this->locationRowCount($tenant), 'legacy stock, no default yet');
+
+            $handle = $this->launch('hold_adopt', [
+                'tenant' => $tenant,
+                'variant' => self::A,
+                'quantity' => 1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $created = $this->createLocation('WH1');
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertSame(1, $this->defaultRowCount($tenant));
+            self::assertSame(2, $this->locationRowCount($tenant));
+            self::assertSame('active', $this->locationStatus($tenant, $created));
+            $default = $this->main($tenant);
+            self::assertNotSame($created, $default);
+            self::assertSame([$default => 4], $this->levelsOf($tenant, self::A));
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
     // --- lane plumbing -----------------------------------------------------
 
     private function bootLane(string $tenant): void
@@ -994,7 +1337,8 @@ final class StockLocationRaceTest extends CommerceTestCase
             return;
         }
         $row = $this->server->table('commerce_stock_levels')->executeRawFirst(
-            'SELECT COALESCE(SUM(quantity), 0) AS held FROM commerce_stock_levels WHERE tenant_uuid = ? AND location_uuid = ?',
+            'SELECT COALESCE(SUM(quantity), 0) AS held FROM commerce_stock_levels '
+                . 'WHERE tenant_uuid = ? AND location_uuid = ?',
             [$tenant, $location]
         );
         self::assertSame(0, (int) ($row['held'] ?? 0), 'stock landed on an archived location');
@@ -1023,6 +1367,12 @@ final class StockLocationRaceTest extends CommerceTestCase
         );
 
         return (int) ($row['n'] ?? 0);
+    }
+
+    /** Polls until `$expected` other sessions wait on a lock (up to 3s); the last count seen. */
+    private function awaitWaiting(int $expected): int
+    {
+        return ServerLane::awaitWaitingSessions($this->server, $expected);
     }
 
     /** Other sessions of this database currently blocked on a row lock ({@see ServerLane}). */
