@@ -28,8 +28,11 @@ gained optional trailing location parameters.
 - **Idempotent stock transfers** (`commerce_stock_transfers`): `stock.transfer`
   (POST `/stock/transfers`) moves lines between two locations in one transaction, keyed by
   `idempotency_key` (at most 64 characters). It returns 201 when fresh, 200 on replay, 409 when the
-  key is reused with a different body, and 422 with a `shortages` list when a line is short.
-  `stock.transfers.show` (GET `/stock/transfers/{uuid}`) reads one back.
+  key is reused with a different body, and 422 with a `shortages` list naming every short line
+  and the quantity its source location held under lock. Lines whose quantities for one variant
+  add up past the integer range are a 422 on `lines`. A request that loses a same-key race to a
+  concurrent one replays the winner. `stock.transfers.show` (GET `/stock/transfers/{uuid}`) reads
+  one back.
 - **Movement history endpoint**: `stock.movements` (GET `/stock/movements`), filterable by variant,
   location, reason and date range, with house pagination.
 - **Location awareness in orders**: orders and their lines are stamped with `stock_location_uuid`;
@@ -39,15 +42,13 @@ gained optional trailing location parameters.
   but no default); `--strict` makes any finding exit 1 (the default still exits 0). Tenancy adoption
   is refused when both the sentinel store and the target tenant already have locations, archived
   ones included.
-- **Migration 024** creates `commerce_stock_locations`, `commerce_stock_levels` and
-  `commerce_stock_transfers`, and adds a nullable `location_uuid` to movements and
-  `stock_location_uuid` to orders and order lines. See Migration below.
 
 ### Changed
 - **Additive response and query keys** (no existing key changes meaning): `stock.adjust` takes an
   optional `location_uuid` and its response adds `location_uuid` and `location_quantity`;
-  `products.stock.index` adds `locations` per variant; `reports.stock` takes `?location_uuid`, applies
-  the threshold to that location's level, and excludes variants with no level row there.
+  `products.stock.index` adds `locations` per variant (`[]` for an untracked variant);
+  `reports.stock` takes `?location_uuid`, applies the threshold to that location's level, and
+  excludes variants with no level row there.
 - **Restock follows the claim**: a refund, cancel or expiry restock returns stock to the location the line
   claimed from, or to the default location if that location has since been archived.
 - **Archived locations** reject claims, adjustments, restocks and incoming transfers, but can be
@@ -68,7 +69,23 @@ gained optional trailing location parameters.
   `StockTransferred` are held by the stock write until its transaction commits. A checkout,
   finalize, refund or transfer refused after an earlier line was already written (for example the
   second line is short) undoes that line and fires none of its events, also when the caller runs
-  it inside its own open transaction (that case used to fail with a `LogicException`).
+  it inside its own open transaction (that case used to fail with a `LogicException`). The same
+  holds for the seller-webhook queue hint a refund registers: a refund refused after its capture
+  inside a caller's transaction drops the hint with the rest.
+- **Refusals are not logged as failed transactions**: a business refusal inside a stock write
+  (shortage, transfer conflict, unknown or archived location, stale revision, below-zero adjust),
+  in checkout, draft finalization or a refund, reaches the caller unchanged after the transaction
+  and no longer logs `Transaction failed` at error level. A lost duplicate-key race (lazy default
+  creation, a variant's first level row, a transfer or draft-attempt idempotency key, the first
+  order number of a sequence, a refund idempotency key) is undone at a savepoint and resolved by
+  re-reading the winner, also without that log. A refund that loses a same-key race replays the
+  winner with its lines, on MySQL too (its lines are read with a locking read).
+- **Location admin outcomes**: `locations.store` / `locations.update` answer 422
+  `Code is already in use.` only when another location really holds the code; any other database
+  failure propagates. `locations.default` answers 409 only when a concurrent request made another
+  location the default; any other failure propagates and the move is undone.
+  `StockLocationService::archive()` refuses to run inside a caller's open transaction
+  (`LogicException`), because its "holds no stock" check needs its own.
 
 ### Migration
 - **Upgrade: run migration 024 with stock writers stopped**, or at least before any pre-1.15 app
@@ -78,11 +95,13 @@ gained optional trailing location parameters.
   location; a sale by old code leaves the total below it, so later claims can be refused with
   `commerce.stock.drift` warnings.
   `commerce:diagnose` lists every variant whose total and levels disagree, with both numbers.
-- Migration 024 is idempotent. For each tenant that has stock or a finalized order it creates a
-  `MAIN` default location,
-  inserts a level row at that default for every tracked `commerce_stock` row that has no level row
-  anywhere, and backfills `location_uuid` on movements and `stock_location_uuid` on finalized orders
-  and their lines with the tenant's default, so an old order's restock cannot be redirected by a
+- Migration 024 creates `commerce_stock_locations`, `commerce_stock_levels` and
+  `commerce_stock_transfers`, and adds a nullable `location_uuid` to movements and
+  `stock_location_uuid` to orders and order lines. It is idempotent. For each tenant that has
+  stock or a finalized order it creates a `MAIN` default location, inserts a level row at that
+  default for every tracked `commerce_stock` row that has no level row anywhere, and backfills
+  `location_uuid` on movements and `stock_location_uuid` on finalized orders and their lines with
+  the tenant's default, so an old order's restock cannot be redirected by a
   later default change. Only numbered orders count as finalized: draft orders, drafts canceled
   before finalizing (they never got an order number) and their lines stay unstamped, so a draft
   still claims from whatever is the default when it is finalized. `default_marker` is a `smallint`.
@@ -114,9 +133,10 @@ gained optional trailing location parameters.
   total. Per-location storefront allocation is not part of this release.
 - Restricted `AdminMountProfile` mounts use explicit allowlists, so the new route keys stay
   unmounted until a host adds them.
-- A receipt, restock or adjustment with no location reads the default location with a shared row
-  lock held to commit, on every engine. So a concurrent default change waits for it, the old
-  default cannot be archived under it, a legacy variant's opening balance and the write land at the
+- A receipt, restock or adjustment with no location, and the empty level row a new tracked variant
+  gets when it is created, read the default location with a shared row lock held to commit, on
+  every engine. So a concurrent default change waits for it, the old default cannot be archived
+  under it, a legacy variant's opening balance and the write land at the
   same location (PostgreSQL could split them when the default changed mid-write), and under MySQL
   REPEATABLE READ the receipt lands at the current default, never at one replaced after its
   snapshot. Proven by the PostgreSQL and MySQL (5.7 and 8.0) test lanes.

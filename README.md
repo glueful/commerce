@@ -90,16 +90,20 @@ literal (escaped) substring filters.
   ledger row; `GET /stock/movements` history (variant/location/reason/date filters)
 - Stock locations: list, show, create, revision-guarded update, make default,
   archive/unarchive; every tenant gets a lazily created default location (`MAIN`)
-  and legacy stock is adopted into it on first touch
+  and legacy stock is adopted into it on first touch. The default, and a
+  location that still holds stock, cannot be archived. Archived locations reject
+  claims, adjustments, restocks and incoming transfers but can be drained by
+  transferring stock out. An unknown or another tenant's location in a request
+  body is a 422 on that field.
 - Stock transfers: `POST /stock/transfers` moves lines between locations
   atomically, idempotent through `idempotency_key` (max 64 chars; 201 fresh,
   200 replay, 409 key reused with a different body, 422 with `shortages`);
-  `GET /stock/transfers/{uuid}`. Archived locations reject claims, adjustments,
-  restocks and incoming transfers but can be drained. Storefront checkout
-  claims from the default location and cart availability reads the tenant total.
-  Restricted `AdminMountProfile` mounts do not expose the new keys until the
-  host adds them to its allowlist. An unknown or another tenant's location in a
-  request body is a 422 on that field.
+  `GET /stock/transfers/{uuid}`
+- Where locations apply: admin adjustments and draft orders take a location,
+  and a refund, cancel or expiry restock returns stock to the location the line
+  claimed from; storefront checkout claims from the default location and cart
+  availability reads the tenant total. Restricted `AdminMountProfile` mounts do
+  not expose the location keys until the host adds them to its allowlist.
 - Upgrading to 1.15: run migration 024 with stock writers stopped (or before any
   pre-1.15 instance serves again). The backfill freezes per-location levels at
   the totals, and older code writes totals only: a restock by old code leaves
