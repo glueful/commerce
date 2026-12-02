@@ -75,7 +75,11 @@ final class CreateStockLocations implements MigrationInterface
                 $table->timestamp('updated_at')->nullable();
 
                 $table->unique('uuid');
-                $table->unique(['tenant_uuid', 'variant_uuid', 'location_uuid']);
+                // Named explicitly: the generated name is 67 characters, over MySQL's 64.
+                $table->unique(
+                    ['tenant_uuid', 'variant_uuid', 'location_uuid'],
+                    'commerce_stock_levels_tenant_variant_location_unique'
+                );
                 $table->index(['tenant_uuid', 'location_uuid']);
             });
         }
