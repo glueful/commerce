@@ -36,8 +36,9 @@ gained optional trailing location parameters.
   admin draft orders take `stock_location_uuid` to claim from a chosen location.
 - **Diagnostics**: `commerce:diagnose` gains a "Stock locations" section (total vs. sum of levels,
   levels pointing at missing locations, non-zero levels on archived locations, tenants with stock
-  but no default). Tenancy adoption is refused when both the sentinel store and the target tenant
-  already have locations.
+  but no default); `--strict` makes any finding exit 1 (the default still exits 0). Tenancy adoption
+  is refused when both the sentinel store and the target tenant already have locations, archived
+  ones included.
 - **Migration 024** creates `commerce_stock_locations`, `commerce_stock_levels` and
   `commerce_stock_transfers`, and adds a nullable `location_uuid` to movements and
   `stock_location_uuid` to orders and order lines. See Migration below.

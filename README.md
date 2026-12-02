@@ -277,6 +277,11 @@ The command runs in one transaction, refuses mixed tenant data, and rekeys all
 commerce tenant-owned tables including sequences. `commerce:diagnose` reports
 contract bindings and sentinel row counts so orphaned rows are visible.
 
+Stock locations are per tenant, so adoption also refuses when both the sentinel
+store and the target tenant already have stock locations, archived ones
+included: archived rows still carry movement history and uuids that cannot be
+merged. Nothing moves when it refuses.
+
 ## Maintenance Commands
 
 - `commerce:orders:expire`
@@ -285,7 +290,7 @@ contract bindings and sentinel row counts so orphaned rows are visible.
 - `commerce:downloads:backfill`
 - `commerce:customers:link-guests`
 - `commerce:tenancy:adopt`
-- `commerce:diagnose`
+- `commerce:diagnose [--strict]` — reports bindings, sentinel rows and stock-location integrity findings; exits 0 by default even with findings, and `--strict` exits 1 when any section reports a finding (for cron or CI gates)
 
 Marketplace (host-cron; all no-ops while the master switch is off):
 
