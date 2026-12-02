@@ -54,6 +54,25 @@ final class StockLocationResolver
         return $this->resolveDefault($context, $tenant, true);
     }
 
+    /**
+     * Whether a PLAIN read in the current transaction still sees `$default`
+     * (the current default, from {@see self::freshDefaultFor()}) as the
+     * default. False only under a snapshot isolation that keeps the
+     * transaction's first snapshot (MySQL REPEATABLE READ) after a makeDefault
+     * committed since: the caller's own plain {@see self::defaultFor()} would
+     * then resolve `null` to the replaced default. A snapshot that sees no
+     * default at all counts as current: `defaultFor()` then falls through to
+     * the lazy creation, whose duplicate path re-reads the current default with
+     * a locking read. On PostgreSQL READ COMMITTED every statement reads fresh,
+     * so this is always true there.
+     */
+    public function snapshotSeesDefault(ApplicationContext $context, string $tenant, string $default): bool
+    {
+        $seen = $this->locations->findDefault($context, $tenant);
+
+        return $seen === null || (string) $seen['uuid'] === $default;
+    }
+
     private function resolveDefault(ApplicationContext $context, string $tenant, bool $shared): string
     {
         $existing = $shared

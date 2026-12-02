@@ -27,6 +27,11 @@
  *  - hold_default: StockLocationResolver::defaultFor(). result: {"defaultUuid": "..."}
  *  - change_default: StockLocationService::makeDefault(location).
  *  - hold_archive: StockLocationService::archive(location). result: {"status": "..."}
+ *  - hold_steps: runs `args.steps` in order inside ONE transaction, then holds.
+ *    Each step is {op, ...}: `increment` / `decrement` (variant, quantity,
+ *    location|null), `lock_stock` (variant: `SELECT ... FOR UPDATE` on its
+ *    commerce_stock row, as any earlier writer of that row would hold it),
+ *    `sleep` (ms). result: {"stepsAt": [microtime after each step], "results": [...]}
  *
  * Non-holding action:
  *  - transfer: InventoryService::transfer() called STANDALONE, so its own
@@ -179,6 +184,37 @@ $work = match ($action) {
     'hold_archive' => static fn (): array => [
         'status' => (string) $locations->archive($context, (string) $args['location'])['status'],
     ],
+    'hold_steps' => static function () use ($stock, $context, $tenant, $args, $connection, $nullableLocation): array {
+        $stepsAt = [];
+        $results = [];
+        foreach ($args['steps'] as $step) {
+            $results[] = match ($step['op']) {
+                'increment' => $stock->increment(
+                    $context,
+                    $tenant,
+                    (string) $step['variant'],
+                    (int) $step['quantity'],
+                    $nullableLocation($step['location'] ?? null)
+                ),
+                'decrement' => $stock->decrement(
+                    $context,
+                    $tenant,
+                    (string) $step['variant'],
+                    (int) $step['quantity'],
+                    $nullableLocation($step['location'] ?? null)
+                ),
+                'lock_stock' => $connection->table('commerce_stock')->executeRawFirst(
+                    'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE',
+                    [$tenant, (string) $step['variant']]
+                ) !== null,
+                'sleep' => usleep((int) $step['ms'] * 1000),
+                default => throw new \RuntimeException('Unknown step: ' . $step['op']),
+            };
+            $stepsAt[] = microtime(true);
+        }
+
+        return ['stepsAt' => $stepsAt, 'results' => $results];
+    },
     'transfer' => null,
     default => throw new \RuntimeException("Unknown action: {$action}"),
 };

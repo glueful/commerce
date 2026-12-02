@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Database\Exceptions\SerializationFailureException;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
@@ -911,7 +912,18 @@ SQL;
      * 4. still none: insert the opening balance at the default, read with a
      *    shared lock ({@see StockLocationResolver::freshDefaultFor()}): a current
      *    read that makeDefault must wait for, but that never blocks another
-     *    variant's adopter.
+     *    variant's adopter;
+     * 5. before inserting, check that this transaction's PLAIN reads see the
+     *    same default ({@see StockLocationResolver::snapshotSeesDefault()}).
+     *    Callers resolve a `null` location with a plain read; on MySQL
+     *    REPEATABLE READ that is the transaction's first snapshot, which can
+     *    predate a committed makeDefault, so the opening balance would land at
+     *    the current default and the caller's own write at the replaced one (a
+     *    sale then finds nothing at the old default). A mismatch throws a
+     *    retryable {@see SerializationFailureException} before anything is
+     *    written, and the outermost transaction replays on a fresh snapshot.
+     *    Never on PostgreSQL READ COMMITTED (each statement reads fresh, and the
+     *    shared lock keeps the default from moving under us).
      * This takes the total-row lock before a level row (the one exception to
      * the level-then-total order). That inversion can deadlock: an adopter
      * whose cheap check in step 1 was stale (a level row appeared meanwhile)
@@ -941,13 +953,20 @@ SQL;
             return;
         }
 
-        $this->createLevel(
-            $context,
-            $tenant,
-            $variantUuid,
-            $this->locations->freshDefaultFor($context, $tenant),
-            (int) $stock['quantity']
-        );
+        $default = $this->locations->freshDefaultFor($context, $tenant);
+        if (!$this->locations->snapshotSeesDefault($context, $tenant, $default)) {
+            // Step 5: the caller resolves a `null` location by a plain read, which this
+            // transaction's snapshot answers with a default that has since been replaced
+            // (MySQL REPEATABLE READ). Adopting here would put the opening balance at the
+            // current default and the caller's write at the old one. Nothing is written
+            // yet; the outermost transaction replays the whole operation on a fresh
+            // snapshot (spec §7.0), where both reads agree.
+            throw new SerializationFailureException(
+                'Stock adoption: the default location changed after this transaction\'s snapshot was taken.'
+            );
+        }
+
+        $this->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
     }
 
     /**

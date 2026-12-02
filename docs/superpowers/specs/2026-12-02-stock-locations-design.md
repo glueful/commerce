@@ -229,6 +229,14 @@ Initialization protocol:
    insert a second opening balance. If one now exists → another writer adopted; skip.
 4. Still none: resolve the default location (fresh, not memoized), insert one level row there
    with quantity = the locked total, then continue with the write.
+5. (1.15.0, MySQL lane) Before inserting, check that a plain read in this transaction sees the
+   same default. Callers resolve a `null` location with a plain read; under MySQL REPEATABLE
+   READ that is the transaction's first snapshot, which can predate a committed `makeDefault`,
+   so the opening balance would land at the current default and the caller's own write at the
+   replaced one (a sale of an unadopted variant then fails although the default holds stock).
+   On a mismatch adoption throws a retryable serialization failure before writing anything,
+   and the outermost transaction replays on a fresh snapshot (§7.0). Never triggers on
+   PostgreSQL READ COMMITTED.
 
 This takes the total-row lock **before** a level row, the reverse of §7.6's normal order; it
 cannot deadlock against a normal writer because an un-adopted variant has no level rows for
