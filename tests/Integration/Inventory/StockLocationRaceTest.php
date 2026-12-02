@@ -67,6 +67,9 @@ final class StockLocationRaceTest extends CommerceTestCase
     /** An insert of a level row (createLevel). */
     private const LEVEL_INSERT = '/^INSERT INTO\W+commerce_stock_levels\W/';
 
+    /** The default read with the shared lock (StockLocationRepository::findDefaultForShare). */
+    private const DEFAULT_SHARE_READ = '/default_marker = \?( FOR SHARE| LOCK IN SHARE MODE)$/';
+
     /** A location row insert (lazy default creation). */
     private const LOCATION_INSERT = '/^INSERT INTO\W+commerce_stock_locations\W/';
 
@@ -546,6 +549,53 @@ final class StockLocationRaceTest extends CommerceTestCase
             self::assertSame([$mine => 2], $this->levelsOf($tenant, self::A));
             self::assertSame(2, $this->total($tenant, self::A));
         } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * C8: the same race where the two creators use DIFFERENT codes, so only the
+     * `(tenant_uuid, default_marker)` unique index can stop a second default
+     * (with equal codes the `(tenant_uuid, code)` index may fire first and mask
+     * it). The child inserts a default coded HQ and holds; the parent's lazy
+     * default (MAIN) blocks on the default-marker index, fails once the child
+     * commits, and returns the child's HQ default. One default, one location.
+     */
+    public function testConcurrentDefaultCreationWithDifferentCodesIsStoppedByTheDefaultMarker(): void
+    {
+        ServerLane::requireDriver();
+
+        $tenant = 'slrcdefault3';
+        $this->bootLane($tenant);
+
+        try {
+            $handle = $this->launch('hold_insert_default', [
+                'tenant' => $tenant,
+                'code' => 'HQ',
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $this->recordStatements();
+            $parentStart = microtime(true);
+            $mine = $this->resolver->defaultFor($this->serverContext, $tenant);
+            $parentEnd = microtime(true);
+            $statements = $this->recordedStatements();
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertCount(1, $this->matching($statements, self::LOCATION_INSERT), 'the parent tried its MAIN');
+            self::assertSame($child['defaultUuid'], $mine, 'the parent resolves the child\'s default');
+            self::assertSame(1, $this->defaultRowCount($tenant));
+            $codes = array_column(
+                $this->server->table('commerce_stock_locations')->where('tenant_uuid', '=', $tenant)->get(),
+                'code'
+            );
+            self::assertSame(['HQ'], $codes, 'the parent\'s MAIN insert was undone');
+        } finally {
+            $this->stopRecordingStatements();
             $this->tearDownLane($tenant);
         }
     }

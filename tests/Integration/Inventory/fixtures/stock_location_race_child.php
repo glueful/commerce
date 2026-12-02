@@ -25,6 +25,9 @@
  *  - hold_adopt: hold_increment at the default location (location forced null);
  *    on an un-levelled variant this is the lazy adoption (spec §7.3).
  *  - hold_default: StockLocationResolver::defaultFor(). result: {"defaultUuid": "..."}
+ *  - hold_insert_default: inserts a default location row (default_marker 1)
+ *    with code `args.code`, as another creator of the tenant's default would.
+ *    result: {"defaultUuid": "..."}
  *  - change_default: StockLocationService::makeDefault(location).
  *  - hold_archive: StockLocationService::archive(location), run STANDALONE (it
  *    refuses an open transaction) and held from inside its own transaction
@@ -175,6 +178,21 @@ $work = match ($action) {
         return [];
     },
     'hold_default' => static fn (): array => ['defaultUuid' => $resolver->defaultFor($context, $tenant)],
+    'hold_insert_default' => static function () use ($locationRepository, $context, $tenant, $args): array {
+        $uuid = substr(md5(uniqid('', true)), 0, 12);
+        $locationRepository->insert($context, [
+            'uuid' => $uuid,
+            'tenant_uuid' => $tenant,
+            'name' => (string) $args['code'],
+            'code' => (string) $args['code'],
+            'kind' => 'store',
+            'status' => 'active',
+            'default_marker' => 1,
+            'revision' => 0,
+        ]);
+
+        return ['defaultUuid' => $uuid];
+    },
     'change_default' => static fn (): array => [
         'defaultUuid' => (string) $locations->makeDefault($context, (string) $args['location'])['uuid'],
     ],
