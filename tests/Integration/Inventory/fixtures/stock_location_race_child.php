@@ -26,7 +26,9 @@
  *    on an un-levelled variant this is the lazy adoption (spec §7.3).
  *  - hold_default: StockLocationResolver::defaultFor(). result: {"defaultUuid": "..."}
  *  - change_default: StockLocationService::makeDefault(location).
- *  - hold_archive: StockLocationService::archive(location). result: {"status": "..."}
+ *  - hold_archive: StockLocationService::archive(location), run STANDALONE (it
+ *    refuses an open transaction) and held from inside its own transaction
+ *    (see $archiveHold below). result: {"status": "..."}
  *  - hold_steps: runs `args.steps` in order inside ONE transaction, then holds.
  *    Each step is {op, ...}: `increment` / `decrement` (variant, quantity,
  *    location|null), `lock_stock` (variant: `SELECT ... FOR UPDATE` on its
@@ -183,9 +185,7 @@ $work = match ($action) {
     'change_default' => static fn (): array => [
         'defaultUuid' => (string) $locations->makeDefault($context, (string) $args['location'])['uuid'],
     ],
-    'hold_archive' => static fn (): array => [
-        'status' => (string) $locations->archive($context, (string) $args['location'])['status'],
-    ],
+    'hold_archive' => null,
     'hold_steps' => static function () use ($stock, $context, $tenant, $args, $connection, $nullableLocation): array {
         $stepsAt = [];
         $results = [];
@@ -221,10 +221,64 @@ $work = match ($action) {
     default => throw new \RuntimeException("Unknown action: {$action}"),
 };
 
+/**
+ * hold_archive: archive() refuses to run inside an open transaction (A17), so it
+ * runs standalone and holds from INSIDE its own transaction: this repository
+ * sleeps `sleepMs` right after the archived status is written, before commit.
+ * `attempts` counts archive's locking reads of the row (one per run).
+ */
+$archiveHold = new class ((int) ($args['sleepMs'] ?? 0)) extends StockLocationRepository {
+    public int $runs = 0;
+    /** @var array<string,float> */
+    public array $timings = [];
+
+    public function __construct(private int $sleepMs)
+    {
+    }
+
+    public function findForUpdate(ApplicationContext $context, string $tenant, string $uuid): ?array
+    {
+        $this->runs++;
+
+        return parent::findForUpdate($context, $tenant, $uuid);
+    }
+
+    public function updateGuarded(
+        ApplicationContext $context,
+        string $tenant,
+        string $uuid,
+        int $revision,
+        array $changes,
+    ): bool {
+        $claimed = parent::updateGuarded($context, $tenant, $uuid, $revision, $changes);
+        if ($claimed && ($changes['status'] ?? null) === 'archived') {
+            $this->timings['heldAt'] = microtime(true);
+            usleep($this->sleepMs * 1000);
+            $this->timings['releasedAt'] = microtime(true);
+        }
+
+        return $claimed;
+    }
+};
+
 $out = [];
 
 try {
-    if ($action === 'transfer') {
+    if ($action === 'hold_archive') {
+        usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
+        $startedAt = microtime(true);
+        $archived = (new StockLocationService($archiveHold, $resolver, $tenants))
+            ->archive($context, (string) $args['location']);
+        $out = [
+            'ok' => true,
+            'status' => (string) $archived['status'],
+            'attempts' => $archiveHold->runs,
+            'startedAt' => $startedAt,
+            'heldAt' => $archiveHold->timings['heldAt'] ?? null,
+            'releasedAt' => $archiveHold->timings['releasedAt'] ?? null,
+            'committedAt' => microtime(true),
+        ];
+    } elseif ($action === 'transfer') {
         usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
         $startedAt = microtime(true);
         $result = $transfer();

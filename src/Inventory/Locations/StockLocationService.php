@@ -188,17 +188,30 @@ final class StockLocationService
      * stock or level row (the SUM is a plain read).
      *
      * On MySQL REPEATABLE READ that plain SUM is answered from the snapshot taken
-     * at the transaction's FIRST plain read. Called standalone (its own
+     * at the transaction's FIRST plain read. Run standalone (its own
      * transaction, as the admin endpoint does) the SUM is that first read, taken
-     * after the lock wait, so it sees every receipt that committed before. Called
-     * inside a caller's transaction that already read plainly, it would sum an
-     * older snapshot and could archive a location holding stock: do not.
-     * (PostgreSQL READ COMMITTED takes a snapshot per statement.)
+     * after the lock wait, so it sees every receipt that committed before. Inside
+     * a caller's transaction that already read plainly it would sum an older
+     * snapshot and could archive a location holding stock, so archive refuses to
+     * run inside an open transaction at all (a \LogicException, every engine; A17).
+     * (PostgreSQL READ COMMITTED takes a snapshot per statement.) A locking SUM
+     * was rejected: PostgreSQL refuses `FOR SHARE` with an aggregate, and on MySQL
+     * it would make archive wait on every in-flight claim at the location while
+     * holding the location row, a new deadlock cycle (a claim at L followed by a
+     * receipt at L in one transaction), plus next-key locks over the index range.
      *
      * @return array<string,mixed>
+     * @throws \LogicException when a transaction is already open
      */
     public function archive(ApplicationContext $context, string $uuid): array
     {
+        if (db($context)->getTransactionManager()->isActive()) {
+            throw new \LogicException(
+                'Archiving a stock location must be its own transaction: its "holds no stock" check is a '
+                    . 'plain read, which inside an open transaction may see an older snapshot.'
+            );
+        }
+
         $tenant = $this->tenants->tenantUuid($context);
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {

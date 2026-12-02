@@ -153,6 +153,32 @@ final class StockLocationServiceTest extends CommerceTestCase
         self::assertNull($this->locations->find($this->context, '', $target['uuid'])['default_marker']);
     }
 
+    /**
+     * A17: archive's "holds no stock" SUM is a plain read; inside an open
+     * transaction MySQL REPEATABLE READ may answer it from an older snapshot
+     * and archive a location that holds stock. So archive refuses to run inside
+     * an open transaction at all, on every engine, before reading anything.
+     */
+    public function testArchiveRefusesToRunInsideAnOpenTransaction(): void
+    {
+        $this->resolver->defaultFor($this->context, '');
+        $empty = $this->service->create($this->context, ['name' => 'Empty', 'code' => 'EMPTY']);
+        $manager = $this->connection->getTransactionManager();
+
+        $manager->begin();
+        try {
+            $this->service->archive($this->context, $empty['uuid']);
+            self::fail('Expected archive to refuse the open transaction.');
+        } catch (\LogicException $e) {
+            self::assertStringContainsString('own transaction', $e->getMessage());
+        } finally {
+            $manager->rollback();
+        }
+
+        self::assertSame('active', $this->locations->find($this->context, '', $empty['uuid'])['status']);
+        self::assertSame('archived', $this->service->archive($this->context, $empty['uuid'])['status']);
+    }
+
     public function testCreateRejectsBadKindAndNonStringFields(): void
     {
         foreach (
