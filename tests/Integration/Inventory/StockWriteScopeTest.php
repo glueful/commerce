@@ -21,17 +21,45 @@ final class StockWriteScopeTest extends TestCase
 {
     private ApplicationContext $context;
     private Connection $connection;
+    /** @var \PDO&object{executed: list<string>} */
+    private \PDO $recording;
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->connection = new Connection([
-            'engine' => 'sqlite',
-            'sqlite' => ['primary' => ':memory:'],
-            'pooling' => ['enabled' => false],
-            'retry' => ['max_attempts' => 3, 'backoff_base_ms' => 0],
-        ]);
+        // The connection's PDO records every statement sent through exec(), which is
+        // how StockWriteScope opens and ends its savepoints; tests that must destroy
+        // the scope's savepoint read its name from there (no reflection).
+        $pdo = new class ('sqlite::memory:') extends \PDO {
+            /** @var list<string> */
+            public array $executed = [];
+
+            public function exec(string $statement): int|false
+            {
+                $this->executed[] = $statement;
+
+                return parent::exec($statement);
+            }
+        };
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $this->recording = $pdo;
+        $this->connection = new class ($pdo) extends Connection {
+            public function __construct(private \PDO $recording)
+            {
+                parent::__construct([
+                    'engine' => 'sqlite',
+                    'sqlite' => ['primary' => ':memory:'],
+                    'pooling' => ['enabled' => false],
+                    'retry' => ['max_attempts' => 3, 'backoff_base_ms' => 0],
+                ]);
+            }
+
+            public function getPDO(): \PDO
+            {
+                return $this->recording;
+            }
+        };
         $this->connection->getPDO()->exec(
             'CREATE TABLE ws_probe (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)'
         );
@@ -749,13 +777,22 @@ final class StockWriteScopeTest extends TestCase
     }
 
     /**
-     * Test seam via reflection (keeps the public API closed): the innermost open
-     * scope's savepoint is always the one named from the current counter value.
+     * The innermost scope savepoint still open, from the statements the scope
+     * sent: `SAVEPOINT stock_ws_N` opens one, `RELEASE SAVEPOINT stock_ws_N`
+     * ends it (after a `ROLLBACK TO` too). Public behaviour only: no reflection.
      */
     private function currentSavepointName(): string
     {
-        $counter = (new \ReflectionProperty(StockWriteScope::class, 'savepointCounter'))->getValue();
+        $open = [];
+        foreach ($this->recording->executed as $statement) {
+            if (preg_match('/^SAVEPOINT (stock_ws_\d+)$/', $statement, $match) === 1) {
+                $open[] = $match[1];
+            } elseif (preg_match('/^RELEASE SAVEPOINT (stock_ws_\d+)$/', $statement, $match) === 1) {
+                $open = array_values(array_diff($open, [$match[1]]));
+            }
+        }
+        self::assertNotSame([], $open, 'a stock scope savepoint is open');
 
-        return 'stock_ws_' . $counter;
+        return $open[array_key_last($open)];
     }
 }
