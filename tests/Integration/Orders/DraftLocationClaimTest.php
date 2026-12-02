@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Orders;
 
+use Glueful\Auth\UserIdentity;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Catalog\AddonRepository;
 use Glueful\Extensions\Commerce\Catalog\CatalogService;
@@ -31,16 +32,25 @@ use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
-use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
+use Glueful\Http\Response;
+use Glueful\Routing\Middleware\RequireScopeMiddleware;
+use Glueful\Routing\RouteMiddleware;
+use Glueful\Routing\Router;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\HttpFoundation\Response as HttpResponse;
 
 /**
  * Stock locations spec §7.5: admin draft orders choose the location a finalize
  * claims from; no location means the default, resolved at finalize.
+ *
+ * Every draft request goes over HTTP (C4): dispatched through the REAL router,
+ * the REAL `AdminRouteCatalog` mount and `require_scope`, into the controller's
+ * own body reading (the draft DTOs are documentation only: the controller reads
+ * the presence-sensitive raw body), never by calling the service or the
+ * controller method directly.
  */
-final class DraftLocationClaimTest extends CommerceTestCase
+final class DraftLocationClaimTest extends CommerceRouterTestCase
 {
     private const TENANT = '';
     private const KEY = 'finalize-key-0000001';
@@ -63,19 +73,19 @@ final class DraftLocationClaimTest extends CommerceTestCase
         $wh1 = $this->createLocation('WH1');
         $wh2 = $this->createLocation('WH2');
 
-        $created = $this->json($this->controller()->store($this->request(['stock_location_uuid' => $wh1])));
+        $created = $this->json($this->call('POST', '/orders/drafts', ['stock_location_uuid' => $wh1]));
         self::assertSame($wh1, $created['data']['stock_location_uuid']);
         $uuid = (string) $created['data']['uuid'];
 
-        $plain = $this->json($this->controller()->store($this->request([])));
+        $plain = $this->json($this->call('POST', '/orders/drafts', []));
         self::assertNull($plain['data']['stock_location_uuid']);
 
         // Omitted = unchanged; a value replaces; explicit null clears.
-        $kept = $this->json($this->controller()->update($this->request(['customer_name' => 'Ann']), $uuid));
+        $kept = $this->json($this->call('PATCH', '/orders/drafts/' . $uuid, ['customer_name' => 'Ann']));
         self::assertSame($wh1, $kept['data']['stock_location_uuid']);
-        $moved = $this->json($this->controller()->update($this->request(['stock_location_uuid' => $wh2]), $uuid));
+        $moved = $this->json($this->call('PATCH', '/orders/drafts/' . $uuid, ['stock_location_uuid' => $wh2]));
         self::assertSame($wh2, $moved['data']['stock_location_uuid']);
-        $cleared = $this->json($this->controller()->update($this->request(['stock_location_uuid' => null]), $uuid));
+        $cleared = $this->json($this->call('PATCH', '/orders/drafts/' . $uuid, ['stock_location_uuid' => null]));
         self::assertNull($cleared['data']['stock_location_uuid']);
     }
 
@@ -84,7 +94,7 @@ final class DraftLocationClaimTest extends CommerceTestCase
         $archived = $this->createLocation('OLD');
         $this->locations->archive($this->context, $archived);
 
-        $response = $this->controller()->store($this->request(['stock_location_uuid' => $archived]));
+        $response = $this->call('POST', '/orders/drafts', ['stock_location_uuid' => $archived]);
         self::assertSame(422, $response->getStatusCode());
         self::assertArrayHasKey('stock_location_uuid', $this->json($response)['error']['details']);
 
@@ -100,18 +110,16 @@ final class DraftLocationClaimTest extends CommerceTestCase
         ]);
         // Ruling R12: an unknown or foreign body reference is a field-level 422, not a 404.
         foreach ([$foreign, 'nosuchlocat1'] as $bad) {
-            $response = $this->controller()->store($this->request(['stock_location_uuid' => $bad]));
+            $response = $this->call('POST', '/orders/drafts', ['stock_location_uuid' => $bad]);
             self::assertSame(422, $response->getStatusCode(), $bad);
             self::assertArrayHasKey('stock_location_uuid', $this->json($response)['error']['details'], $bad);
             self::assertSame(0, $this->connection->table('commerce_orders')->count());
         }
 
         $wh1 = $this->createLocation('WH1');
-        $uuid = (string) $this->json(
-            $this->controller()->store($this->request(['stock_location_uuid' => $wh1]))
-        )['data']['uuid'];
+        $uuid = $this->draft($wh1);
         foreach ([$archived, $foreign, 'nosuchlocat1'] as $bad) {
-            $update = $this->controller()->update($this->request(['stock_location_uuid' => $bad]), $uuid);
+            $update = $this->call('PATCH', '/orders/drafts/' . $uuid, ['stock_location_uuid' => $bad]);
             self::assertSame(422, $update->getStatusCode(), $bad);
             self::assertArrayHasKey('stock_location_uuid', $this->json($update)['error']['details'], $bad);
             self::assertSame(
@@ -198,17 +206,11 @@ final class DraftLocationClaimTest extends CommerceTestCase
 
         self::assertSame(409, $this->finalize($uuid)->getStatusCode());
 
-        $stale = $this->controller()->finalize(
-            Request::create(
-                '/commerce/admin/orders/drafts/' . $uuid . '/finalize',
-                'POST',
-                [],
-                [],
-                [],
-                ['CONTENT_TYPE' => 'application/json', 'HTTP_X_IDEMPOTENCY_KEY' => 'finalize-key-stale01'],
-                json_encode(['expected_revision' => 999], JSON_THROW_ON_ERROR)
-            ),
-            $uuid
+        $stale = $this->call(
+            'POST',
+            '/orders/drafts/' . $uuid . '/finalize',
+            ['expected_revision' => 999],
+            'finalize-key-stale01'
         );
         self::assertSame(409, $stale->getStatusCode());
 
@@ -372,7 +374,7 @@ final class DraftLocationClaimTest extends CommerceTestCase
     private function draft(?string $location): string
     {
         $body = $location === null ? [] : ['stock_location_uuid' => $location];
-        $response = $this->controller()->store($this->request($body));
+        $response = $this->call('POST', '/orders/drafts', $body);
         self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
 
         return (string) $this->json($response)['data']['uuid'];
@@ -380,43 +382,73 @@ final class DraftLocationClaimTest extends CommerceTestCase
 
     private function addLine(string $uuid, string $variant, int $quantity): void
     {
-        $response = $this->controller()->storeLine(
-            $this->request(['variant_uuid' => $variant, 'quantity' => $quantity]),
-            $uuid
+        $response = $this->call(
+            'POST',
+            '/orders/drafts/' . $uuid . '/lines',
+            ['variant_uuid' => $variant, 'quantity' => $quantity]
         );
         self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
     }
 
-    private function finalize(string $uuid): HttpResponse
+    private function finalize(string $uuid): Response
     {
         $revision = (int) $this->orderRow($uuid)['draft_revision'];
 
-        return $this->controller()->finalize(
-            Request::create(
-                '/commerce/admin/orders/drafts/' . $uuid . '/finalize',
-                'POST',
-                [],
-                [],
-                [],
-                ['CONTENT_TYPE' => 'application/json', 'HTTP_X_IDEMPOTENCY_KEY' => self::KEY],
-                json_encode(['expected_revision' => $revision], JSON_THROW_ON_ERROR)
-            ),
-            $uuid
+        return $this->call(
+            'POST',
+            '/orders/drafts/' . $uuid . '/finalize',
+            ['expected_revision' => $revision],
+            self::KEY
         );
     }
 
-    /** @param array<string,mixed> $body */
-    private function request(array $body): Request
+    /**
+     * One admin request through the real router, authenticated as an operator
+     * holding the commerce read/write scopes, with an optional idempotency key.
+     *
+     * @param array<string,mixed> $body
+     */
+    private function call(string $method, string $path, array $body, ?string $idempotencyKey = null): Response
     {
-        return Request::create(
-            '/commerce/admin/orders/drafts',
-            'POST',
+        $request = Request::create(
+            '/commerce/admin' . $path,
+            $method,
             [],
             [],
             [],
             ['CONTENT_TYPE' => 'application/json'],
-            json_encode($body, JSON_THROW_ON_ERROR)
+            json_encode((object) $body, JSON_THROW_ON_ERROR)
         );
+        $request->headers->set('X-Test-User', 'operatorDRL01');
+        if ($idempotencyKey !== null) {
+            $request->headers->set('X-Idempotency-Key', $idempotencyKey);
+        }
+
+        // A fresh router per request: the controller is built from this test's current
+        // collaborators (a test may swap the resolver mid-way).
+        return $this->dispatch($this->freshRouter(), $request);
+    }
+
+    protected function freshRouter(): Router
+    {
+        $this->bind('auth', new class implements RouteMiddleware {
+            public function handle(Request $request, callable $next, mixed ...$params): mixed
+            {
+                $userUuid = (string) $request->headers->get('X-Test-User');
+                if ($userUuid === '') {
+                    return Response::unauthorized('Authentication required');
+                }
+                $request->attributes->set('user', ['uuid' => $userUuid]);
+                $request->attributes->set('auth.user', new UserIdentity($userUuid));
+                $request->attributes->set('api_key_scopes', ['commerce:write', 'commerce:read']);
+
+                return $next($request);
+            }
+        });
+        $this->bind('require_scope', new RequireScopeMiddleware());
+        $this->bind(AdminOrderDraftController::class, $this->controller());
+
+        return parent::freshRouter();
     }
 
     private function controller(): AdminOrderDraftController
@@ -492,14 +524,5 @@ final class DraftLocationClaimTest extends CommerceTestCase
             ->where('order_uuid', '=', $uuid)
             ->orderBy('id', 'ASC')
             ->get();
-    }
-
-    /** @return array<string,mixed> */
-    private function json(HttpResponse $response): array
-    {
-        $decoded = json_decode((string) $response->getContent(), true);
-        self::assertIsArray($decoded);
-
-        return $decoded;
     }
 }
