@@ -85,7 +85,19 @@ literal (escaped) substring filters.
   rename/delete), attributes (+values), product media (attach/reorder/update/
   detach), add-ons
 - Reviews: list, show, create, approve, spam, delete
-- Stock: adjust a variant and write a movement ledger row
+- Stock: adjust a variant (optionally at a `location_uuid`) and write a movement
+  ledger row; `GET /stock/movements` history (variant/location/reason/date filters)
+- Stock locations: list, show, create, revision-guarded update, make default,
+  archive/unarchive; every tenant gets a lazily created default location (`MAIN`)
+  and legacy stock is adopted into it on first touch
+- Stock transfers: `POST /stock/transfers` moves lines between locations
+  atomically, idempotent through `idempotency_key` (max 64 chars; 201 fresh,
+  200 replay, 409 key reused with a different body, 422 with `shortages`);
+  `GET /stock/transfers/{uuid}`. Archived locations reject claims, adjustments,
+  restocks and incoming transfers but can be drained. Storefront checkout
+  claims from the default location and cart availability reads the tenant total.
+  Restricted `AdminMountProfile` mounts do not expose the new keys until the
+  host adds them to its allowlist.
 - Discounts: list, show, create, update, guarded delete (409 while redeemed)
 - Orders: list, show, cancel, mark paid, fulfill, notes (add + list),
   invoice data
@@ -97,7 +109,7 @@ literal (escaped) substring filters.
 - Shipping: zones (+locations, +methods), classes; Tax: rate tables — full
   CRUD, consumed by the delegating shipping/tax providers
 - Reports: `GET /reports/sales`, `/reports/products`, `/reports/customers`
-  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds)
+  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds, optional `?location_uuid`)
 
 Every route action carries OpenAPI annotations; a CI test walks the full route
 manifest and fails on any unannotated action.

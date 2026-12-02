@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-02 — Stock locations
+
+**Theme: stock lives in more than one place, and moving it between them is a first-class, idempotent operation.**
+A tenant can hold several stock locations (store, warehouse, other), each with its own per-variant
+level; adjustments, claims, restocks and transfers act on a chosen location, and the tenant total
+in `commerce_stock` stays the single number every existing reader sees. Every tenant gets a lazily
+created default location (`MAIN`), and legacy stock is adopted into it the first time it is touched,
+so a store that never adds a second location behaves exactly as before. Non-breaking for direct PHP
+callers: constructors only gained optional trailing parameters and `StockRepository` methods only
+gained optional trailing location parameters.
+
+### Added
+- **Stock locations** (`commerce_stock_locations`): `locations.index`, `locations.store`,
+  `locations.show` (GET/POST `/locations`, GET `/locations/{uuid}`), `locations.update`
+  (PATCH, guarded by `revision`), and POST `/locations/{uuid}/default`, `/archive` and `/unarchive`
+  (`locations.default`, `locations.archive`, `locations.unarchive`), all in domain `inventory`.
+  Archiving is refused for the default location and for one that still holds stock.
+- **Per-location stock levels** (`commerce_stock_levels`): `StockRepository` claims, adjusts and
+  restocks at a location (`null` = the default), keeping the tenant total in step; drift between the
+  total and the sum of levels is logged as `commerce.stock.drift` and writes nothing.
+- **Idempotent stock transfers** (`commerce_stock_transfers`): `stock.transfer`
+  (POST `/stock/transfers`) moves lines between two locations in one transaction, keyed by
+  `idempotency_key` (at most 64 characters). It returns 201 when fresh, 200 on replay, 409 when the
+  key is reused with a different body, and 422 with a `shortages` list when a line is short.
+  `stock.transfers.show` (GET `/stock/transfers/{uuid}`) reads one back.
+- **Movement history endpoint**: `stock.movements` (GET `/stock/movements`), filterable by variant,
+  location, reason and date range, with house pagination.
+- **Location awareness in orders**: orders and their lines are stamped with `stock_location_uuid`;
+  admin draft orders take `stock_location_uuid` to claim from a chosen location.
+- **Diagnostics**: `commerce:diagnose` gains a "Stock locations" section (total vs. sum of levels,
+  levels pointing at missing locations, non-zero levels on archived locations, tenants with stock
+  but no default). Tenancy adoption is refused when both the sentinel store and the target tenant
+  already have locations.
+- **Migration 024** creates `commerce_stock_locations`, `commerce_stock_levels` and
+  `commerce_stock_transfers`, and adds a nullable `location_uuid` to movements and
+  `stock_location_uuid` to orders and order lines. See Migration below.
+
+### Changed
+- **Additive response and query keys** (no existing key changes meaning): `stock.adjust` takes an
+  optional `location_uuid` and its response adds `location_uuid` and `location_quantity`;
+  `products.stock.index` adds `locations` per variant; `reports.stock` takes `?location_uuid`, applies
+  the threshold to that location's level, and excludes variants with no level row there.
+- **Restock follows the claim**: a refund, cancel or expiry restock returns stock to the location the line
+  claimed from, or to the default location if that location has since been archived.
+- **Archived locations** reject claims, adjustments, restocks and incoming transfers, but can be
+  drained by transferring stock out.
+
+### Migration
+- Migration 024 is idempotent. For each tenant that has stock it creates a `MAIN` default location,
+  inserts a level row at that default for every tracked `commerce_stock` row, and backfills
+  `location_uuid` on movements and `stock_location_uuid` on orders and order lines with the tenant's
+  default, so an old order's restock cannot be redirected by a later default change.
+- Legacy stock without level rows is adopted into the default location the first time it is touched.
+
+### Notes
+- Storefront checkout claims from the default location; cart availability still reads the tenant
+  total. Per-location storefront allocation is not part of this release.
+- Restricted `AdminMountProfile` mounts use explicit allowlists, so the new route keys stay
+  unmounted until a host adds them.
+
 ## [1.14.0] - 2026-10-08 — Product list queries
 
 **Theme: a product list can be narrowed, ordered and decorated the way a storefront grid needs.**
