@@ -187,6 +187,14 @@ final class StockLocationService
      * location (spec §7.6). It locks this location row only and never waits on a
      * stock or level row (the SUM is a plain read).
      *
+     * On MySQL REPEATABLE READ that plain SUM is answered from the snapshot taken
+     * at the transaction's FIRST plain read. Called standalone (its own
+     * transaction, as the admin endpoint does) the SUM is that first read, taken
+     * after the lock wait, so it sees every receipt that committed before. Called
+     * inside a caller's transaction that already read plainly, it would sum an
+     * older snapshot and could archive a location holding stock: do not.
+     * (PostgreSQL READ COMMITTED takes a snapshot per statement.)
+     *
      * @return array<string,mixed>
      */
     public function archive(ApplicationContext $context, string $uuid): array
