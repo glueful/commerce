@@ -212,12 +212,10 @@ final class InventoryService
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
             $locationQuantity = $this->stock->quantity($context, $tenant, $variantUuid, $location);
 
-            // The outbox capture (which may register an afterCommit callback) comes after
-            // every business refusal above. It is not strictly the only callback: when this
-            // runs nested, decrement()/increment() have already registered their
-            // stock.changed callback, and recordMovement()/captureStockAdjusted() can still
-            // throw infrastructure errors. A caller that swallows such an error and commits
-            // then fires that callback once more -- a harmless extra catalog purge.
+            // The outbox capture (which may register an afterCommit callback directly with
+            // the transaction manager) comes after every business refusal above. The
+            // stock.changed callbacks of the decrement/increment are scope-held
+            // (StockWriteScope::afterCommit), so a failure after them drops them too.
             $this->captureStockAdjusted($context, $tenant, $variantUuid, $delta, $quantityAfter, $reason, $reference);
 
             return [
@@ -363,8 +361,8 @@ final class InventoryService
                 );
             }
 
-            // Registered after the last possible refusal: a savepoint rollback cannot
-            // un-register a callback the manager already holds.
+            // Scope-held (StockWriteScope::afterCommit): dropped if this transfer, or a
+            // scope enclosing it, is aborted or refused; fired at the real commit otherwise.
             $payload = [
                 'transfer_uuid' => $transferUuid,
                 'tenant_uuid' => $tenant,
@@ -373,7 +371,7 @@ final class InventoryService
                 'lines' => $normalized,
                 'reference' => $reference,
             ];
-            db($context)->afterCommit(function () use ($context, $payload): void {
+            StockWriteScope::afterCommit($context, function () use ($context, $payload): void {
                 $container = container($context);
                 if ($container->has(EventService::class)) {
                     $container->get(EventService::class)->dispatch(new StockTransferred($payload));

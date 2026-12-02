@@ -48,21 +48,26 @@ use PDO;
  * - it must not call `db()->transaction()`: inner savepoints in stock code
  *   always go through `run()`, including savepoint-guarded duplicate-key
  *   inserts;
- * - it registers `afterCommit` callbacks only after its last possible
- *   `abort()` / `refuse()`, because a savepoint rollback cannot un-register a
- *   callback the manager holds at the outer level. The framework's
- *   TransactionManager has no API to snapshot or discard pending callbacks,
- *   so this is enforced by a guard instead: an abort or refusal whose work
- *   left more pending commit callbacks than it started with throws a
- *   \LogicException. The check is unconditional (it does not depend on
- *   `zend.assertions`), so it holds in production too. One exception: a
- *   STANDALONE run owns its transaction, so every pending callback is its
- *   work's; there an aborted or refused work's callbacks are discarded by
- *   rolling that transaction back (with the manager's own `rollback()`, so
- *   nothing is logged) and an empty one is begun for the framework frame to
- *   commit. A boundary that may refuse after nested stock writes registered
- *   their callbacks (checkout, finalize, refunds) must therefore run
- *   standalone.
+ * - it registers its after-commit callbacks with {@see self::afterCommit()},
+ *   not `db()->afterCommit()`. Inside a `run()` those are held by the scope:
+ *   a work that completes hands them to the enclosing `run()`, and the
+ *   outermost `run()` hands them to the TransactionManager, so they fire at
+ *   the real commit (and are dropped by its rollback); an aborted, refused or
+ *   failed work's callbacks are dropped with its savepoint, nested or
+ *   standalone (A26). Stock code (`stock.changed` through
+ *   StorefrontCatalogChangeDispatcher, `StockTransferred`) registers this way.
+ * - a callback registered DIRECTLY with the manager (`db()->afterCommit()`)
+ *   cannot be un-registered by a savepoint rollback, and the framework's
+ *   TransactionManager has no API to remove one, so such a callback must be
+ *   registered only after the work's last possible `abort()` / `refuse()`.
+ *   A guard enforces it: an abort or refusal whose work left more pending
+ *   manager callbacks than it started with throws a \LogicException. The
+ *   check is unconditional (it does not depend on `zend.assertions`), so it
+ *   holds in production too. One exception: a STANDALONE run owns its
+ *   transaction, so every pending manager callback is its work's; there an
+ *   aborted or refused work's callbacks are discarded by rolling that
+ *   transaction back (with the manager's own `rollback()`, so nothing is
+ *   logged) and an empty one is begun for the framework frame to commit.
  *
  * Business refusals (an unknown location, a short transfer, a stale
  * revision) never escape a `run()` as an exception from inside the
@@ -80,6 +85,14 @@ final class StockWriteScope
 
     /** @var \WeakMap<\Throwable, true>|null */
     private static ?\WeakMap $refusals = null;
+
+    /**
+     * Open scopes per connection, innermost last: the manager level each was
+     * opened at and the callbacks its work registered through {@see afterCommit()}.
+     *
+     * @var \WeakMap<Connection, list<array{level: int, callbacks: list<callable>}>>|null
+     */
+    private static ?\WeakMap $frames = null;
 
     /**
      * Run `$work` at the correct transaction boundary and return its result,
@@ -143,6 +156,32 @@ final class StockWriteScope
     }
 
     /**
+     * Registers `$callback` to run once the transaction commits, like
+     * `db($context)->afterCommit()`, but scope-aware (A26): inside a `run()`
+     * the callback is held by the innermost scope and dropped if that scope's
+     * work is aborted, refused or fails, nested or standalone; once the
+     * outermost scope's work completes it is handed to the TransactionManager,
+     * which fires it at commit or drops it on rollback. Outside any `run()` (or
+     * inside a transaction frame opened after the innermost scope) it goes to
+     * the manager directly, exactly as `db()->afterCommit()` does.
+     */
+    public static function afterCommit(ApplicationContext $context, callable $callback): void
+    {
+        $connection = db($context);
+        $stack = self::frames()[$connection] ?? [];
+        $top = array_key_last($stack);
+
+        if ($top === null || $stack[$top]['level'] !== $connection->getTransactionManager()->getLevel()) {
+            $connection->afterCommit($callback);
+
+            return;
+        }
+
+        $stack[$top]['callbacks'][] = $callback;
+        self::frames()[$connection] = $stack;
+    }
+
+    /**
      * Returns `$check()`; a {@see ValidationException} it throws (an unknown or
      * archived location, say) is {@see self::refuse()}d instead, so the enclosing
      * `run()` throws it unchanged once its work is undone. Any other exception
@@ -174,13 +213,15 @@ final class StockWriteScope
         $pendingBefore = $manager->getPendingCommitCallbackCount();
         $name = 'stock_ws_' . ++self::$savepointCounter;
         $pdo->exec("SAVEPOINT {$name}");
+        self::openFrame($connection, $manager->getLevel());
 
         try {
             $result = $work();
             $pdo->exec("RELEASE SAVEPOINT {$name}");
-
-            return $result;
         } catch (\Throwable $failure) {
+            // The work is undone (or the transaction is lost): its scope-held
+            // callbacks go with it.
+            self::closeFrame($connection);
             $undoFailure = self::rollBackToSavepoint($pdo, $name);
 
             // A refusal re-thrown by a nested run() is still a refusal here.
@@ -215,8 +256,9 @@ final class StockWriteScope
                     }
 
                     throw new \LogicException(
-                        'Stock write aborted after registering an afterCommit callback; '
-                            . 'register callbacks only after the last possible abort.'
+                        'Stock write aborted after registering an afterCommit callback directly with '
+                            . 'the transaction manager; use StockWriteScope::afterCommit(), or register '
+                            . 'it only after the last possible abort.'
                     );
                 }
 
@@ -229,6 +271,56 @@ final class StockWriteScope
             // recovery rolls back the real transaction.
             throw $failure;
         }
+
+        // Completed: hand the work's callbacks on, to the enclosing scope when it was
+        // opened at this same manager level, otherwise to the manager (at the level
+        // this scope runs in, so a frame that rolls back drops them).
+        $callbacks = self::closeFrame($connection);
+        $stack = self::frames()[$connection] ?? [];
+        $parent = array_key_last($stack);
+        if ($parent !== null && $stack[$parent]['level'] === $manager->getLevel()) {
+            array_push($stack[$parent]['callbacks'], ...$callbacks);
+            self::frames()[$connection] = $stack;
+        } else {
+            foreach ($callbacks as $callback) {
+                $connection->afterCommit($callback);
+            }
+        }
+
+        return $result;
+    }
+
+    private static function openFrame(Connection $connection, int $level): void
+    {
+        $stack = self::frames()[$connection] ?? [];
+        $stack[] = ['level' => $level, 'callbacks' => []];
+        self::frames()[$connection] = $stack;
+    }
+
+    /**
+     * Pops the innermost scope of `$connection` and returns its callbacks.
+     *
+     * @return list<callable>
+     */
+    private static function closeFrame(Connection $connection): array
+    {
+        $stack = self::frames()[$connection] ?? [];
+        $frame = array_pop($stack);
+        if ($stack === []) {
+            unset(self::frames()[$connection]);
+        } else {
+            self::frames()[$connection] = $stack;
+        }
+
+        return $frame['callbacks'] ?? [];
+    }
+
+    /**
+     * @return \WeakMap<Connection, list<array{level: int, callbacks: list<callable>}>>
+     */
+    private static function frames(): \WeakMap
+    {
+        return self::$frames ??= new \WeakMap();
     }
 
     /**

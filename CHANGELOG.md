@@ -64,6 +64,11 @@ gained optional trailing location parameters.
 - **`stock.adjust` edge cases**: an untracked variant has no per-location levels, so its response
   carries `location_quantity` 0 while `quantity` still reflects the adjustment; a negative delta
   the chosen location cannot cover is a 422 on `quantity` and writes nothing.
+- **Refused stock writes fire nothing**: the `stock.changed` storefront event and
+  `StockTransferred` are held by the stock write until its transaction commits. A checkout,
+  finalize, refund or transfer refused after an earlier line was already written (for example the
+  second line is short) undoes that line and fires none of its events, also when the caller runs
+  it inside its own open transaction (that case used to fail with a `LogicException`).
 
 ### Migration
 - **Upgrade: run migration 024 with stock writers stopped**, or at least before any pre-1.15 app

@@ -292,6 +292,41 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
     }
 
     /**
+     * A26: the same refused checkout, NESTED in a caller's open transaction. The
+     * first line's claim registered its stock.changed callback (scope-held) before
+     * the second line refused; the refusal, not the scope guard's LogicException,
+     * reaches the caller, the claim is undone, and when the caller commits nothing
+     * fires.
+     */
+    public function testCheckoutRefusedInsideACallersTransactionDropsTheClaimsCallback(): void
+    {
+        [$token, $first, , $cart] = $this->seedCartWithLine('SFCC-NESTED-1', 5, 2, 1000);
+        $second = $this->seedVariantForAdmin('SFCC-NESTED-2', 1, 1000);
+        $this->cart()->addLine($this->context, $cart, $second, 1);
+        $this->connection->table('commerce_stock')->where('variant_uuid', '=', $second)->update(['quantity' => 0]);
+        $this->connection->table('commerce_stock_levels')
+            ->where('variant_uuid', '=', $second)
+            ->update(['quantity' => 0]);
+        $captured = $this->bindCatalogChangeCapture();
+        $manager = $this->connection->getTransactionManager();
+
+        $caught = null;
+        $manager->begin();
+        try {
+            $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+        } catch (InsufficientStockException $refusal) {
+            $caught = $refusal;
+        } finally {
+            $manager->commit();
+        }
+
+        self::assertNotNull($caught, 'the refusal reaches the caller, not the scope guard');
+        self::assertCount(0, $this->eventsWithReason($captured, StorefrontCatalogChanged::REASON_STOCK_CHANGED));
+        self::assertSame(5, $this->wiredStock()->quantity($this->context, '', $first), 'the first claim is undone');
+        self::assertSame(0, $this->connection->table('commerce_orders')->count());
+    }
+
+    /**
      * A21: refund refusals are not transaction failures. A validation refusal, and a
      * restock refused on its second line after the first was restocked (and registered
      * its stock.changed callback), reach the caller unchanged with nothing written,

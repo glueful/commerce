@@ -523,6 +523,131 @@ final class StockWriteScopeTest extends TestCase
     }
 
     /**
+     * A26: nested, a scope-held callback (StockWriteScope::afterCommit) of work
+     * that completed is dropped when an enclosing scope refuses or aborts, just
+     * as standalone: the refusal (not the guard) reaches the caller, nothing
+     * stays pending, and the caller's later commit fires nothing.
+     */
+    public function testNestedRefusalAfterScopeHeldCallbacksDiscardsThem(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $fired = 0;
+        $refusal = new \DomainException('short on line 2');
+        $manager->begin();
+
+        try {
+            StockWriteScope::run($this->context, function () use (&$fired, $refusal): void {
+                StockWriteScope::run($this->context, function () use (&$fired): void {
+                    $this->insert('L1');
+                    StockWriteScope::afterCommit($this->context, static function () use (&$fired): void {
+                        $fired++;
+                    });
+                });
+                StockWriteScope::refuse($refusal);
+            });
+            self::fail('Expected the refusal.');
+        } catch (\DomainException $e) {
+            self::assertSame($refusal, $e);
+        }
+
+        try {
+            $outcome = StockWriteScope::run($this->context, function () use (&$fired): void {
+                StockWriteScope::afterCommit($this->context, static function () use (&$fired): void {
+                    $fired++;
+                });
+                StockWriteScope::abort('short');
+            });
+            self::assertSame('short', $outcome);
+            self::assertSame(1, $manager->getLevel(), 'the caller\'s transaction is still open');
+            self::assertSame(0, $manager->getPendingCommitCallbackCount());
+        } finally {
+            $manager->commit();
+        }
+
+        self::assertSame(0, $fired);
+        self::assertSame(0, $this->rows('L1'));
+    }
+
+    /** A26: standalone, a scope-held callback of aborted work is dropped too; nothing is logged. */
+    public function testStandaloneAbortDropsAScopeHeldCallback(): void
+    {
+        $log = TransactionLogSpy::attach($this->connection);
+        $fired = 0;
+
+        $result = StockWriteScope::run($this->context, function () use (&$fired): void {
+            $this->insert('A');
+            StockWriteScope::afterCommit($this->context, static function () use (&$fired): void {
+                $fired++;
+            });
+            StockWriteScope::abort('short');
+        });
+
+        self::assertSame('short', $result);
+        self::assertSame(0, $fired);
+        self::assertSame(0, $this->rows('A'));
+        self::assertSame([], $log->errors());
+    }
+
+    /**
+     * A26: a scope-held callback of completed work fires once, at the real
+     * commit, never earlier; if the caller's transaction rolls back it never
+     * fires. Outside any scope it behaves like db()->afterCommit().
+     */
+    public function testScopeHeldCallbackFiresOnlyAtTheRealCommit(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $fired = [];
+        $register = function (string $label) use (&$fired): void {
+            StockWriteScope::run($this->context, function () use (&$fired, $label): void {
+                StockWriteScope::run($this->context, function () use (&$fired, $label): void {
+                    StockWriteScope::afterCommit($this->context, static function () use (&$fired, $label): void {
+                        $fired[] = $label;
+                    });
+                });
+            });
+        };
+
+        $manager->begin();
+        $register('committed');
+        self::assertSame([], $fired, 'not before the commit');
+        self::assertSame(1, $manager->getPendingCommitCallbackCount(), 'handed to the manager');
+        $manager->commit();
+
+        $manager->begin();
+        $register('rolled back');
+        $manager->rollback();
+
+        $register('standalone');
+
+        StockWriteScope::afterCommit($this->context, static function () use (&$fired): void {
+            $fired[] = 'no transaction';
+        });
+
+        self::assertSame(['committed', 'standalone', 'no transaction'], $fired);
+    }
+
+    /**
+     * A26: a transaction frame opened INSIDE a scope owns what is registered in
+     * it: a scope-held callback registered there goes to the manager at that
+     * frame's level, so the frame's rollback drops it.
+     */
+    public function testACallbackRegisteredInAFrameOpenedInsideTheScopeFollowsThatFrame(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $fired = 0;
+
+        StockWriteScope::run($this->context, function () use ($manager, &$fired): void {
+            $manager->begin();
+            StockWriteScope::afterCommit($this->context, static function () use (&$fired): void {
+                $fired++;
+            });
+            $manager->rollback();
+        });
+
+        self::assertSame(0, $fired);
+    }
+
+    /**
      * R2: the standalone discard (rollback + begin) is only correct at manager
      * level 1. Work that leaked a transaction frame of its own and then aborted
      * after a direct manager callback is the guard's case, never a silent
