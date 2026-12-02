@@ -8,6 +8,7 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Database\Exceptions\DeadlockException;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -317,6 +318,159 @@ final class StockWriteScopeTest extends TestCase
         self::assertSame(0, $this->rows('O'));
         self::assertSame(0, $this->rows('I'));
         self::assertSame(0, $this->level());
+    }
+
+    /**
+     * A1: a business refusal undoes the work like abort(), and the exception is
+     * thrown only after the standalone framework transaction committed (empty),
+     * so the manager never logs it as "Transaction failed".
+     */
+    public function testStandaloneRefusalIsThrownUnchangedAfterTheTransaction(): void
+    {
+        $spy = TransactionLogSpy::attach($this->connection);
+        $refusal = new \DomainException('refused');
+        $rolledBack = false;
+        $caught = null;
+
+        try {
+            StockWriteScope::run($this->context, function () use ($refusal, &$rolledBack): void {
+                $this->connection->afterRollback(static function () use (&$rolledBack): void {
+                    $rolledBack = true;
+                });
+                $this->insert('A');
+                StockWriteScope::refuse($refusal);
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($refusal, $caught);
+        self::assertSame(0, $this->rows('A'));
+        self::assertSame(0, $this->level());
+        self::assertFalse($rolledBack, 'the framework transaction committed instead of rolling back');
+        self::assertSame([], $spy->errors());
+    }
+
+    /** A1: a refusal from a nested run() is a refusal for every enclosing run() too. */
+    public function testRefusalFromANestedRunUnwindsTheOuterRunWithoutAFailureLog(): void
+    {
+        $spy = TransactionLogSpy::attach($this->connection);
+        $refusal = new \DomainException('inner refused');
+        $caught = null;
+
+        try {
+            StockWriteScope::run($this->context, function () use ($refusal): void {
+                $this->insert('O');
+                StockWriteScope::run($this->context, function () use ($refusal): void {
+                    $this->insert('I');
+                    StockWriteScope::refuse($refusal);
+                });
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        self::assertSame($refusal, $caught);
+        self::assertSame(0, $this->rows('O'));
+        self::assertSame(0, $this->rows('I'));
+        self::assertSame(0, $this->level());
+        self::assertSame([], $spy->errors());
+    }
+
+    /** A1: nested in a caller's transaction, only the scope's own work is undone. */
+    public function testNestedRefusalLeavesTheCallersTransactionUsable(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $manager->begin();
+        $this->insert('X');
+        $refusal = new \DomainException('refused');
+
+        try {
+            StockWriteScope::run($this->context, function () use ($refusal): void {
+                $this->insert('Y');
+                StockWriteScope::refuse($refusal);
+            });
+            self::fail('Expected the refusal.');
+        } catch (\DomainException $e) {
+            self::assertSame($refusal, $e);
+        }
+
+        self::assertSame(1, $this->level());
+        $manager->commit();
+        self::assertSame(1, $this->rows('X'));
+        self::assertSame(0, $this->rows('Y'));
+    }
+
+    /**
+     * A12: the manager cannot discard a callback, so an abort after the work
+     * registered one is a programming error, caught by the assert() guard.
+     */
+    public function testAbortAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
+    {
+        $fired = 0;
+        $caught = null;
+
+        try {
+            StockWriteScope::run($this->context, function () use (&$fired): void {
+                $this->insert('A');
+                $this->connection->afterCommit(static function () use (&$fired): void {
+                    $fired++;
+                });
+                StockWriteScope::abort(false);
+            });
+        } catch (\Throwable $e) {
+            $caught = $e;
+        }
+
+        self::assertInstanceOf(\LogicException::class, $caught);
+        self::assertStringContainsString('afterCommit', $caught->getMessage());
+        self::assertSame(0, $fired, 'the standalone transaction rolled back, so the callback never fired');
+        self::assertSame(0, $this->rows('A'));
+        self::assertSame(0, $this->level());
+    }
+
+    public function testNestedRefusalAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
+    {
+        $manager = $this->connection->getTransactionManager();
+        $manager->begin();
+
+        try {
+            StockWriteScope::run($this->context, function (): void {
+                $this->connection->afterCommit(static function (): void {
+                });
+                StockWriteScope::refuse(new \DomainException('refused'));
+            });
+            self::fail('Expected the guard to fire.');
+        } catch (\LogicException $e) {
+            self::assertNotInstanceOf(\DomainException::class, $e);
+            self::assertStringContainsString('afterCommit', $e->getMessage());
+        } finally {
+            $manager->rollback();
+        }
+    }
+
+    /** A12: callbacks registered before the run, or after a clean inner abort, are not the aborted work's. */
+    public function testGuardIgnoresCallbacksTheAbortedWorkDidNotRegister(): void
+    {
+        $fired = 0;
+
+        $result = StockWriteScope::run($this->context, function () use (&$fired): string {
+            $this->connection->afterCommit(static function () use (&$fired): void {
+                $fired++;
+            });
+            $inner = StockWriteScope::run($this->context, function (): void {
+                $this->insert('I');
+                StockWriteScope::abort('short');
+            });
+            $this->insert('O');
+
+            return (string) $inner;
+        });
+
+        self::assertSame('short', $result);
+        self::assertSame(1, $fired);
+        self::assertSame(1, $this->rows('O'));
+        self::assertSame(0, $this->rows('I'));
     }
 
     private function insert(string $label): void

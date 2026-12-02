@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Connection;
 use PDO;
 
 /**
@@ -35,17 +36,36 @@ use PDO;
  *   always go through `run()`, including savepoint-guarded duplicate-key
  *   inserts;
  * - it registers `afterCommit` callbacks only after its last possible
- *   `abort()`, because a savepoint rollback cannot un-register a callback
- *   the manager holds at the outer level.
+ *   `abort()` / `refuse()`, because a savepoint rollback cannot un-register a
+ *   callback the manager holds at the outer level. The framework's
+ *   TransactionManager has no API to snapshot or discard pending callbacks,
+ *   so this is enforced by a development guard instead: an abort or refusal
+ *   whose work left more pending commit callbacks than it started with fails
+ *   an `assert()` with a \LogicException (active when `zend.assertions = 1`,
+ *   i.e. tests and development; compiled out in production).
+ *
+ * Business refusals (an unknown location, a short transfer, a stale
+ * revision) never escape a `run()` as an exception from inside the
+ * transaction: the work calls {@see self::refuse()}, which undoes it like
+ * {@see self::abort()}, and `run()` throws the refusal only once it has left
+ * its boundary. Standalone, that is after the (empty) framework transaction
+ * committed, so the TransactionManager never logs a business outcome as
+ * "Transaction failed". A refusal thrown by a nested `run()` is recognised by
+ * every enclosing `run()` and handled the same way, unchanged.
  */
 final class StockWriteScope
 {
     /** Source of savepoint names; distinct from the manager's `trans_N` names. */
     private static int $savepointCounter = 0;
 
+    /** @var \WeakMap<\Throwable, true>|null */
+    private static ?\WeakMap $refusals = null;
+
     /**
      * Run `$work` at the correct transaction boundary and return its result,
      * or the value passed to {@see abort()} once the work has been undone.
+     *
+     * @throws \Throwable the refusal passed to {@see refuse()}, after the work was undone
      */
     public static function run(ApplicationContext $context, callable $work): mixed
     {
@@ -56,12 +76,22 @@ final class StockWriteScope
             // savepoint so an abort() is undone there and returned normally, and the
             // (then empty) transaction commits instead of taking the failure path.
             // The PDO is fetched per attempt: a replay after reconnect needs the new one.
-            return $connection->transaction(
-                static fn (): mixed => self::runInSavepoint($connection->getPDO(), $work)
+            $result = $connection->transaction(
+                static fn (): mixed => self::runInSavepoint($connection, $work)
             );
+        } else {
+            $result = self::runInSavepoint($connection, $work);
         }
 
-        return self::runInSavepoint($connection->getPDO(), $work);
+        if ($result instanceof StockWriteRefusal) {
+            // Outside our boundary now: standalone, the framework transaction has
+            // committed; nested, only our savepoint was undone.
+            self::refusals()[$result->refusal] = true;
+
+            throw $result->refusal;
+        }
+
+        return $result;
     }
 
     /**
@@ -78,8 +108,25 @@ final class StockWriteScope
         throw new StockWriteAborted($result);
     }
 
-    private static function runInSavepoint(PDO $pdo, callable $work): mixed
+    /**
+     * Undo the enclosing `run()`'s work and make that `run()` throw `$refusal`,
+     * unchanged, once it has left its transaction boundary. For business
+     * refusals (validation errors, conflicts, not-found) found inside the work:
+     * thrown directly they would unwind a standalone framework transaction,
+     * which logs them as "Transaction failed" at error level.
+     *
+     * Call it only from within a `run()` work callable; anywhere else nothing catches it.
+     */
+    public static function refuse(\Throwable $refusal): never
     {
+        throw new StockWriteAborted(new StockWriteRefusal($refusal));
+    }
+
+    private static function runInSavepoint(Connection $connection, callable $work): mixed
+    {
+        $pdo = $connection->getPDO();
+        $manager = $connection->getTransactionManager();
+        $pendingBefore = $manager->getPendingCommitCallbackCount();
         $name = 'stock_ws_' . ++self::$savepointCounter;
         $pdo->exec("SAVEPOINT {$name}");
 
@@ -91,12 +138,27 @@ final class StockWriteScope
         } catch (\Throwable $failure) {
             $undoFailure = self::rollBackToSavepoint($pdo, $name);
 
+            // A refusal re-thrown by a nested run() is still a refusal here.
+            if (!$failure instanceof StockWriteAborted && isset(self::refusals()[$failure])) {
+                $failure = new StockWriteAborted(new StockWriteRefusal($failure));
+            }
+
             if ($failure instanceof StockWriteAborted) {
                 if ($undoFailure !== null) {
                     // The partial writes are still in place: returning the result would
                     // report a clean outcome (and a standalone frame would commit them).
                     throw new \LogicException('Stock write abort could not be undone.', 0, $undoFailure);
                 }
+
+                // The savepoint rollback cannot un-register a callback the manager holds,
+                // so one registered by the undone work would still fire on commit.
+                assert(
+                    $manager->getPendingCommitCallbackCount() <= $pendingBefore,
+                    new \LogicException(
+                        'Stock write aborted after registering an afterCommit callback; '
+                            . 'register callbacks only after the last possible abort.'
+                    )
+                );
 
                 return $failure->result;
             }
@@ -107,6 +169,17 @@ final class StockWriteScope
             // recovery rolls back the real transaction.
             throw $failure;
         }
+    }
+
+    /**
+     * Refusals already thrown by a `run()`, so an enclosing `run()` that sees one
+     * propagate treats it as a refusal too. Weak keys: nothing is retained.
+     *
+     * @return \WeakMap<\Throwable, true>
+     */
+    private static function refusals(): \WeakMap
+    {
+        return self::$refusals ??= new \WeakMap();
     }
 
     /**
