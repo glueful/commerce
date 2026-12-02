@@ -37,7 +37,8 @@ final class StockLocationResolver
     /**
      * The default as adoption must see it (spec §7.3 step 4), for
      * {@see StockRepository::adopt()} only. Unlike {@see self::defaultFor()} it
-     * reads the default row with a SHARED lock (` FOR SHARE` on pgsql/mysql):
+     * reads the default row with a SHARED lock (` FOR SHARE` on pgsql,
+     * ` LOCK IN SHARE MODE` on mysql; see StockLocationRepository::LOCK_SHARE):
      * - a current read: on MySQL REPEATABLE READ a plain read would return the
      *   transaction's first snapshot, i.e. possibly a default a committed
      *   makeDefault already replaced;

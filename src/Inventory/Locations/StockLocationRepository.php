@@ -13,8 +13,14 @@ use Glueful\Bootstrap\ApplicationContext;
  */
 class StockLocationRepository
 {
-    private const LOCK_UPDATE = ' FOR UPDATE';
-    private const LOCK_SHARE = ' FOR SHARE';
+    /** Exclusive locking read: ` FOR UPDATE` on pgsql and mysql. */
+    public const LOCK_UPDATE = 'update';
+
+    /**
+     * Shared locking read: ` FOR SHARE` on pgsql, ` LOCK IN SHARE MODE` on mysql
+     * (accepted by MySQL 5.7, 8.x and MariaDB; MySQL's ` FOR SHARE` needs 8.0+).
+     */
+    public const LOCK_SHARE = 'share';
 
     /**
      * @return array<string,mixed>|null
@@ -48,16 +54,47 @@ class StockLocationRepository
     }
 
     /**
-     * Shared locking read of the tenant default (` FOR SHARE` on pgsql/mysql;
-     * MySQL 8.0+). A current read that holds the row against a concurrent
-     * `FOR UPDATE` (makeDefault) until commit, while other shared readers
-     * proceed. SQLite serializes writers, so it adds no suffix there.
+     * Shared locking read of the tenant default ({@see self::LOCK_SHARE}). A
+     * current read that holds the row against a concurrent `FOR UPDATE`
+     * (makeDefault) until commit, while other shared readers proceed. SQLite
+     * serializes writers, so it adds no suffix there.
      *
      * @return array<string,mixed>|null
      */
     public function findDefaultForShare(ApplicationContext $context, string $tenant): ?array
     {
         return $this->read($context, 'tenant_uuid = ? AND default_marker = ?', [$tenant, 1], self::LOCK_SHARE);
+    }
+
+    /**
+     * Shared locking read of one location ({@see self::LOCK_SHARE}), for a
+     * receipt checking its destination is active (spec §7.6): held to commit,
+     * so a concurrent archive (`FOR UPDATE`) waits for the receipt, and a
+     * receipt that waited on an archive sees the archived row. Shared, so
+     * receipts at one location do not block one another.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function findForShare(ApplicationContext $context, string $tenant, string $uuid): ?array
+    {
+        return $this->read($context, 'tenant_uuid = ? AND uuid = ?', [$tenant, $uuid], self::LOCK_SHARE);
+    }
+
+    /**
+     * The locking-read suffix for `$driver`: empty on SQLite (it serializes
+     * writers) and on any other driver; see {@see self::LOCK_UPDATE} and
+     * {@see self::LOCK_SHARE} for pgsql/mysql.
+     *
+     * @param self::LOCK_*|null $mode
+     */
+    public static function lockSuffix(string $driver, ?string $mode): string
+    {
+        return match (true) {
+            $mode === self::LOCK_UPDATE && in_array($driver, ['pgsql', 'mysql'], true) => ' FOR UPDATE',
+            $mode === self::LOCK_SHARE && $driver === 'pgsql' => ' FOR SHARE',
+            $mode === self::LOCK_SHARE && $driver === 'mysql' => ' LOCK IN SHARE MODE',
+            default => '',
+        };
     }
 
     /**
@@ -154,14 +191,12 @@ class StockLocationRepository
 
     /**
      * @param list<mixed> $bindings
-     * @param self::LOCK_*|null $lockMode a locking-read suffix, applied on pgsql/mysql only
+     * @param self::LOCK_*|null $lockMode see {@see self::lockSuffix()}
      * @return array<string,mixed>|null
      */
     private function read(ApplicationContext $context, string $where, array $bindings, ?string $lockMode): ?array
     {
-        $lock = $lockMode !== null && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)
-            ? $lockMode
-            : '';
+        $lock = self::lockSuffix(db($context)->getDriverName(), $lockMode);
 
         $row = db($context)->table('commerce_stock_locations')->executeRawFirst(
             "SELECT * FROM commerce_stock_locations WHERE {$where}{$lock}",
