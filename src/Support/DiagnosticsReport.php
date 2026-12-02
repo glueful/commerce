@@ -207,6 +207,11 @@ final class DiagnosticsReport
             // Purge MUST reach it: a surviving row would leave a hashed bearer
             // credential resolvable against a workspace that no longer exists.
             'commerce_payment_links',
+            // Stock locations (design spec §6, §9): each carries its own `tenant_uuid`, so
+            // `tenantTables()` sweeps them by omission from its exclusion list.
+            'commerce_stock_locations',
+            'commerce_stock_levels',
+            'commerce_stock_transfers',
             'commerce_sequences',
             'commerce_discounts',
             'commerce_discount_redemptions',

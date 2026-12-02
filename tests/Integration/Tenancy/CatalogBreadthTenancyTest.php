@@ -417,7 +417,9 @@ final class CatalogBreadthTenancyTest extends CommerceTestCase
         // `commerce_order_draft_attempts` finalize-idempotency ledger added in
         // migration 022, admin-order-creation cycle 2 Task 6, and the
         // `commerce_payment_links` hashed payment-link custody table added in
-        // migration 023, payment-links Task 5), so a future accidental
+        // migration 023, payment-links Task 5, and the three stock-location tables
+        // (`commerce_stock_locations`, `commerce_stock_levels`,
+        // `commerce_stock_transfers`) added in migration 024), so a future accidental
         // removal/addition is caught here as well as locally.
         self::assertSame([
             'commerce_products',
@@ -429,6 +431,9 @@ final class CatalogBreadthTenancyTest extends CommerceTestCase
             'commerce_refunds',
             'commerce_order_draft_attempts',
             'commerce_payment_links',
+            'commerce_stock_locations',
+            'commerce_stock_levels',
+            'commerce_stock_transfers',
             'commerce_sequences',
             'commerce_discounts',
             'commerce_discount_redemptions',
