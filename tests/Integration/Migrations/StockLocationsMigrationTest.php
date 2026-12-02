@@ -6,6 +6,10 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Migrations;
 
 use Glueful\Database\Connection;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Database\Schema\Builders\SchemaBuilder;
+use Glueful\Database\Schema\Generators\MySQLSqlGenerator;
+use Glueful\Database\Schema\Generators\PostgreSQLSqlGenerator;
+use Glueful\Database\Schema\Interfaces\SqlGeneratorInterface;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations;
 use Glueful\Extensions\Commerce\Schema\CommerceSchemaVerifier;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
@@ -386,7 +390,7 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         (new CreateStockLocations())->down($this->connection->getSchemaBuilder());
         $this->connection->table('commerce_orders')->insert([
             'uuid' => 'oo0000000001', 'tenant_uuid' => 'ordonly00001', 'order_number' => 'N-oo1',
-            'email' => 'o@example.com', 'guest_token_hash' => str_repeat('o', 64),
+            'status' => 'paid', 'email' => 'o@example.com', 'guest_token_hash' => str_repeat('o', 64),
             'currency' => 'USD', 'subtotal' => 100, 'grand_total' => 100,
         ]);
         $this->connection->table('commerce_order_lines')->insert([
@@ -510,6 +514,62 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             (new CreateStockLocations())->up($schema);
             $purge();
         }
+    }
+
+    /**
+     * B10: B7 pinned without a server. Migration 024 runs against a recording
+     * schema builder that uses the pgsql or mysql SQL generator (nothing is
+     * executed; the backfill re-runs, idempotently, on this SQLite database),
+     * and the CREATE TABLE it would send declares `default_marker SMALLINT`.
+     *
+     * @dataProvider serverGenerators
+     */
+    public function testDefaultMarkerIsGeneratedAsSmallintForTheServerEngines(SqlGeneratorInterface $generator): void
+    {
+        $recorder = new class ($this->connection, $generator) extends SchemaBuilder {
+            /** @var list<string> */
+            public array $recorded = [];
+
+            public function hasTable(string $table): bool
+            {
+                return !in_array(
+                    $table,
+                    ['commerce_stock_locations', 'commerce_stock_levels', 'commerce_stock_transfers'],
+                    true
+                );
+            }
+
+            public function hasColumn(string $table, string $column): bool
+            {
+                return true;
+            }
+
+            public function execute(): array
+            {
+                array_push($this->recorded, ...array_values($this->preview()));
+                $this->reset();
+
+                return [];
+            }
+        };
+
+        (new CreateStockLocations())->up($recorder);
+
+        $create = array_values(array_filter(
+            $recorder->recorded,
+            static fn (string $sql): bool => preg_match('/CREATE TABLE\W+commerce_stock_locations\b/', $sql) === 1
+        ));
+        self::assertCount(1, $create, 'the recorder saw 024 create the locations table');
+        self::assertMatchesRegularExpression('/\Wdefault_marker\W+SMALLINT\b/', $create[0]);
+    }
+
+    /** @return array<string,array{SqlGeneratorInterface}> */
+    public static function serverGenerators(): array
+    {
+        return [
+            'pgsql' => [new PostgreSQLSqlGenerator()],
+            'mysql' => [new MySQLSqlGenerator()],
+        ];
     }
 
     /** B7: the marker holds 1 or NULL, so it is a smallint on the engines that distinguish. */
