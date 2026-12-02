@@ -376,7 +376,13 @@ production assertions must not change.
   holds stock rows and then makes a receipt at another location (e.g. a multi-line refund
   restocking to two locations) can still form a cycle with a concurrent `makeDefault` and a
   receipt or adoption at the current default; on MySQL, whose row-lock queue is FIFO, a waiting
-  `archive`/`makeDefault` can also make a later shared request wait. Such deadlocks are detected
+  `archive`/`makeDefault` can also make a later shared request wait. Product creation is in the
+  same class (1.15.0, A29/R8): `ensureRow` share-locks the default and then inserts the new
+  variant's quantity-0 level row. On InnoDB that insert can fall into the gap an adopter of a
+  legacy variant locked with its locking read of its (empty) level range; that adopter's own
+  shared request for the default then queues behind a waiting `makeDefault`, which waits for
+  product creation's shared lock: a three-party cycle (product creation → adopter → `makeDefault`
+  → product creation). PostgreSQL has no gap locks, so this one is InnoDB only. Such deadlocks are detected
   by the database and retryable, and are replayed by the outermost transaction like the other
   accepted windows above. Diagnostics still report any non-zero level on an archived location.
 
