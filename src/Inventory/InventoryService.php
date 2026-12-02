@@ -158,8 +158,11 @@ final class InventoryService
     ): array {
         $tenant = $this->tenants->tenantUuid($context);
 
+        // StockWriteScope, never db()->transaction(): standalone it opens the outermost
+        // transaction (retry + replay there); inside a caller's transaction it only
+        // savepoints its own work and leaves the manager's depth alone (spec §7.0).
         /** @var array{quantity: int, location_quantity: int, location_uuid: string} */
-        return db($context)->transaction(function () use (
+        return StockWriteScope::run($context, function () use (
             $context,
             $tenant,
             $variantUuid,
@@ -182,12 +185,15 @@ final class InventoryService
             $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference, $location);
 
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
+            $locationQuantity = $this->stock->quantity($context, $tenant, $variantUuid, $location);
 
+            // Last: the outbox capture may register an afterCommit callback, which a
+            // savepoint rollback could not un-register (StockWriteScope rules).
             $this->captureStockAdjusted($context, $tenant, $variantUuid, $delta, $quantityAfter, $reason, $reference);
 
             return [
                 'quantity' => $quantityAfter,
-                'location_quantity' => $this->stock->quantity($context, $tenant, $variantUuid, $location),
+                'location_quantity' => $locationQuantity,
                 'location_uuid' => $location,
             ];
         });
@@ -199,9 +205,11 @@ final class InventoryService
      * replays the stored transfer and moves nothing; the same key with a
      * different body is a {@see StockTransferConflictException}.
      *
-     * The whole operation is one outermost transaction: the ledger row, the
-     * level moves and the movements commit or roll back together, so any
-     * validation failure or shortage leaves no ledger row behind.
+     * The whole operation runs in one {@see StockWriteScope::run()}: standalone
+     * that is the outermost transaction, inside a caller's transaction a
+     * savepoint. Either way the ledger row, the level moves and the movements
+     * are kept or undone together, so any validation failure or shortage
+     * leaves no ledger row behind.
      *
      * @param list<array{variant_uuid: mixed, quantity: mixed}>|array<mixed> $lines
      * @return array{transfer: array<string,mixed>, replayed: bool}
@@ -229,8 +237,9 @@ final class InventoryService
             JSON_THROW_ON_ERROR
         ));
 
+        // See adjustAt(): StockWriteScope keeps a caller's transaction depth intact.
         /** @var array{transfer: array<string,mixed>, replayed: bool} */
-        return db($context)->transaction(function () use (
+        return StockWriteScope::run($context, function () use (
             $context,
             $tenant,
             $from,

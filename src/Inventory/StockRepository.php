@@ -310,8 +310,11 @@ SQL,
      *    the tenant default (where adoption would place it), otherwise 0;
      *  - otherwise `min(level at the location, total)`.
      *
-     * A read: never adopts, creates no row, takes no lock. Callers that need
-     * the answer to agree with a claim run it in the claim's own transaction.
+     * A read of stock: never adopts, writes no stock or level row, takes no
+     * lock. For an unadopted variant it compares against the tenant default via
+     * {@see StockLocationResolver::defaultFor()}, which may lazily create the
+     * default location when the tenant has none. Callers that need the answer
+     * to agree with a claim run it in the claim's own transaction.
      */
     public function claimableAt(
         ApplicationContext $context,
@@ -823,8 +826,13 @@ SQL;
      *    concurrent adopter just committed;
      * 4. still none: insert the opening balance at the freshly resolved default.
      * This takes the total-row lock before a level row (the one exception to
-     * the level-then-total order); an un-adopted variant has no level rows for
-     * a normal writer to hold, so it cannot deadlock against one.
+     * the level-then-total order). That inversion can deadlock: an adopter
+     * whose cheap check in step 1 was stale (a level row appeared meanwhile)
+     * goes on to lock the total row while a normal writer holds that level and
+     * waits for the same total. The database then aborts one of them with a
+     * retryable deadlock, which propagates unchanged (never caught here) and is
+     * replayed by the outermost transaction frame; on replay the adopter sees
+     * the level and returns at step 1.
      * Callers run it inside their own {@see StockWriteScope::run()}.
      */
     private function adopt(ApplicationContext $context, string $tenant, string $variantUuid): void
