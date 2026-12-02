@@ -96,6 +96,50 @@ final class RefundIdempotencyRaceServerLaneTest extends TestCase
         self::assertSame(0, $this->caller->getTransactionManager()->getLevel());
     }
 
+    /**
+     * R9 (batch A3 review, Minor 3): the replayed winner has lines. The winner's
+     * row and line commit after this request's snapshot was taken (its re-probe
+     * after the order claim is a plain read), so on MySQL REPEATABLE READ a
+     * plain read of the lines answers from that snapshot and returns none,
+     * although the locking re-read found the row. The lines are read with a
+     * locking (current) read in that branch, so the replay carries them on
+     * every engine.
+     */
+    public function testAReplayedInsertRaceWinnerCarriesItsLines(): void
+    {
+        $this->seedPaidOrder();
+        $input = new RefundInput(500, 'return', [], false);
+        $fingerprint = RefundService::fingerprint(self::ORDER, $input);
+        $competitor = $this->competitor;
+        $fired = false;
+        QueryExecutor::addQueryInterceptorCallback(
+            static function (string $sql) use ($competitor, $fingerprint, &$fired): void {
+                if ($fired || stripos($sql, 'insert into') === false || stripos($sql, 'commerce_refunds') === false) {
+                    return;
+                }
+                $fired = true;
+                $competitor->getPDO()->prepare(
+                    'INSERT INTO commerce_refunds (uuid, tenant_uuid, order_uuid, idempotency_key, '
+                        . 'request_fingerprint, amount, currency, method, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                )->execute(['a28winner002', self::TENANT, self::ORDER, self::KEY, $fingerprint, 500, 'USD',
+                    'manual', 'completed']);
+                $competitor->getPDO()->prepare(
+                    'INSERT INTO commerce_refund_lines (refund_uuid, order_line_uuid, quantity, amount) '
+                        . 'VALUES (?, ?, ?, ?)'
+                )->execute(['a28winner002', 'a28line00001', 1, 500]);
+            }
+        );
+
+        $refund = $this->refunds()->issue(ServerLane::context($this->caller), self::ORDER, $input, self::KEY);
+
+        self::assertTrue($fired, 'the competitor must have inserted to prove this test raced');
+        self::assertSame('a28winner002', $refund['uuid'], 'the winner is replayed');
+        self::assertIsArray($refund['lines']);
+        self::assertCount(1, $refund['lines'], 'the winner\'s committed line is replayed');
+        self::assertSame('a28line00001', (string) $refund['lines'][0]['order_line_uuid']);
+        self::assertSame(500, (int) $refund['lines'][0]['amount']);
+    }
+
     private function refunds(): RefundService
     {
         $tenants = new class (self::TENANT) implements CurrentTenantResolver {

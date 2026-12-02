@@ -156,7 +156,9 @@ final class RefundService
             );
             $winner = $this->insertOrFindWinner($c, $tenant, $refund, $lines, $idempotencyKey);
             if ($winner !== null) {
-                return $this->replay($c, $tenant, $winner, $fingerprint);
+                // The winner committed after this transaction's snapshot (R9): its lines are
+                // read with the same locking (current) read that found it.
+                return $this->replay($c, $tenant, $winner, $fingerprint, true);
             }
 
             // Re-check capacity after the insert (defense-in-depth; the claim above
@@ -866,11 +868,22 @@ SQL,
     }
 
     /**
+     * `$currentLines`: `$existing` was found by a locking re-read inside the open
+     * transaction after it committed (the manual insert race, R9), so its lines are read
+     * with a locking (current) read too ({@see RefundRepository::linesFor()}). Lock
+     * order: the winner's refund row (already held FOR UPDATE), then its lines, the
+     * order every same-key loser follows, and nothing is waited on afterwards.
+     *
      * @param array<string,mixed> $existing
      * @return array<string,mixed>
      */
-    private function replay(ApplicationContext $c, string $tenant, array $existing, string $fingerprint): array
-    {
+    private function replay(
+        ApplicationContext $c,
+        string $tenant,
+        array $existing,
+        string $fingerprint,
+        bool $currentLines = false
+    ): array {
         $this->assertFingerprint($existing, $fingerprint);
 
         $status = (string) $existing['status'];
@@ -881,7 +894,7 @@ SQL,
             return $this->callAndFinalize($c, $tenant, $existing);
         }
 
-        $existing['lines'] = $this->refunds->linesFor($c, $tenant, (string) $existing['uuid']);
+        $existing['lines'] = $this->refunds->linesFor($c, $tenant, (string) $existing['uuid'], $currentLines);
 
         return $existing;
     }
