@@ -66,37 +66,44 @@ final class StockLocationResolver
         $uuid = Utils::generateNanoID();
         $now = db($context)->getDriver()->formatDateTime();
 
-        try {
-            StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now): void {
-                $this->locations->insert($context, [
-                    'uuid' => $uuid,
-                    'tenant_uuid' => $tenant,
-                    'name' => 'Main',
-                    'code' => 'MAIN',
-                    'kind' => 'store',
-                    'status' => 'active',
-                    'default_marker' => 1,
-                    'revision' => 0,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
-            });
+        // Outer scope around an inner, savepoint-guarded insert: a duplicate is undone
+        // at the inner savepoint and the re-read runs inside the outer scope, so a
+        // standalone call commits normally (no "Transaction failed" log) and a nested
+        // one leaves the caller's transaction usable.
+        /** @var string */
+        return StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $shared): string {
+            try {
+                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now): void {
+                    $this->locations->insert($context, [
+                        'uuid' => $uuid,
+                        'tenant_uuid' => $tenant,
+                        'name' => 'Main',
+                        'code' => 'MAIN',
+                        'kind' => 'store',
+                        'status' => 'active',
+                        'default_marker' => 1,
+                        'revision' => 0,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                });
 
-            return $uuid;
-        } catch (ConstraintViolationException $violation) {
-            // Parent class on purpose: SQLite reports a duplicate as the bare
-            // constraint code (see DraftAttemptRepository). The savepoint is
-            // already rolled back; the concurrent winner is the default. Adoption keeps
-            // its shared lock here too, so concurrent adopters still do not block.
-            $winner = $shared
-                ? $this->locations->findDefaultForShare($context, $tenant)
-                : $this->locations->findDefault($context, $tenant, forUpdate: true);
-            if ($winner === null) {
-                throw $violation;
+                return $uuid;
+            } catch (ConstraintViolationException $violation) {
+                // Parent class on purpose: SQLite reports a duplicate as the bare
+                // constraint code (see DraftAttemptRepository). The inner savepoint is
+                // already rolled back; the concurrent winner is the default. Adoption
+                // keeps its shared lock here too, so concurrent adopters still do not block.
+                $winner = $shared
+                    ? $this->locations->findDefaultForShare($context, $tenant)
+                    : $this->locations->findDefault($context, $tenant, forUpdate: true);
+                if ($winner === null) {
+                    throw $violation;
+                }
+
+                return (string) $winner['uuid'];
             }
-
-            return (string) $winner['uuid'];
-        }
+        });
     }
 
     /**

@@ -742,6 +742,12 @@ SQL;
      * Savepoint-guarded level insert (spec §7.0 duplicate handling). Returns
      * false when a concurrent writer already holds the row, re-read with a
      * locking read; rethrows a violation that is not that duplicate.
+     *
+     * Two scopes: the insert runs in an inner `run()`, so a duplicate is undone
+     * at the inner savepoint and caught inside the outer `run()`, where the
+     * re-read happens. Standalone, the outer `run()`'s framework transaction
+     * therefore commits normally instead of logging "Transaction failed", and
+     * the re-read runs inside it.
      */
     private function createLevel(
         ApplicationContext $context,
@@ -752,37 +758,46 @@ SQL;
     ): bool {
         $now = $this->now($context);
 
-        try {
-            StockWriteScope::run($context, function () use (
-                $context,
-                $tenant,
-                $variantUuid,
-                $locationUuid,
-                $quantity,
-                $now
-            ): void {
-                db($context)->table('commerce_stock_levels')->insert([
-                    'uuid' => Utils::generateNanoID(),
-                    'tenant_uuid' => $tenant,
-                    'variant_uuid' => $variantUuid,
-                    'location_uuid' => $locationUuid,
-                    'quantity' => $quantity,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
-            });
+        return (bool) StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $variantUuid,
+            $locationUuid,
+            $quantity,
+            $now
+        ): bool {
+            try {
+                StockWriteScope::run($context, function () use (
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $locationUuid,
+                    $quantity,
+                    $now
+                ): void {
+                    db($context)->table('commerce_stock_levels')->insert([
+                        'uuid' => Utils::generateNanoID(),
+                        'tenant_uuid' => $tenant,
+                        'variant_uuid' => $variantUuid,
+                        'location_uuid' => $locationUuid,
+                        'quantity' => $quantity,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                });
 
-            return true;
-        } catch (ConstraintViolationException $violation) {
-            // Parent class on purpose: SQLite reports a duplicate as the bare
-            // constraint code (see DraftAttemptRepository). The savepoint is
-            // already rolled back.
-            if ($this->levelRow($context, $tenant, $variantUuid, $locationUuid, true) === null) {
-                throw $violation;
+                return true;
+            } catch (ConstraintViolationException $violation) {
+                // Parent class on purpose: SQLite reports a duplicate as the bare
+                // constraint code (see DraftAttemptRepository). The inner savepoint is
+                // already rolled back.
+                if ($this->levelRow($context, $tenant, $variantUuid, $locationUuid, true) === null) {
+                    throw $violation;
+                }
+
+                return false;
             }
-
-            return false;
-        }
+        });
     }
 
     /**
