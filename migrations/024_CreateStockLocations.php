@@ -17,14 +17,17 @@ use Glueful\Helpers\Utils;
  * `default_marker` is `1` on a tenant's default location and NULL otherwise; the unique
  * `(tenant_uuid, default_marker)` index enforces at most one default per tenant because NULLs
  * are distinct on SQLite/PostgreSQL/MySQL (the same technique migration 022 relies on for
- * `order_number`). `smallint` is not offered by the schema builder, so it is an integer.
+ * `order_number`). The column is a `smallint`: the builder has no `smallInteger()` helper, but
+ * `addColumn($name, 'smallInteger')` is supported by every driver's generator.
  *
- * BACKFILL: every tenant that has a `commerce_stock` row (the sentinel `''` included) gets a
- * default location (`MAIN`/`Main`/`store`), then tracked stock totals are copied into default
- * levels, and existing movements and finalized orders/their lines are stamped with their
- * tenant's default. Exact, not approximate: before this migration there was only one place.
- * Draft orders and their lines are NOT stamped: an unstamped draft keeps meaning "claim from
- * whatever is the default at finalize" (ruling R13). Location uuids are minted in PHP per
+ * BACKFILL: every tenant that has a `commerce_stock` row or a finalized order (the sentinel `''`
+ * included) gets a default location (`MAIN`/`Main`/`store`), then tracked stock totals are copied
+ * into default levels, and existing movements and finalized orders/their lines are stamped with
+ * their tenant's default. Exact, not approximate: before this migration there was only one place.
+ * An order is finalized when it has an `order_number`: that is allocated only by finalization or
+ * storefront checkout. Draft orders (and drafts canceled before finalizing, which have no number)
+ * and their lines are NOT stamped: an unstamped draft keeps meaning "claim from whatever is the
+ * default at finalize" (ruling R13). Location uuids are minted in PHP per
  * tenant (the tenant count is small); everything else is set-based. Every step is guarded
  * (missing default / variant with no level row at ANY location / NULL stamp only) so a re-run
  * converges and never duplicates, overwrites or re-adds a balance a variant already holds
@@ -52,7 +55,7 @@ final class CreateStockLocations implements MigrationInterface
                 // active|archived
                 $table->string('status', 16);
                 // 1 on the tenant's default location, NULL otherwise (NULLs are distinct).
-                $table->integer('default_marker')->nullable();
+                $table->addColumn('default_marker', 'smallInteger')->nullable();
                 $table->integer('revision')->default(0);
                 $table->timestamp('created_at')->default('CURRENT_TIMESTAMP');
                 $table->timestamp('updated_at')->nullable();
@@ -155,7 +158,17 @@ final class CreateStockLocations implements MigrationInterface
         $pdo = $schema->getConnection()->getPDO();
         $driver = $schema->getConnection()->getDriverName();
 
-        $tenants = $pdo->query('SELECT DISTINCT tenant_uuid FROM commerce_stock')->fetchAll(\PDO::FETCH_COLUMN);
+        // Finalized orders (numbered, not drafts) count too: a tenant with orders but no stock
+        // rows still needs a default to stamp them with. The predicate is inlined on purpose: a
+        // migration must not depend on src/ code that can change later. Drafts are excluded
+        // (ruling R13; see Glueful\Extensions\Commerce\Orders\OrderScope::excludeDraftsSql()),
+        // and so are drafts canceled before finalizing, which never got an order number.
+        $finalized = "status <> 'draft' AND order_number IS NOT NULL";
+
+        $tenants = $pdo->query(
+            'SELECT tenant_uuid FROM commerce_stock UNION '
+            . "SELECT tenant_uuid FROM commerce_orders WHERE {$finalized}"
+        )->fetchAll(\PDO::FETCH_COLUMN);
 
         $find = $pdo->prepare(
             'SELECT uuid FROM commerce_stock_locations WHERE tenant_uuid = ? AND default_marker = ?'
@@ -181,17 +194,13 @@ final class CreateStockLocations implements MigrationInterface
         $movements = $pdo->prepare(
             'UPDATE commerce_stock_movements SET location_uuid = ? WHERE tenant_uuid = ? AND location_uuid IS NULL'
         );
-        // Drafts stay unstamped (ruling R13). The predicate is inlined on purpose: a migration
-        // must not depend on src/ code that can change later. Source of truth for the draft
-        // predicate: Glueful\Extensions\Commerce\Orders\OrderScope::excludeDraftsSql().
-        $notDraft = "status <> 'draft'";
         $orders = $pdo->prepare(
             'UPDATE commerce_orders SET stock_location_uuid = ? WHERE tenant_uuid = ? AND stock_location_uuid IS NULL '
-            . "AND {$notDraft}"
+            . "AND {$finalized}"
         );
         $lines = $pdo->prepare(
             'UPDATE commerce_order_lines SET stock_location_uuid = ? WHERE stock_location_uuid IS NULL '
-            . "AND order_uuid IN (SELECT uuid FROM commerce_orders WHERE tenant_uuid = ? AND {$notDraft})"
+            . "AND order_uuid IN (SELECT uuid FROM commerce_orders WHERE tenant_uuid = ? AND {$finalized})"
         );
 
         foreach ($tenants as $tenant) {

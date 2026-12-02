@@ -73,12 +73,14 @@ gained optional trailing location parameters.
   location; a sale by old code leaves the total below it, so later claims can be refused with
   `commerce.stock.drift` warnings.
   `commerce:diagnose` lists every variant whose total and levels disagree, with both numbers.
-- Migration 024 is idempotent. For each tenant that has stock it creates a `MAIN` default location,
+- Migration 024 is idempotent. For each tenant that has stock or a finalized order it creates a
+  `MAIN` default location,
   inserts a level row at that default for every tracked `commerce_stock` row that has no level row
   anywhere, and backfills `location_uuid` on movements and `stock_location_uuid` on finalized orders
   and their lines with the tenant's default, so an old order's restock cannot be redirected by a
-  later default change. Draft orders and their lines stay unstamped, so a draft still claims from
-  whatever is the default when it is finalized.
+  later default change. Only numbered orders count as finalized: draft orders, drafts canceled
+  before finalizing (they never got an order number) and their lines stay unstamped, so a draft
+  still claims from whatever is the default when it is finalized. `default_marker` is a `smallint`.
 - MySQL: the level backfill uses `RAND()` inside `INSERT ... SELECT`; replicated setups need
   `binlog_format=ROW` (the MySQL 8 default).
 - MySQL/MariaDB: the shared row locks stock writes take on location rows use

@@ -276,21 +276,147 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         self::assertCount(2, $this->connection->table('commerce_stock_levels')->get());
     }
 
-    public function testUpIsIdempotentAndDownDropsEverything(): void
+    /**
+     * Clears the levels backfilled by seeding so a re-run (which would legitimately recreate
+     * them) cannot trip over the levels guard: it isolates the guard each test is about.
+     */
+    private function clearLevels(): void
+    {
+        $this->connection->table('commerce_stock_levels')->whereIn('tenant_uuid', ['', 'ten00000001'])->delete();
+    }
+
+    public function testRerunDoesNotDuplicateLocations(): void
+    {
+        $this->seedPre024Install();
+        $this->clearLevels();
+        $before = $this->connection->table('commerce_stock_locations')->get();
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        $after = $this->connection->table('commerce_stock_locations')->get();
+        self::assertSame(array_column($before, 'uuid'), array_column($after, 'uuid'));
+        self::assertCount(2, $after);
+    }
+
+    public function testRerunDoesNotDuplicateOrOverwriteLevels(): void
+    {
+        $this->seedPre024Install();
+        // A balance that has since moved on: a re-run must neither re-add nor reset it.
+        $this->connection->table('commerce_stock_levels')
+            ->where('variant_uuid', '=', 'var000000001')->update(['quantity' => 99]);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        $levels = $this->connection->table('commerce_stock_levels')
+            ->where('variant_uuid', '=', 'var000000001')->get();
+        self::assertCount(1, $levels);
+        self::assertSame(99, (int) $levels[0]['quantity']);
+        self::assertCount(2, $this->connection->table('commerce_stock_levels')->get());
+    }
+
+    public function testRerunDoesNotRestampAlreadyStampedMovements(): void
+    {
+        $this->seedPre024Install();
+        $this->clearLevels();
+        $this->connection->table('commerce_stock_movements')
+            ->where('uuid', '=', 'mov000000001')->update(['location_uuid' => 'elsewhere001']);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        self::assertSame('elsewhere001', $this->connection->table('commerce_stock_movements')
+            ->where('uuid', '=', 'mov000000001')->first()['location_uuid']);
+    }
+
+    public function testRerunDoesNotRestampAlreadyStampedOrders(): void
+    {
+        $this->seedPre024Install();
+        $this->clearLevels();
+        $this->connection->table('commerce_orders')
+            ->where('uuid', '=', 'ord000000001')->update(['stock_location_uuid' => 'elsewhere001']);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        self::assertSame('elsewhere001', $this->connection->table('commerce_orders')
+            ->where('uuid', '=', 'ord000000001')->first()['stock_location_uuid']);
+    }
+
+    public function testRerunDoesNotRestampAlreadyStampedOrderLines(): void
+    {
+        $this->seedPre024Install();
+        $this->clearLevels();
+        $this->connection->table('commerce_order_lines')
+            ->where('uuid', '=', 'lin000000001')->update(['stock_location_uuid' => 'elsewhere001']);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        self::assertSame('elsewhere001', $this->connection->table('commerce_order_lines')
+            ->where('uuid', '=', 'lin000000001')->first()['stock_location_uuid']);
+    }
+
+    public function testCanceledDraftsAreNotStamped(): void
+    {
+        $this->seedPre024Install();
+        (new CreateStockLocations())->down($this->connection->getSchemaBuilder());
+        // A draft canceled before finalizing: status canceled, never got an order number.
+        $this->connection->table('commerce_orders')->insert([
+            'uuid' => 'cdr000000001', 'tenant_uuid' => '', 'order_number' => null,
+            'status' => 'canceled', 'email' => 'c@example.com', 'guest_token_hash' => str_repeat('c', 64),
+            'currency' => 'USD', 'subtotal' => 100, 'grand_total' => 100,
+        ]);
+        $this->connection->table('commerce_order_lines')->insert([
+            'uuid' => 'cdl000000001', 'order_uuid' => 'cdr000000001',
+            'variant_uuid' => 'var000000001', 'product_name' => 'P', 'sku' => 'S',
+            'option_values' => '{}', 'unit_price' => 100, 'quantity' => 1, 'line_total' => 100,
+        ]);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        self::assertNull($this->connection->table('commerce_orders')
+            ->where('uuid', '=', 'cdr000000001')->first()['stock_location_uuid']);
+        self::assertNull($this->connection->table('commerce_order_lines')
+            ->where('uuid', '=', 'cdl000000001')->first()['stock_location_uuid']);
+        // A canceled order that was finalized (numbered) is still stamped.
+        self::assertNotNull($this->connection->table('commerce_orders')
+            ->where('uuid', '=', 'ord000000001')->first()['stock_location_uuid']);
+    }
+
+    public function testTenantWithFinalizedOrdersButNoStockRowsGetsADefaultAndStamps(): void
+    {
+        $this->seedPre024Install();
+        (new CreateStockLocations())->down($this->connection->getSchemaBuilder());
+        $this->connection->table('commerce_orders')->insert([
+            'uuid' => 'oo0000000001', 'tenant_uuid' => 'ordonly00001', 'order_number' => 'N-oo1',
+            'email' => 'o@example.com', 'guest_token_hash' => str_repeat('o', 64),
+            'currency' => 'USD', 'subtotal' => 100, 'grand_total' => 100,
+        ]);
+        $this->connection->table('commerce_order_lines')->insert([
+            'uuid' => 'oo0000000002', 'order_uuid' => 'oo0000000001',
+            'variant_uuid' => 'var000000001', 'product_name' => 'P', 'sku' => 'S',
+            'option_values' => '{}', 'unit_price' => 100, 'quantity' => 1, 'line_total' => 100,
+        ]);
+        $this->connection->table('commerce_stock_movements')->insert([
+            'uuid' => 'oo0000000003', 'tenant_uuid' => 'ordonly00001', 'variant_uuid' => 'var000000001',
+            'delta' => 1, 'reason' => 'restock',
+        ]);
+
+        (new CreateStockLocations())->up($this->connection->getSchemaBuilder());
+
+        $default = $this->defaults($this->connection, ['ordonly00001'])['ordonly00001'] ?? null;
+        self::assertNotNull($default, 'a default location exists for the order-only tenant');
+        self::assertSame($default, $this->connection->table('commerce_orders')
+            ->where('uuid', '=', 'oo0000000001')->first()['stock_location_uuid']);
+        self::assertSame($default, $this->connection->table('commerce_order_lines')
+            ->where('uuid', '=', 'oo0000000002')->first()['stock_location_uuid']);
+        self::assertSame($default, $this->connection->table('commerce_stock_movements')
+            ->where('uuid', '=', 'oo0000000003')->first()['location_uuid']);
+        self::assertSame(0, $this->connection->table('commerce_stock_levels')
+            ->where('tenant_uuid', '=', 'ordonly00001')->count());
+    }
+
+    public function testDownDropsEverything(): void
     {
         $this->seedPre024Install();
         $schema = $this->connection->getSchemaBuilder();
-        $counts = fn (): array => array_map(
-            fn (string $t): int => count($this->connection->table($t)->get()),
-            ['commerce_stock_locations', 'commerce_stock_levels', 'commerce_stock_movements']
-        );
-        $before = $counts();
-        $defaultsBefore = $this->defaults();
-
-        (new CreateStockLocations())->up($schema);
-
-        self::assertSame($before, $counts());
-        self::assertSame($defaultsBefore, $this->defaults());
 
         (new CreateStockLocations())->down($schema);
 
@@ -368,6 +494,8 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         $purge();
         try {
             $this->seedPre024On($c, $tenants[0], $tenants[1], $tag);
+            // seedPre024On rebuilt the tables from this checkout's 024.
+            $this->assertDefaultMarkerIsSmallint($c);
             $this->assertBackfilled($c, $tenants[0], $tenants[1], $tag);
 
             // Re-running 024 converges: no duplicate locations or levels.
@@ -382,5 +510,19 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             (new CreateStockLocations())->up($schema);
             $purge();
         }
+    }
+
+    /** B7: the marker holds 1 or NULL, so it is a smallint on the engines that distinguish. */
+    private function assertDefaultMarkerIsSmallint(Connection $c): void
+    {
+        $stmt = $c->getPDO()->prepare(
+            'SELECT data_type FROM information_schema.columns '
+            . 'WHERE table_name = ? AND column_name = ? AND table_schema = ' . (
+                $c->getDriverName() === 'pgsql' ? 'current_schema()' : 'DATABASE()'
+            )
+        );
+        $stmt->execute(['commerce_stock_locations', 'default_marker']);
+
+        self::assertSame('smallint', strtolower((string) $stmt->fetchColumn()));
     }
 }
