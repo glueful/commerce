@@ -403,7 +403,8 @@ final class StockWriteScopeTest extends TestCase
 
     /**
      * A12: the manager cannot discard a callback, so an abort after the work
-     * registered one is a programming error, caught by the assert() guard.
+     * registered one is a programming error, caught by the guard (A15: unconditional,
+     * so this passes with zend.assertions off too).
      */
     public function testAbortAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
     {

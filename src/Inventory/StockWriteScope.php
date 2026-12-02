@@ -39,10 +39,10 @@ use PDO;
  *   `abort()` / `refuse()`, because a savepoint rollback cannot un-register a
  *   callback the manager holds at the outer level. The framework's
  *   TransactionManager has no API to snapshot or discard pending callbacks,
- *   so this is enforced by a development guard instead: an abort or refusal
- *   whose work left more pending commit callbacks than it started with fails
- *   an `assert()` with a \LogicException (active when `zend.assertions = 1`,
- *   i.e. tests and development; compiled out in production).
+ *   so this is enforced by a guard instead: an abort or refusal whose work
+ *   left more pending commit callbacks than it started with throws a
+ *   \LogicException. The check is unconditional (it does not depend on
+ *   `zend.assertions`), so it holds in production too.
  *
  * Business refusals (an unknown location, a short transfer, a stale
  * revision) never escape a `run()` as an exception from inside the
@@ -152,13 +152,14 @@ final class StockWriteScope
 
                 // The savepoint rollback cannot un-register a callback the manager holds,
                 // so one registered by the undone work would still fire on commit.
-                assert(
-                    $manager->getPendingCommitCallbackCount() <= $pendingBefore,
-                    new \LogicException(
+                // Checked unconditionally (not an assert(): zend.assertions is off in
+                // production php.ini), it costs one count per aborted run.
+                if ($manager->getPendingCommitCallbackCount() > $pendingBefore) {
+                    throw new \LogicException(
                         'Stock write aborted after registering an afterCommit callback; '
                             . 'register callbacks only after the last possible abort.'
-                    )
-                );
+                    );
+                }
 
                 return $failure->result;
             }
