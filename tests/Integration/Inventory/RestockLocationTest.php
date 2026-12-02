@@ -174,6 +174,68 @@ final class RestockLocationTest extends CommerceTestCase
         );
     }
 
+    /**
+     * C1: a checked restock (refunds) whose increment cannot happen returns
+     * false and writes no movement: an untracked variant and a variant with no
+     * stock row. The unchecked restock of the same untracked variant is the
+     * control: it raises the total and records its movement.
+     */
+    public function testCheckedRestockThatCannotIncrementWritesNoMovement(): void
+    {
+        $this->stock->ensureRow($this->context, '', 'rstuntrack01', false);
+
+        foreach (['rstuntrack01', 'rstnorow0001'] as $variant) {
+            self::assertFalse(
+                $this->stock->restock($this->context, '', $variant, 2, null, 'refund_restock', 'ref-c1', true),
+                $variant
+            );
+        }
+
+        self::assertSame(0, $this->movementsFor('ref-c1'));
+        self::assertSame(0, $this->stock->quantity($this->context, '', 'rstuntrack01'));
+        self::assertSame([], $this->stock->levels($this->context, '', 'rstuntrack01'));
+
+        self::assertTrue(
+            $this->stock->restock($this->context, '', 'rstuntrack01', 2, null, 'release', 'ref-c1-control')
+        );
+        self::assertSame(1, $this->movementsFor('ref-c1-control'));
+        self::assertSame(2, $this->stock->quantity($this->context, '', 'rstuntrack01'));
+    }
+
+    /**
+     * C2: restock() itself (not through a refund) falls back to the default
+     * when the line's location is archived, or gone altogether, and records
+     * the movement at the default it actually received at.
+     */
+    public function testRestockFallsBackToTheDefaultWhenTheLineLocationIsArchivedOrGone(): void
+    {
+        $main = $this->mainLocation;
+        $archived = $this->createLocation('WH2');
+        $gone = $this->createLocation('WH3');
+        $this->seedStock(4);
+        $this->locations->archive($this->context, $archived);
+        $this->connection->table('commerce_stock_locations')->where('uuid', '=', $gone)->delete();
+
+        foreach ([$archived => 'ref-c2-archived', $gone => 'ref-c2-gone'] as $lineLocation => $reference) {
+            self::assertTrue(
+                $this->stock->restock($this->context, '', self::VARIANT, 3, $lineLocation, 'release', $reference)
+            );
+            $movement = $this->connection->table('commerce_stock_movements')
+                ->where('reference_uuid', '=', $reference)
+                ->first();
+            self::assertNotNull($movement);
+            self::assertSame($main, $movement['location_uuid'], $reference);
+            self::assertSame(3, (int) $movement['delta']);
+        }
+
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 10]],
+            $this->stock->levels($this->context, '', self::VARIANT),
+            'both restocks landed at the default, nothing at the archived or vanished location'
+        );
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::VARIANT));
+    }
+
     // --- assertions -------------------------------------------------------
 
     /** Seeded stock is 4 at MAIN; a restock of `$qty` lands at `$location` and raises the total. */
@@ -204,6 +266,11 @@ final class RestockLocationTest extends CommerceTestCase
         self::assertNotNull($row);
 
         return $row;
+    }
+
+    private function movementsFor(string $reference): int
+    {
+        return $this->connection->table('commerce_stock_movements')->where('reference_uuid', '=', $reference)->count();
     }
 
     // --- fixtures ---------------------------------------------------------
