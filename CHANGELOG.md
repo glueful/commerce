@@ -87,11 +87,14 @@ gained optional trailing location parameters.
   and the transfer history are lost; `commerce_stock.quantity` stays the authoritative total and
   single-location behaviour is unchanged.
 - Legacy stock without level rows is adopted into the default location the first time it is touched.
-- MySQL: migrations 005 and 024 now name their composite unique indexes explicitly
-  (`commerce_discount_redemptions_buyer_unique`, `commerce_stock_levels_tenant_variant_location_unique`).
-  The generated names exceeded MySQL's 64-character identifier limit, so both migrations failed there
-  (024 left `commerce_stock_locations` created and `commerce_stock_levels` missing; re-running it after
-  upgrading completes it). PostgreSQL installs that already ran 005 keep their existing index.
+- MySQL: migration 005 now names its redemption unique index explicitly on MySQL only
+  (`commerce_discount_redemptions_buyer_unique`). The generated name exceeded MySQL's 64-character
+  identifier limit, so 005 failed there. PostgreSQL and SQLite keep the generated name their
+  existing installs have, so fresh and upgraded installs match.
+- MySQL: migration 024 now names its composite unique index explicitly
+  (`commerce_stock_levels_tenant_variant_location_unique`). The generated name exceeded MySQL's
+  64-character identifier limit, so 024 failed there (it left `commerce_stock_locations` created and
+  `commerce_stock_levels` missing; re-running it after upgrading completes it).
 
 ### Notes
 - Storefront checkout claims from the default location; cart availability still reads the tenant
