@@ -73,7 +73,10 @@ final class StockRefusalLoggingTest extends CommerceTestCase
 
         self::assertInstanceOf(StockTransferShortageException::class, $caught);
         self::assertSame([['variant_uuid' => self::A, 'requested' => 5, 'available' => 3]], $caught->shortages);
-        self::assertSame(['The source location does not hold enough stock for every line.'], $caught->errors()['lines']);
+        self::assertSame(
+            ['The source location does not hold enough stock for every line.'],
+            $caught->errors()['lines']
+        );
         $this->assertNothingLogged();
         self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
         self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
@@ -229,7 +232,10 @@ final class StockRefusalLoggingTest extends CommerceTestCase
 
         $this->assertNothingLogged();
         self::assertTrue($this->stock->isTracked($this->context, '', self::A), 'the stock row committed');
-        self::assertSame([['location_uuid' => $main, 'quantity' => 0]], $this->stock->levels($this->context, '', self::A));
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 0]],
+            $this->stock->levels($this->context, '', self::A)
+        );
         self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
     }
 

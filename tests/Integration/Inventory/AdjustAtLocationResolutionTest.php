@@ -94,7 +94,9 @@ final class AdjustAtLocationResolutionTest extends CommerceTestCase
         $wh1 = $this->createLocation('WH1');
         $this->lookups = [];
 
-        self::assertTrue($this->stock->restock($this->context, '', self::VARIANT, 2, $wh1, 'refund', 'adjref000001', true));
+        self::assertTrue(
+            $this->stock->restock($this->context, '', self::VARIANT, 2, $wh1, 'refund', 'adjref000001', true)
+        );
 
         self::assertSame([$wh1], $this->lookups);
         self::assertSame(2, $this->stock->quantity($this->context, '', self::VARIANT, $wh1));
