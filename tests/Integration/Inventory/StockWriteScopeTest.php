@@ -467,9 +467,11 @@ final class StockWriteScopeTest extends TestCase
     }
 
     /**
-     * Nested, the callback sits at the caller's level and cannot be discarded:
-     * an abort after the work registered one is a programming error, caught
-     * by the guard. A15: unconditional, so this passes with zend.assertions off.
+     * Nested, a callback registered DIRECTLY with the manager sits at the
+     * caller's level and cannot be discarded: an abort after the work
+     * registered one is a programming error, caught by the guard. A15/R3: the
+     * guard is unconditional, so it fires with zend.assertions off, which these
+     * tests switch to (a guard reverted to assert() would fail them).
      */
     public function testNestedAbortAfterRegisteringAnAfterCommitCallbackFailsTheGuard(): void
     {
@@ -478,11 +480,13 @@ final class StockWriteScopeTest extends TestCase
         $caught = null;
 
         try {
-            StockWriteScope::run($this->context, function (): void {
-                $this->insert('A');
-                $this->connection->afterCommit(static function (): void {
+            $this->withAssertionsOff(function (): void {
+                StockWriteScope::run($this->context, function (): void {
+                    $this->insert('A');
+                    $this->connection->afterCommit(static function (): void {
+                    });
+                    StockWriteScope::abort(false);
                 });
-                StockWriteScope::abort(false);
             });
         } catch (\Throwable $e) {
             $caught = $e;
@@ -502,10 +506,12 @@ final class StockWriteScopeTest extends TestCase
         $manager->begin();
 
         try {
-            StockWriteScope::run($this->context, function (): void {
-                $this->connection->afterCommit(static function (): void {
+            $this->withAssertionsOff(function (): void {
+                StockWriteScope::run($this->context, function (): void {
+                    $this->connection->afterCommit(static function (): void {
+                    });
+                    StockWriteScope::refuse(new \DomainException('refused'));
                 });
-                StockWriteScope::refuse(new \DomainException('refused'));
             });
             self::fail('Expected the guard to fire.');
         } catch (\LogicException $e) {
@@ -538,6 +544,28 @@ final class StockWriteScopeTest extends TestCase
         self::assertSame(1, $fired);
         self::assertSame(1, $this->rows('O'));
         self::assertSame(0, $this->rows('I'));
+    }
+
+    /**
+     * Runs `$body` with zend.assertions switched off (R3), so a guard written as
+     * assert() would not fire. Restored afterwards. When assertions are compiled
+     * out (-1) they cannot be switched and are already off.
+     */
+    private function withAssertionsOff(callable $body): void
+    {
+        $previous = ini_get('zend.assertions');
+        if ($previous === '-1' || $previous === false) {
+            $body();
+
+            return;
+        }
+
+        ini_set('zend.assertions', '0');
+        try {
+            $body();
+        } finally {
+            ini_set('zend.assertions', $previous);
+        }
     }
 
     private function insert(string $label): void
