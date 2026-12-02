@@ -128,6 +128,58 @@ final class StockLocationLevelsTest extends CommerceTestCase
         self::assertSame(1, $this->stock->quantity($this->context, '', self::VARIANT));
     }
 
+    /**
+     * C5: the total row vanishes, or loses tracking, after add() read it but
+     * before its total update: that update touches 0 rows and the level write
+     * already made is undone (abort), so a level never runs ahead of its total.
+     * A SQLite trigger plays the concurrent writer: it fires on the level update
+     * and changes the stock row in the same statement, inside the scope, so the
+     * abort's savepoint rollback undoes it too.
+     *
+     * @dataProvider vanishingTotalRows
+     */
+    public function testReceiptWhoseTotalRowChangedUnderItIsUndone(string $change, bool $checked): void
+    {
+        $this->stock->ensureRow($this->context, '', self::VARIANT, true);
+        $this->stock->increment($this->context, '', self::VARIANT, 5);
+        $main = $this->main();
+        $this->connection->getPDO()->exec(
+            'CREATE TRIGGER lvl_total_row_changes AFTER UPDATE ON commerce_stock_levels BEGIN '
+                . $change . " WHERE variant_uuid = '" . self::VARIANT . "'; END"
+        );
+
+        try {
+            if ($checked) {
+                self::assertFalse($this->stock->incrementChecked($this->context, '', self::VARIANT, 2, $main));
+            } else {
+                $this->stock->increment($this->context, '', self::VARIANT, 2, $main);
+            }
+        } finally {
+            $this->connection->getPDO()->exec('DROP TRIGGER lvl_total_row_changes');
+        }
+
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 5]],
+            $this->stock->levels($this->context, '', self::VARIANT),
+            'the level write was undone with the failed total update'
+        );
+        self::assertSame(5, $this->stock->quantity($this->context, '', self::VARIANT));
+        self::assertTrue(
+            $this->stock->isTracked($this->context, '', self::VARIANT),
+            'the trigger\'s change was undone too'
+        );
+        self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
+    }
+
+    /** @return array<string,array{string,bool}> */
+    public static function vanishingTotalRows(): array
+    {
+        return [
+            'incrementChecked, tracking lost' => ['UPDATE commerce_stock SET tracked = 0', true],
+            'increment, row deleted' => ['DELETE FROM commerce_stock', false],
+        ];
+    }
+
     public function testNullLocationKeepsSingleLocationBehaviour(): void
     {
         // StockTest::testConditionalDecrementIsOversellSafe through a null location.
