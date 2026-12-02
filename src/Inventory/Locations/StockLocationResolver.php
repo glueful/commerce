@@ -124,11 +124,69 @@ final class StockLocationResolver
         ?string $locationUuid,
         string $field = 'location_uuid',
     ): string {
+        return $this->resolve($context, $tenant, $locationUuid, $field, false);
+    }
+
+    /**
+     * {@see self::resolveActive()} for a RECEIPT (stock arriving at the
+     * location: increment, adjust up, transfer-in), with the same errors. An
+     * explicit location is read with a SHARED lock
+     * ({@see StockLocationRepository::findForShare()}), held to commit (spec
+     * §7.6, A9):
+     * - a concurrent archive takes the row `FOR UPDATE` before its "holds no
+     *   stock" check, so it waits for this receipt to commit and then sees the
+     *   stock (and refuses);
+     * - a receipt that waited on an archive's lock reads the archived row (a
+     *   current read) and is refused;
+     * - shared, so receipts at one location never block one another.
+     * So stock never lands on an archived location. A `null` location resolves
+     * to the default by the plain {@see self::defaultFor()} read: the default
+     * cannot be archived while it is the default.
+     *
+     * Call it inside the receipt's transaction (a {@see StockWriteScope::run()}),
+     * so the lock lasts until the stock is written and committed.
+     */
+    public function resolveReceipt(
+        ApplicationContext $context,
+        string $tenant,
+        ?string $locationUuid,
+        string $field = 'location_uuid',
+    ): string {
+        return $this->resolve($context, $tenant, $locationUuid, $field, true);
+    }
+
+    /**
+     * Restock target: a null, unknown or archived line location falls back to
+     * the default. A restock is a receipt: an explicit line location is read
+     * with the shared lock {@see self::resolveReceipt()} takes, so it cannot be
+     * archived under the restock; if it already is, the stock goes to the default.
+     */
+    public function restockDestination(ApplicationContext $context, string $tenant, ?string $lineLocationUuid): string
+    {
+        if ($lineLocationUuid !== null) {
+            $row = $this->locations->findForShare($context, $tenant, $lineLocationUuid);
+            if ($row !== null && ($row['status'] ?? '') === 'active') {
+                return (string) $row['uuid'];
+            }
+        }
+
+        return $this->defaultFor($context, $tenant);
+    }
+
+    private function resolve(
+        ApplicationContext $context,
+        string $tenant,
+        ?string $locationUuid,
+        string $field,
+        bool $receipt,
+    ): string {
         if ($locationUuid === null) {
             return $this->defaultFor($context, $tenant);
         }
 
-        $row = $this->locations->find($context, $tenant, $locationUuid);
+        $row = $receipt
+            ? $this->locations->findForShare($context, $tenant, $locationUuid)
+            : $this->locations->find($context, $tenant, $locationUuid);
         if ($row === null) {
             throw ValidationException::forField($field, 'Unknown stock location.');
         }
@@ -137,18 +195,5 @@ final class StockLocationResolver
         }
 
         return (string) $row['uuid'];
-    }
-
-    /** Restock target: a null, unknown or archived line location falls back to the default. */
-    public function restockDestination(ApplicationContext $context, string $tenant, ?string $lineLocationUuid): string
-    {
-        if ($lineLocationUuid !== null) {
-            $row = $this->locations->find($context, $tenant, $lineLocationUuid);
-            if ($row !== null && ($row['status'] ?? '') === 'active') {
-                return (string) $row['uuid'];
-            }
-        }
-
-        return $this->defaultFor($context, $tenant);
     }
 }

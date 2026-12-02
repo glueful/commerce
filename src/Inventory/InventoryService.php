@@ -173,9 +173,13 @@ final class InventoryService
             $reference,
             $locationUuid
         ): array {
-            // Resolved once and passed down: the increment does not resolve it again.
+            // Resolved once and passed down. Stock arriving (delta > 0) is a receipt: an
+            // explicit location is share-locked until commit so it cannot be archived
+            // under this adjustment (spec §7.6); a claim takes no location lock.
             try {
-                $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+                $location = $delta > 0
+                    ? $this->locations->resolveReceipt($context, $tenant, $locationUuid)
+                    : $this->locations->resolveActive($context, $tenant, $locationUuid);
             } catch (ValidationException $refusal) {
                 StockWriteScope::refuse($refusal);
             }
@@ -285,7 +289,8 @@ final class InventoryService
                 StockWriteScope::refuse(ValidationException::forField('from', 'Unknown stock location.'));
             }
             try {
-                $this->locations->resolveActive($context, $tenant, $to, 'to');
+                // The destination is a receipt: share-locked until commit (spec §7.6).
+                $this->locations->resolveReceipt($context, $tenant, $to, 'to');
             } catch (ValidationException $refusal) {
                 StockWriteScope::refuse($refusal);
             }

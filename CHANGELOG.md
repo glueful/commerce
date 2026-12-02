@@ -50,7 +50,10 @@ gained optional trailing location parameters.
 - **Restock follows the claim**: a refund, cancel or expiry restock returns stock to the location the line
   claimed from, or to the default location if that location has since been archived.
 - **Archived locations** reject claims, adjustments, restocks and incoming transfers, but can be
-  drained by transferring stock out.
+  drained by transferring stock out. Archiving no longer races a concurrent receipt: a receipt at
+  an explicit location holds that location row with a shared lock until it commits, and archive
+  locks the row before checking it holds no stock, so stock never lands on an archived location
+  (one of the two is refused).
 - **Location references in request bodies** (`stock.adjust` `location_uuid`, `stock.transfer`
   `from`/`to`, draft-order `stock_location_uuid`): an unknown or another tenant's location, like an
   archived one, is a 422 field error on that field (`Unknown stock location.`). Path lookups

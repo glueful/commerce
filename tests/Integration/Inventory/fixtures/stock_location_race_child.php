@@ -25,6 +25,7 @@
  *    on an un-levelled variant this is the lazy adoption (spec §7.3).
  *  - hold_default: StockLocationResolver::defaultFor(). result: {"defaultUuid": "..."}
  *  - change_default: StockLocationService::makeDefault(location).
+ *  - hold_archive: StockLocationService::archive(location). result: {"status": "..."}
  *
  * Non-holding action:
  *  - transfer: InventoryService::transfer() called STANDALONE, so its own
@@ -173,6 +174,9 @@ $work = match ($action) {
     'hold_default' => static fn (): array => ['defaultUuid' => $resolver->defaultFor($context, $tenant)],
     'change_default' => static fn (): array => [
         'defaultUuid' => (string) $locations->makeDefault($context, (string) $args['location'])['uuid'],
+    ],
+    'hold_archive' => static fn (): array => [
+        'status' => (string) $locations->archive($context, (string) $args['location'])['status'],
     ],
     'transfer' => null,
     default => throw new \RuntimeException("Unknown action: {$action}"),

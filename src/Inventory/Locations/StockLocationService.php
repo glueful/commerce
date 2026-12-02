@@ -93,10 +93,14 @@ final class StockLocationService
 
     /**
      * Moves the default marker: clear the old, set the new, in one guarded unit.
-     * It locks the target and the current default `FOR UPDATE`, so it waits for
-     * any in-flight adoption holding the default with a shared lock
-     * ({@see StockLocationResolver::freshDefaultFor()}); it locks location rows
-     * only and never waits on a stock or level row.
+     * It locks the target, then the current default, `FOR UPDATE`, so it waits
+     * for any in-flight adoption holding the default with a shared lock
+     * ({@see StockLocationResolver::freshDefaultFor()}) and for in-flight
+     * receipts holding either row with one
+     * ({@see StockLocationResolver::resolveReceipt()}). It locks location rows
+     * only and never waits on a stock or level row; it does hold the target
+     * while it waits for the current default (spec §7.6 lists the resulting
+     * retryable deadlock window).
      *
      * @return array<string,mixed>
      */
@@ -157,7 +161,18 @@ final class StockLocationService
         });
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * Archives a location that is not the default and holds no stock. The row is
+     * locked `FOR UPDATE` BEFORE the "holds no stock" check, so it waits for every
+     * in-flight receipt at this location (each holds the row with a shared lock
+     * until commit, {@see StockLocationResolver::resolveReceipt()}) and its SUM
+     * then sees their stock; a receipt that starts while the archive holds the
+     * row waits and then reads it archived. Stock never lands on an archived
+     * location (spec §7.6). It locks this location row only and never waits on a
+     * stock or level row (the SUM is a plain read).
+     *
+     * @return array<string,mixed>
+     */
     public function archive(ApplicationContext $context, string $uuid): array
     {
         $tenant = $this->tenants->tenantUuid($context);

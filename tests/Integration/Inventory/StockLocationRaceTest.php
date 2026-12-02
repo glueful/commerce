@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
@@ -16,6 +17,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\PgsqlRaceLane;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
+use Glueful\Validation\ValidationException;
 
 /**
  * Real-PostgreSQL race lane for stock locations (spec §6.3, §7.0-§7.3, §7.6,
@@ -658,6 +660,167 @@ final class StockLocationRaceTest extends CommerceTestCase
         }
     }
 
+    /**
+     * A9, receipt first: the child receives stock at WH1 and holds; WH1 is
+     * share-locked until it commits. The parent's archive takes WH1 `FOR UPDATE`
+     * before its "holds no stock" check, so it waits for the receipt, then sees
+     * the stock and refuses. Outcome: (archive refused, stock received).
+     */
+    public function testArchiveWaitsForAnInFlightReceiptAndRefuses(): void
+    {
+        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+            self::markTestSkipped('Requires a PostgreSQL test lane.');
+        }
+
+        $tenant = 'slrcarchrcv1';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedTracked($tenant, self::A, 5);
+            $wh1 = $this->createLocation('WH1');
+
+            $handle = $this->launch('hold_increment', [
+                'tenant' => $tenant,
+                'variant' => self::A,
+                'quantity' => 2,
+                'location' => $wh1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $refusal = null;
+            try {
+                $this->locationService->archive($this->pgContext, $wh1);
+            } catch (StockLocationConflictException $e) {
+                $refusal = $e;
+            }
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertNoStockOnArchived($tenant, $wh1);
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertNotNull($refusal, 'the archive saw the received stock and refused');
+            self::assertSame('A location holding stock cannot be archived.', $refusal->getMessage());
+            self::assertSame('active', $this->locationStatus($tenant, $wh1));
+            self::assertSame(2, $this->levelAt($tenant, self::A, $wh1));
+            self::assertSame(7, $this->total($tenant, self::A));
+            $this->assertLevelsSumToTotal($tenant, self::A);
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * A9, archive first: the child archives WH1 and holds (row locked
+     * `FOR UPDATE`, archived but uncommitted). The parent's receipt at WH1
+     * reads the row with a shared lock, waits for the archive to commit, then
+     * reads it archived and is refused. Outcome: (archived, receipt refused).
+     */
+    public function testReceiptWaitsForAnInFlightArchiveAndIsRefused(): void
+    {
+        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+            self::markTestSkipped('Requires a PostgreSQL test lane.');
+        }
+
+        $tenant = 'slrcarchrcv2';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedTracked($tenant, self::A, 5);
+            $wh1 = $this->createLocation('WH1');
+
+            $handle = $this->launch('hold_archive', [
+                'tenant' => $tenant,
+                'location' => $wh1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $refusal = null;
+            try {
+                $this->stock->increment($this->pgContext, $tenant, self::A, 2, $wh1);
+            } catch (ValidationException $e) {
+                $refusal = $e;
+            }
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            self::assertSame('archived', $child['status']);
+            $this->assertNoStockOnArchived($tenant, $wh1);
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertNotNull($refusal, 'the receipt read the archived row and was refused');
+            self::assertSame(['location_uuid' => ['Location is archived.']], $refusal->errors());
+            self::assertSame('archived', $this->locationStatus($tenant, $wh1));
+            self::assertSame(0, $this->levelRowCountAt($tenant, self::A, $wh1), 'no stock on the archived location');
+            self::assertSame(5, $this->total($tenant, self::A));
+            $this->assertLevelsSumToTotal($tenant, self::A);
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /**
+     * A9 for transfer-in: the same archive-first race with a transfer INTO the
+     * location being archived. The transfer is refused on `to` and moves nothing.
+     */
+    public function testTransferIntoALocationBeingArchivedIsRefused(): void
+    {
+        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+            self::markTestSkipped('Requires a PostgreSQL test lane.');
+        }
+
+        $tenant = 'slrcarchrcv3';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedTracked($tenant, self::A, 5);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+
+            $handle = $this->launch('hold_archive', [
+                'tenant' => $tenant,
+                'location' => $wh1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $parentStart = microtime(true);
+            $refusal = null;
+            try {
+                $this->inventory->transfer(
+                    $this->pgContext,
+                    $main,
+                    $wh1,
+                    [['variant_uuid' => self::A, 'quantity' => 2]],
+                    'race-transfer-into-archive'
+                );
+            } catch (ValidationException $e) {
+                $refusal = $e;
+            }
+            $parentEnd = microtime(true);
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertNoStockOnArchived($tenant, $wh1);
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+
+            self::assertNotNull($refusal, 'the transfer read the archived destination and was refused');
+            self::assertSame(['to' => ['Location is archived.']], $refusal->errors());
+            self::assertSame('archived', $this->locationStatus($tenant, $wh1));
+            self::assertSame(0, $this->levelRowCountAt($tenant, self::A, $wh1));
+            self::assertSame(5, $this->levelAt($tenant, self::A, $main));
+            self::assertSame(0, $this->transferRowCount($tenant));
+        } finally {
+            $this->tearDownLane($tenant);
+        }
+    }
+
     // --- lane plumbing -----------------------------------------------------
 
     private function bootLane(string $tenant): void
@@ -845,6 +1008,29 @@ final class StockLocationRaceTest extends CommerceTestCase
     private function movementRowCount(string $tenant): int
     {
         return $this->pg->table('commerce_stock_movements')->where('tenant_uuid', '=', $tenant)->count();
+    }
+
+    /** The A9 invariant, whichever side won: an archived location holds no stock. */
+    private function assertNoStockOnArchived(string $tenant, string $location): void
+    {
+        if ($this->locationStatus($tenant, $location) !== 'archived') {
+            return;
+        }
+        $row = $this->pg->table('commerce_stock_levels')->executeRawFirst(
+            'SELECT COALESCE(SUM(quantity), 0) AS held FROM commerce_stock_levels WHERE tenant_uuid = ? AND location_uuid = ?',
+            [$tenant, $location]
+        );
+        self::assertSame(0, (int) ($row['held'] ?? 0), 'stock landed on an archived location');
+    }
+
+    private function locationStatus(string $tenant, string $location): string
+    {
+        $row = $this->pg->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('uuid', '=', $location)
+            ->first();
+
+        return (string) ($row['status'] ?? '');
     }
 
     private function locationRowCount(string $tenant): int

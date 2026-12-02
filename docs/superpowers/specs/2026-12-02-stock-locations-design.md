@@ -86,8 +86,8 @@ benefit from the same primitive.
 
 Rules:
 - The default location cannot be archived.
-- A location holding any non-zero level cannot be archived (checked at archive time; no
-  per-write location locks — see §7.6).
+- A location holding any non-zero level cannot be archived (checked at archive time under the
+  location-row lock; receipts share-lock their destination row — see §7.6).
 - Archived locations reject claims, adjustments, restocks and transfers **into** them; transfers
   **out of** them are allowed so any stock that lands there can be drained.
 - Archive is reversible: `unarchive` returns it to `active`.
@@ -285,8 +285,27 @@ production assertions must not change.
   multi-line deadlock windows (e.g. transfer [A,B] vs sale [B,A]) are accepted, not engineered
   away: per §7.0 the failure propagates to the outermost `Connection::transaction`, which rolls
   back and replays the **whole** operation within its retry budget.
-- Archive checks are point-in-time; stock landing on a just-archived location is drainable by
-  transfer-out (§6.1) and reported by diagnostics.
+- Archive vs. receipt is closed by a location-row lock (1.15.0, A9). A receipt at an explicit
+  location (increment / incrementChecked, adjust with a positive delta, transfer-in, restock to a
+  line's location) reads that location row with a **shared** lock (`FOR SHARE` on PostgreSQL,
+  `LOCK IN SHARE MODE` on MySQL/MariaDB) when it checks the location is active, and holds it to
+  commit. `archive` takes the row `FOR UPDATE` **before** its "holds no stock" check. So either
+  the archive waits for an in-flight receipt and then sees its stock (archive refused, stock
+  received), or the receipt waits for an in-flight archive and then reads the row archived
+  (archived, receipt refused). Stock never lands on an archived location through these paths.
+  Shared locks never block each other, so receipts at one location do not serialize. Claims
+  (sales, decrements, transfer-out) take no location lock, and a `null` location resolves to the
+  default by a plain read (the default cannot be archived).
+- Lock order: a receipt's location row (shared) before any level row, level row(s) before the
+  total row (adoption excepted, §7.3). Location lifecycle operations (`archive`, `unarchive`,
+  `update`) lock one location row and never wait on a stock or level row afterwards; `makeDefault`
+  locks the target and then the current default. A multi-statement transaction that already
+  holds stock rows and then makes a receipt at another location (e.g. a multi-line refund
+  restocking to two locations) can still form a cycle with a concurrent `makeDefault` and a
+  receipt or adoption at the current default; on MySQL, whose row-lock queue is FIFO, a waiting
+  `archive`/`makeDefault` can also make a later shared request wait. Such deadlocks are detected
+  by the database and retryable, and are replayed by the outermost transaction like the other
+  accepted windows above. Diagnostics still report any non-zero level on an archived location.
 
 ### 7.7 Events
 

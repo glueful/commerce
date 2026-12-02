@@ -50,8 +50,10 @@ use Psr\Log\NullLogger;
  *   (see {@see self::adopt()}).
  * - Each multi-statement write runs in {@see StockWriteScope::run()}, so a
  *   refused write undoes its own partial work and retryable failures
- *   propagate to the outermost transaction. Lock order within a variant:
- *   level row(s), then the total row (adoption is the one exception).
+ *   propagate to the outermost transaction. Lock order: a receipt at an
+ *   explicit location first share-locks that location row (spec §7.6), then,
+ *   within a variant, level row(s) before the total row (adoption is the one
+ *   exception, see {@see self::adopt()}). Claims take no location lock.
  */
 final class StockRepository
 {
@@ -187,7 +189,8 @@ SQL,
      * Adds `$quantity` at the location (null = default; an unknown or archived
      * location is a 422 on `location_uuid`) and to the total. A missing stock
      * row stays a silent no-op and an untracked variant only has its total
-     * raised, exactly as before levels.
+     * raised, exactly as before levels. An explicit location is checked under a
+     * shared lock ({@see StockLocationResolver::resolveReceipt()}).
      */
     public function increment(
         ApplicationContext $context,
@@ -201,7 +204,9 @@ SQL,
 
     /**
      * {@see self::increment()} at a location the caller has ALREADY resolved
-     * as active inside the same open transaction; it is not resolved again. For {@see InventoryService::adjustAt()}, which needs the
+     * with {@see StockLocationResolver::resolveReceipt()} inside the same open
+     * transaction, so it is active and share-locked until commit; it is not
+     * resolved again. For {@see InventoryService::adjustAt()}, which needs the
      * resolved location itself.
      *
      * @internal
@@ -562,7 +567,7 @@ SQL,
                 $referenceUuid,
                 $checked
             ): bool {
-                // Resolved once, here; add() does not resolve it again.
+                // Resolved (and an explicit line location share-locked) once, here.
                 $destination = $this->locations->restockDestination($context, $tenant, $lineLocationUuid);
 
                 if (!$this->add($context, $tenant, $variantUuid, $quantity, $destination, $checked, true) && $checked) {
@@ -666,8 +671,8 @@ SQL,
 
     /**
      * Shared body of {@see self::increment()} / {@see self::incrementChecked()}.
-     * `$resolved`: `$locationUuid` was already resolved as active in this
-     * transaction (restock, adjustAt) and is not resolved again.
+     * `$resolved`: `$locationUuid` was already resolved with a receipt check in
+     * this transaction (restock, adjustAt) and is not resolved again.
      */
     private function add(
         ApplicationContext $context,
@@ -695,7 +700,8 @@ SQL,
                 $location = $locationUuid;
             } else {
                 try {
-                    $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+                    // A receipt: an explicit location is share-locked until commit (§7.6).
+                    $location = $this->locations->resolveReceipt($context, $tenant, $locationUuid);
                 } catch (ValidationException $refusal) {
                     // Thrown by run() after the undo, never from inside the transaction.
                     StockWriteScope::refuse($refusal);
