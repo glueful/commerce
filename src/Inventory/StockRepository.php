@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Database\Exceptions\SerializationFailureException;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
@@ -57,7 +58,10 @@ use Psr\Log\NullLogger;
  *   levelled variant resolves the default by a plain read, which on MySQL
  *   REPEATABLE READ may be the transaction snapshot's (previous) default: a
  *   sale serialized before the default change, allowed even if that location
- *   is archived since (R6). See {@see self::decrement()}.
+ *   is archived since (R6). See {@see self::decrement()}. Checkout and
+ *   finalize claim at a default they read by a plain read through
+ *   {@see self::decrementAtDefault()}, which replays instead of splitting
+ *   from adoption when the default moved since that read (R24).
  */
 final class StockRepository
 {
@@ -128,6 +132,12 @@ final class StockRepository
      * before the default change, and claims at an archived location are
      * allowed (R6). Receipts never use the plain read
      * ({@see StockLocationResolver::resolveReceipt()}).
+     *
+     * An explicit location is claimed there; adoption puts the opening balance
+     * at the default regardless. A caller whose explicit location is the
+     * default it read by a plain read earlier (checkout, finalize without a
+     * location) uses {@see self::decrementAtDefault()} instead, which replays
+     * rather than split when the default moved in between (R24).
      */
     public function decrement(
         ApplicationContext $context,
@@ -136,7 +146,35 @@ final class StockRepository
         int $quantity,
         ?string $locationUuid = null
     ): bool {
-        return $this->claim($context, $tenant, $variantUuid, $quantity, $locationUuid, null);
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $locationUuid, null, false);
+    }
+
+    /**
+     * {@see self::decrement()} at the tenant default that the caller resolved
+     * EARLIER in the same transaction by a PLAIN read
+     * ({@see StockLocationResolver::defaultFor()}) and also stamps on what it
+     * writes (checkout's order lines, a draft finalized without a location).
+     *
+     * Ruling R24 (spec §7.3 step 5). A variant that needs adopting gets its
+     * opening balance at the default as adoption reads it, with the shared lock
+     * (a current read). If that is no longer `$plainDefault` (a makeDefault
+     * committed after the plain read; on MySQL REPEATABLE READ, after the
+     * transaction's snapshot), the opening balance would land at the new
+     * default and this claim at the old one, which holds nothing: a spurious
+     * out-of-stock. Instead a retryable {@see SerializationFailureException} is
+     * thrown before anything is written, and the outermost transaction replays
+     * the whole operation from a fresh transaction, whose plain read sees the
+     * new default. A variant that is already levelled claims at `$plainDefault`
+     * as any claim does (no location lock; R6).
+     */
+    public function decrementAtDefault(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $plainDefault
+    ): bool {
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $plainDefault, null, true);
     }
 
     /**
@@ -157,16 +195,29 @@ final class StockRepository
         string $resolvedLocationUuid,
         ?string $lockedDefault = null
     ): bool {
-        return $this->claim($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, $lockedDefault);
+        return $this->claim(
+            $context,
+            $tenant,
+            $variantUuid,
+            $quantity,
+            $resolvedLocationUuid,
+            $lockedDefault,
+            false
+        );
     }
 
+    /**
+     * `$atPlainDefault`: `$locationUuid` is the default the caller read by a
+     * plain read ({@see self::decrementAtDefault()}).
+     */
     private function claim(
         ApplicationContext $context,
         string $tenant,
         string $variantUuid,
         int $quantity,
         ?string $locationUuid,
-        ?string $lockedDefault
+        ?string $lockedDefault,
+        bool $atPlainDefault
     ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
@@ -187,10 +238,17 @@ final class StockRepository
             $variantUuid,
             $quantity,
             $locationUuid,
-            $lockedDefault
+            $lockedDefault,
+            $atPlainDefault
         ): bool {
             // A `null` location claims where adoption (if it ran) put the opening balance.
-            $adoptedAt = $this->adopt($context, $tenant, $variantUuid, $lockedDefault);
+            $adoptedAt = $this->adopt(
+                $context,
+                $tenant,
+                $variantUuid,
+                $lockedDefault,
+                $atPlainDefault ? $locationUuid : null
+            );
             $location = $locationUuid ?? $adoptedAt ?? $this->locations->defaultFor($context, $tenant);
 
             if ($this->takeFromLevel($context, $tenant, $variantUuid, $location, $quantity) === 0) {
@@ -988,6 +1046,17 @@ SQL;
      *    makeDefault must wait for, but that never blocks another variant's
      *    adopter. A `null`-location claim resolves its location only after this
      *    returns, from the returned default.
+     * 5. `$plainDefault` (ruling R24): the caller claims at a default it read
+     *    EARLIER by a plain read and passed down as an explicit location
+     *    (checkout; finalize of a draft without a location, see
+     *    {@see self::decrementAtDefault()}). When the default read in step 4
+     *    differs, a makeDefault committed after that plain read (on MySQL
+     *    REPEATABLE READ: after the transaction's snapshot), so the opening
+     *    balance and the claim would split. A retryable
+     *    {@see SerializationFailureException} is thrown before anything is
+     *    written; the outermost transaction replays from a fresh transaction.
+     *    Every other caller either passes `null` (its location IS the default
+     *    returned here) or an explicit location it chose, so it needs no check.
      * Returns the location the opening balance was placed at, or null when
      * nothing was adopted.
      *
@@ -1006,7 +1075,8 @@ SQL;
         ApplicationContext $context,
         string $tenant,
         string $variantUuid,
-        ?string $lockedDefault = null
+        ?string $lockedDefault = null,
+        ?string $plainDefault = null
     ): ?string {
         if ($this->hasLevels($context, $tenant, $variantUuid, false)) {
             return null;
@@ -1026,6 +1096,14 @@ SQL;
         }
 
         $default = $lockedDefault ?? $this->locations->freshDefaultFor($context, $tenant);
+        if ($plainDefault !== null && $default !== $plainDefault) {
+            // Step 5 (R24): the caller claims at the default it read by a plain read,
+            // and a makeDefault committed since. Nothing is written yet; the outermost
+            // transaction replays the operation from a fresh transaction (spec §7.0).
+            throw new SerializationFailureException(
+                'Stock adoption: the default location changed after the caller read it.'
+            );
+        }
         $this->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
 
         return $default;

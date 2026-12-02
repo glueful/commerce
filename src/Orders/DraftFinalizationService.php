@@ -330,7 +330,7 @@ final class DraftFinalizationService
             ?? throw new StockLocationConflictException(
                 "The draft's stock location no longer exists; set a new stock location on the draft."
             );
-        $this->claimStock($context, $tenant, $resolved, $stockLocation);
+        $this->claimStock($context, $tenant, $resolved, $stockLocation, $storedLocation === null);
 
         // 8. The number: exactly one allocation, after every refusing check.
         $number = $this->numbers->next($context, $tenant);
@@ -820,13 +820,20 @@ final class DraftFinalizationService
      * operator at a counter needs the whole picture to decide what to remove, and
      * the transaction rolls every already-applied decrement back regardless.
      *
+     * `$atPlainDefault`: the draft has no location, so `$stockLocation` is the
+     * default read by a plain read; it is claimed as such (ruling R24, see
+     * {@see StockRepository::decrementAtDefault()}): if adopting a legacy variant
+     * finds the default moved since, the claim throws a retryable failure before
+     * writing and the whole finalize is replayed.
+     *
      * @param list<array{line_uuid: string, resolved: ResolvedLine}> $resolved
      */
     private function claimStock(
         ApplicationContext $context,
         string $tenant,
         array $resolved,
-        string $stockLocation
+        string $stockLocation,
+        bool $atPlainDefault
     ): void {
         $conflicts = [];
 
@@ -835,7 +842,16 @@ final class DraftFinalizationService
             if (!$this->stock->isTracked($context, $tenant, $line->variantUuid)) {
                 continue;
             }
-            if ($this->stock->decrement($context, $tenant, $line->variantUuid, $line->quantity, $stockLocation)) {
+            $claimed = $atPlainDefault
+                ? $this->stock->decrementAtDefault(
+                    $context,
+                    $tenant,
+                    $line->variantUuid,
+                    $line->quantity,
+                    $stockLocation
+                )
+                : $this->stock->decrement($context, $tenant, $line->variantUuid, $line->quantity, $stockLocation);
+            if ($claimed) {
                 continue;
             }
 

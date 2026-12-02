@@ -111,12 +111,17 @@ gained optional trailing location parameters.
   unmounted until a host adds them.
 - A receipt, restock or adjustment with no location reads the default location with a shared row
   lock held to commit, on every engine. So a concurrent default change waits for it, the old
-  default cannot be archived under it, a legacy variant's opening balance and the write always land
-  at the same location (PostgreSQL could split them when the default changed mid-write), and under
-  MySQL REPEATABLE READ the receipt lands at the current default, never at one replaced after its
-  snapshot. A sale with no location keeps the plain read: under MySQL REPEATABLE READ it may sell
-  from the previous default, which is allowed (a sale ordered before the default change). Proven
-  by the PostgreSQL and MySQL (5.7 and 8.0) test lanes.
+  default cannot be archived under it, a legacy variant's opening balance and the write land at the
+  same location (PostgreSQL could split them when the default changed mid-write), and under MySQL
+  REPEATABLE READ the receipt lands at the current default, never at one replaced after its
+  snapshot. Proven by the PostgreSQL and MySQL (5.7 and 8.0) test lanes.
+- Sales take no location lock. Checkout, and finalize of a draft without a stock location, read
+  the default by a plain read. For a legacy (not yet adopted) variant, if the default changed after
+  that read (on PostgreSQL: between that read and the sale; on MySQL REPEATABLE READ: at any point
+  after the transaction's snapshot), the sale is replayed from a fresh transaction, at most up to
+  the framework's transaction retry limit, and sells from the new default instead of reporting the
+  item out of stock. For an already adopted variant, under MySQL REPEATABLE READ a sale may come
+  from the previous default, which is allowed (a sale ordered before the default change).
 
 ## [1.14.0] - 2026-10-08 — Product list queries
 

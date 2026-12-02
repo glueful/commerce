@@ -361,13 +361,16 @@ final class CheckoutService
         }
 
         // Storefront checkout claims from the default location, resolved once per attempt
-        // (stock locations spec §7.5) and stamped on the order and each tracked line.
+        // (stock locations spec §7.5) by a plain read and stamped on the order and each
+        // tracked line. Claimed as "the plain-read default" (R24): if adopting a legacy
+        // variant finds that the default moved since this read, the claim throws a
+        // retryable failure before writing and the whole attempt is replayed.
         $stockLocation = $this->locations->defaultFor($context, $tenant);
         foreach ($lines as $index => $line) {
             if (!$this->stock->isTracked($context, $tenant, (string) $line['variant_uuid'])) {
                 continue;
             }
-            $decremented = $this->stock->decrement(
+            $decremented = $this->stock->decrementAtDefault(
                 $context,
                 $tenant,
                 (string) $line['variant_uuid'],

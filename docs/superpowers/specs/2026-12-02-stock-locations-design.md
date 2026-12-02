@@ -241,15 +241,34 @@ Initialization protocol:
    shared lock when the caller writes there (1.15.0, R20/L1: a `null`-location receipt or
    adjustment, a restock falling back to the default), so the opening balance and the write
    land at the same location by construction; otherwise adoption reads the default itself with
-   the shared lock (fresh, not memoized). A `null`-location claim resolves its location only
-   after adoption, from the default adoption used.
-5. (1.15.0) No write resolves a `null` location by a plain read and then adopts: that was the
-   split this replaces. Before it, a `null` write read the default plainly, then adoption read
-   it again with the lock; a `makeDefault` committing in between put the opening balance at the
-   new default and the write at the old one on PostgreSQL READ COMMITTED (a split receipt, a
-   refused negative adjustment), and under MySQL REPEATABLE READ the plain read could be the
-   snapshot's default, which an interim fix detected and replayed. With step 4 neither can
-   happen on any engine, and nothing is replayed for it.
+   the shared lock (fresh, not memoized). A `StockRepository::decrement()` with a `null`
+   location resolves its location only after adoption, from the default adoption used.
+5. (1.15.0, R24) Checkout, and finalize of a draft without a stock location, are the callers
+   that read the default by a **plain** read before claiming: they stamp it on the order lines
+   and pass it to the claim as an explicit location (`decrementAtDefault()`), and adoption then
+   reads the default again with the shared lock. If the two differ, a `makeDefault` committed
+   after the plain read, and the opening balance would land at the new default and the claim at
+   the old one, which holds nothing (a spurious out-of-stock). So when adoption's default differs
+   from the caller's plain-read default it throws a retryable `SerializationFailureException`
+   before writing anything; the outermost transaction replays the whole checkout/finalize from a
+   fresh transaction (§7.0). What holds per engine:
+   - PostgreSQL READ COMMITTED: each statement reads fresh, so the window is only between the
+     plain read and adoption's shared-lock read. A `makeDefault` committing inside it is caught
+     and replayed; the replay's plain read sees the new default.
+   - MySQL 5.7/8.0 REPEATABLE READ: the plain read answers from the transaction's snapshot, so
+     the window is everything after the snapshot was taken (the first read of the checkout or
+     finalize transaction). A `makeDefault` committed in it is caught and replayed; the replay
+     is a new transaction with a new snapshot taken after that commit, so its plain read sees
+     the new default.
+   - On every engine the replay terminates: each replay that refuses again needs yet another
+     `makeDefault` committed in its own window, and the outermost frame's `RetryBudget` caps the
+     attempts (the framework default is 3 in all); the last `SerializationFailureException` then
+     reaches the caller with nothing written.
+   - A variant that already has levels does not adopt, so nothing is checked: the claim is at the
+     plain-read default, which on MySQL may be the snapshot's previous default (R6, §7.6).
+   - Every other adopting write passes `null` (its location is the default adoption returns) or
+     an explicit location it chose (the opening balance belongs at the default regardless), so it
+     needs no check.
 
 This takes the total-row lock **before** a level row, the reverse of §7.6's normal order; it
 cannot deadlock against a normal writer because an un-adopted variant has no level rows for
@@ -324,7 +343,9 @@ production assertions must not change.
   decrements, transfer-out) take no location lock. A `null`-location claim of a variant that
   already has levels resolves the default by a plain read: under MySQL REPEATABLE READ that can
   be the snapshot's previous default, a legitimate serialization of the sale before the default
-  change, and claims at an archived location are allowed (R6).
+  change, and claims at an archived location are allowed (R6). Checkout and a finalize without a
+  draft location claim at the default they read by a plain read; for a variant that still needs
+  adopting, a default moved since that read is replayed rather than split (§7.3 step 5, R24).
 - Lock order: a receipt's location row (shared) before any level row, level row(s) before the
   total row. Adoption (§7.3) inverts both: it locks the total row `FOR UPDATE` first, then reads
   the variant's (empty) level range with a locking read, then share-locks the default row. A
