@@ -184,9 +184,10 @@ SQL,
     }
 
     /**
-     * Adds `$quantity` at the location (null = default; an archived location is
-     * rejected) and to the total. A missing stock row stays a silent no-op and
-     * an untracked variant only has its total raised, exactly as before levels.
+     * Adds `$quantity` at the location (null = default; an unknown or archived
+     * location is a 422 on `location_uuid`) and to the total. A missing stock
+     * row stays a silent no-op and an untracked variant only has its total
+     * raised, exactly as before levels.
      */
     public function increment(
         ApplicationContext $context,
@@ -195,7 +196,24 @@ SQL,
         int $quantity,
         ?string $locationUuid = null
     ): void {
-        $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, false);
+        $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, false, false);
+    }
+
+    /**
+     * {@see self::increment()} at a location the caller has ALREADY resolved
+     * as active inside the same open transaction; it is not resolved again. For {@see InventoryService::adjustAt()}, which needs the
+     * resolved location itself.
+     *
+     * @internal
+     */
+    public function incrementAtResolvedLocation(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $resolvedLocationUuid
+    ): void {
+        $this->add($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, false, true);
     }
 
     /**
@@ -211,7 +229,7 @@ SQL,
         int $quantity,
         ?string $locationUuid = null
     ): bool {
-        return $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, true);
+        return $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, true, false);
     }
 
     /**
@@ -544,14 +562,11 @@ SQL,
                 $referenceUuid,
                 $checked
             ): bool {
+                // Resolved once, here; add() does not resolve it again.
                 $destination = $this->locations->restockDestination($context, $tenant, $lineLocationUuid);
 
-                if ($checked) {
-                    if (!$this->incrementChecked($context, $tenant, $variantUuid, $quantity, $destination)) {
-                        return false;
-                    }
-                } else {
-                    $this->increment($context, $tenant, $variantUuid, $quantity, $destination);
+                if (!$this->add($context, $tenant, $variantUuid, $quantity, $destination, $checked, true) && $checked) {
+                    return false;
                 }
 
                 $this->recordMovement(
@@ -649,14 +664,19 @@ SQL,
         return in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true) ? ' FOR UPDATE' : '';
     }
 
-    /** Shared body of {@see self::increment()} / {@see self::incrementChecked()}. */
+    /**
+     * Shared body of {@see self::increment()} / {@see self::incrementChecked()}.
+     * `$resolved`: `$locationUuid` was already resolved as active in this
+     * transaction (restock, adjustAt) and is not resolved again.
+     */
     private function add(
         ApplicationContext $context,
         string $tenant,
         string $variantUuid,
         int $quantity,
         ?string $locationUuid,
-        bool $checked
+        bool $checked,
+        bool $resolved
     ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
@@ -668,13 +688,18 @@ SQL,
             $variantUuid,
             $quantity,
             $locationUuid,
-            $checked
+            $checked,
+            $resolved
         ): bool {
-            try {
-                $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
-            } catch (ValidationException $refusal) {
-                // Thrown by run() after the undo, never from inside the transaction.
-                StockWriteScope::refuse($refusal);
+            if ($resolved && $locationUuid !== null) {
+                $location = $locationUuid;
+            } else {
+                try {
+                    $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+                } catch (ValidationException $refusal) {
+                    // Thrown by run() after the undo, never from inside the transaction.
+                    StockWriteScope::refuse($refusal);
+                }
             }
 
             $tracked = $this->trackedState($context, $tenant, $variantUuid);

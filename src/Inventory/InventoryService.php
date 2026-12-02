@@ -173,6 +173,7 @@ final class InventoryService
             $reference,
             $locationUuid
         ): array {
+            // Resolved once and passed down: the increment does not resolve it again.
             try {
                 $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
             } catch (ValidationException $refusal) {
@@ -185,7 +186,7 @@ final class InventoryService
                     StockWriteScope::refuse(ValidationException::forField('quantity', 'Stock cannot go below zero.'));
                 }
             } elseif ($delta > 0) {
-                $this->stock->increment($context, $tenant, $variantUuid, $delta, $location);
+                $this->stock->incrementAtResolvedLocation($context, $tenant, $variantUuid, $delta, $location);
             }
 
             $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference, $location);
