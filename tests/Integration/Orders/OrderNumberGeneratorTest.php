@@ -6,8 +6,10 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Database\Execution\QueryExecutor;
 use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Psr\Container\ContainerInterface;
 
 final class OrderNumberGeneratorTest extends CommerceTestCase
@@ -27,6 +29,60 @@ final class OrderNumberGeneratorTest extends CommerceTestCase
         $generator->next($this->context, '');
 
         self::assertSame('ORD-000001', $generator->next($this->context, 'tenantAAAA01'));
+    }
+
+    /**
+     * A27: a competing allocator inserts the tenant's sequence row between this
+     * call's failed increment and its own insert (simulated on SQLite with a
+     * second connection onto the same file, fired just before the insert). The
+     * duplicate is undone at a raw savepoint and the fallback increments the
+     * winner's row: ORD-000002, and nothing logged as "Transaction failed"
+     * (the old nested db()->transaction() logged it at error level).
+     */
+    public function testACompetingFirstAllocationFallsBackWithoutLoggingAFailure(): void
+    {
+        $path = sys_get_temp_dir() . '/order_number_race_' . bin2hex(random_bytes(6)) . '.sqlite';
+        @unlink($path);
+
+        try {
+            $config = ['engine' => 'sqlite', 'sqlite' => ['primary' => $path], 'pooling' => ['enabled' => false]];
+            $connectionA = new Connection($config);
+            $schema = $connectionA->getSchemaBuilder();
+            foreach (self::MIGRATIONS as $migration) {
+                (new $migration())->up($schema);
+            }
+            $connectionB = new Connection($config);
+            $log = TransactionLogSpy::attach($connectionA);
+            $fired = false;
+
+            QueryExecutor::addQueryInterceptorCallback(
+                static function (string $sql) use ($connectionB, &$fired): void {
+                    if (
+                        $fired
+                        || stripos($sql, 'insert into') === false
+                        || stripos($sql, 'commerce_sequences') === false
+                    ) {
+                        return;
+                    }
+                    $fired = true;
+                    $connectionB->getPDO()->exec(
+                        "INSERT INTO commerce_sequences (tenant_uuid, name, value) VALUES ('raceseq00001', 'order', 1)"
+                    );
+                }
+            );
+
+            try {
+                $number = (new OrderNumberGenerator())->next($this->pgsqlContext($connectionA), 'raceseq00001');
+            } finally {
+                QueryExecutor::clearQueryInterceptors();
+            }
+
+            self::assertTrue($fired, 'the interceptor must have fired to prove this test actually raced');
+            self::assertSame('ORD-000002', $number);
+            self::assertSame([], $log->errors());
+        } finally {
+            @unlink($path);
+        }
     }
 
     // =====================================================================

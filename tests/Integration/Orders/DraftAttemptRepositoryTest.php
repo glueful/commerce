@@ -9,6 +9,7 @@ use Glueful\Database\Connection;
 use Glueful\Database\Execution\QueryExecutor;
 use Glueful\Extensions\Commerce\Orders\DraftAttemptRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Psr\Container\ContainerInterface;
 
 /**
@@ -169,6 +170,7 @@ final class DraftAttemptRepositoryTest extends CommerceTestCase
             $tenant = 'racesqlite01';
             $key = 'idem-race-sqlite';
             $fired = false;
+            $log = TransactionLogSpy::attach($connectionA);
 
             QueryExecutor::addQueryInterceptorCallback(
                 static function (string $sql, array $bindings) use ($connectionB, $tenant, $key, &$fired): void {
@@ -207,6 +209,7 @@ final class DraftAttemptRepositoryTest extends CommerceTestCase
             }
 
             self::assertTrue($fired, 'the interceptor must have fired to prove this test actually raced');
+            self::assertSame([], $log->errors(), 'A27: the handled duplicate is not logged as a failure');
             self::assertSame('fingerprint_mismatch', $result['state']);
             self::assertSame('orderuuidbbb', $result['attempt']['order_uuid']);
             self::assertSame('fp-from-connection-b', $result['attempt']['request_fingerprint']);
@@ -261,7 +264,13 @@ final class DraftAttemptRepositoryTest extends CommerceTestCase
                 static function (
                     string $sql,
                     array $bindings
-                ) use ($connectionB, $tenant, $key, $sharedFingerprint, &$fired): void {
+                ) use (
+                    $connectionB,
+                    $tenant,
+                    $key,
+                    $sharedFingerprint,
+                    &$fired
+                ): void {
                     if (
                         $fired
                         || stripos($sql, 'insert into') === false
