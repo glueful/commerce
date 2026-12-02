@@ -79,7 +79,14 @@ final class StockWriteScopeTest extends TestCase
 
     public function testStandaloneAbortRollsBackEverythingAndReturnsResult(): void
     {
-        $result = StockWriteScope::run($this->context, function (): void {
+        $rolledBack = false;
+
+        $result = StockWriteScope::run($this->context, function () use (&$rolledBack): void {
+            // An abort is a business outcome, not a transaction failure: the framework
+            // transaction must commit (empty), never take its failure/rollback path.
+            $this->connection->afterRollback(static function () use (&$rolledBack): void {
+                $rolledBack = true;
+            });
             $this->insert('A');
             StockWriteScope::abort(false);
         });
@@ -87,6 +94,7 @@ final class StockWriteScopeTest extends TestCase
         self::assertFalse($result);
         self::assertSame(0, $this->rows('A'));
         self::assertSame(0, $this->level());
+        self::assertFalse($rolledBack, 'standalone abort must not roll back the framework transaction');
     }
 
     public function testNestedAbortUndoesOnlyItsOwnWork(): void

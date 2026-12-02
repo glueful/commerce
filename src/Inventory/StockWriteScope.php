@@ -11,9 +11,12 @@ use PDO;
  * The transaction boundary for every multi-statement stock write (stock
  * locations spec §7.0).
  *
- * - **No transaction open:** the work runs in `db($context)->transaction()`.
- *   That call is the outermost boundary: it owns deadlock / lock-contention
- *   retry and the framework's rollback-failure recovery.
+ * - **No transaction open:** `db($context)->transaction()` opens the
+ *   outermost boundary: it owns deadlock / lock-contention retry and the
+ *   framework's rollback-failure recovery. Inside it the work runs in the
+ *   same raw savepoint as below, so an `abort()` is undone at the savepoint
+ *   and the framework transaction commits empty: a business outcome never
+ *   takes (or logs) the framework's transaction-failure path.
  * - **Transaction already open:** the work runs inside a raw `SAVEPOINT`
  *   issued on the PDO handle, used only to undo this work's own partial
  *   writes. It never goes through the TransactionManager, so the manager's
@@ -49,12 +52,13 @@ final class StockWriteScope
         $connection = db($context);
 
         if (!$connection->getTransactionManager()->isActive()) {
-            try {
-                return $connection->transaction(static fn (): mixed => $work());
-            } catch (StockWriteAborted $aborted) {
-                // The manager has already rolled the whole transaction back.
-                return $aborted->result;
-            }
+            // The framework transaction owns retry; the work still runs in our
+            // savepoint so an abort() is undone there and returned normally, and the
+            // (then empty) transaction commits instead of taking the failure path.
+            // The PDO is fetched per attempt: a replay after reconnect needs the new one.
+            return $connection->transaction(
+                static fn (): mixed => self::runInSavepoint($connection->getPDO(), $work)
+            );
         }
 
         return self::runInSavepoint($connection->getPDO(), $work);
