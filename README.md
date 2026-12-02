@@ -11,7 +11,8 @@ switched on.
 
 All money is integer minor units. Variant currency must match the store
 currency. Every mutable row is guarded by affected-row-checked revision claims;
-concurrency behavior is proven by two-connection PostgreSQL race tests.
+concurrency behavior is proven by two-connection race tests on PostgreSQL and
+MySQL (5.7 and 8.0); see Running the Tests.
 
 ## Install
 
@@ -296,6 +297,33 @@ Marketplace (host-cron; all no-ops while the master switch is off):
 - `commerce:marketplace:webhooks:sweep` — reclaim expired delivery leases, re-enqueue due rows
 - `commerce:marketplace:webhooks:purge` — retention purge of terminal delivery history
 - `commerce:marketplace:api-keys:purge-denials` — denial-audit retention
+
+## Running the Tests
+
+```bash
+vendor/bin/phpunit                                   # SQLite (in-memory)
+COMMERCE_TEST_DB_DRIVER=pgsql vendor/bin/phpunit     # PostgreSQL lane
+COMMERCE_TEST_DB_DRIVER=mysql vendor/bin/phpunit     # MySQL lane
+```
+
+The server lanes run the whole suite plus the server-only tests (the
+stock-location race tests spawn child PHP processes that hold row locks).
+They need an empty database that the tests may migrate and write to; each
+fixture lives under its own tenant. Run one suite at a time against a given
+database.
+
+| Lane | Variables (default) |
+| --- | --- |
+| `pgsql` | `DB_PGSQL_HOST` (127.0.0.1), `DB_PGSQL_PORT` (5432), `DB_PGSQL_DATABASE` (glueful_test), `DB_PGSQL_USERNAME` (postgres), `DB_PGSQL_PASSWORD` (empty), `DB_PGSQL_SCHEMA` (public) |
+| `mysql` | `DB_MYSQL_HOST` (127.0.0.1), `DB_MYSQL_PORT` (3306), `DB_MYSQL_DATABASE` (glueful_test), `DB_MYSQL_USERNAME` (root), `DB_MYSQL_PASSWORD` (empty) |
+
+The MySQL lane expects InnoDB at REPEATABLE READ (the default) and supports
+MySQL 5.7 and 8.0, for example:
+
+```bash
+COMMERCE_TEST_DB_DRIVER=mysql DB_MYSQL_PORT=3307 DB_MYSQL_PASSWORD=secret \
+  vendor/bin/phpunit tests/Integration/Inventory/StockLocationRaceTest.php
+```
 
 ## Migrating from WooCommerce
 

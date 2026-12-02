@@ -87,12 +87,23 @@ gained optional trailing location parameters.
   and the transfer history are lost; `commerce_stock.quantity` stays the authoritative total and
   single-location behaviour is unchanged.
 - Legacy stock without level rows is adopted into the default location the first time it is touched.
+- MySQL: migrations 005 and 024 now name their composite unique indexes explicitly
+  (`commerce_discount_redemptions_buyer_unique`, `commerce_stock_levels_tenant_variant_location_unique`).
+  The generated names exceeded MySQL's 64-character identifier limit, so both migrations failed there
+  (024 left `commerce_stock_locations` created and `commerce_stock_levels` missing; re-running it after
+  upgrading completes it). PostgreSQL installs that already ran 005 keep their existing index.
 
 ### Notes
 - Storefront checkout claims from the default location; cart availability still reads the tenant
   total. Per-location storefront allocation is not part of this release.
 - Restricted `AdminMountProfile` mounts use explicit allowlists, so the new route keys stay
   unmounted until a host adds them.
+- MySQL REPEATABLE READ: a write to the default location (`null`) resolves the default from the
+  transaction's snapshot. If the default changed after that snapshot and the variant still needs
+  adopting, the adoption throws a retryable serialization failure and the outermost transaction
+  replays the operation, so the opening balance and the write land at the same location. Two first
+  adoptions whose level rows fall in the same index gap can deadlock on InnoDB gap locks; the victim
+  is replayed the same way. Proven by the MySQL test lane (5.7 and 8.0).
 
 ## [1.14.0] - 2026-10-08 — Product list queries
 
