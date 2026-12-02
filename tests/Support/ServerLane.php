@@ -217,7 +217,9 @@ final class ServerLane
 
     /**
      * Polls until `$expected` other sessions wait on a lock, up to `$timeoutS`;
-     * returns the last count seen.
+     * returns the last count seen. Every 150ms: InnoDB refills its
+     * `INNODB_TRX` cache only when it was last read more than 0.1s earlier,
+     * so polling faster than that keeps reading the same stale answer.
      */
     public static function awaitWaitingSessions(Connection $connection, int $expected, float $timeoutS = 3.0): int
     {
@@ -227,7 +229,7 @@ final class ServerLane
             if ($waiting >= $expected) {
                 return $waiting;
             }
-            usleep(50_000);
+            usleep(150_000);
         } while (microtime(true) < $deadline);
 
         return $waiting;
