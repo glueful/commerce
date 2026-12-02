@@ -15,12 +15,13 @@ use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferConflictException;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Glueful\Extensions\Commerce\Tests\Support\PgsqlRaceLane;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
+use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Validation\ValidationException;
 
 /**
- * Real-PostgreSQL race lane for stock locations (spec §6.3, §7.0-§7.3, §7.6,
+ * Real-server race lane (PostgreSQL or MySQL, {@see ServerLane}) for stock locations (spec §6.3, §7.0-§7.3, §7.6,
  * §11): every race runs the contending writes in genuinely separate OS
  * processes with separate database sessions.
  *
@@ -39,7 +40,7 @@ use Glueful\Validation\ValidationException;
  */
 final class StockLocationRaceTest extends CommerceTestCase
 {
-    use PgsqlRaceLane;
+    use ServerRaceLane;
 
     private const FIXTURE = __DIR__ . '/fixtures/stock_location_race_child.php';
 
@@ -58,8 +59,8 @@ final class StockLocationRaceTest extends CommerceTestCase
     /** @var list<array{0: resource, 1: array<int,resource>}> children not yet collected */
     private array $openChildren = [];
 
-    private Connection $pg;
-    private ApplicationContext $pgContext;
+    private Connection $server;
+    private ApplicationContext $serverContext;
     private StockLocationResolver $resolver;
     private StockLocationService $locationService;
     private StockRepository $stock;
@@ -71,9 +72,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentClaimsAtOneLocationNeverOversell(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcoversell';
         $this->bootLane($tenant);
@@ -81,7 +80,7 @@ final class StockLocationRaceTest extends CommerceTestCase
         try {
             $this->seedTracked($tenant, self::A, 5);
             $wh1 = $this->createLocation('WH1');
-            $this->stock->increment($this->pgContext, $tenant, self::A, 1, $wh1);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 1, $wh1);
 
             $handle = $this->launch('hold_decrement', [
                 'tenant' => $tenant,
@@ -93,7 +92,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $mine = $this->stock->decrement($this->pgContext, $tenant, self::A, 1, $wh1);
+            $mine = $this->stock->decrement($this->serverContext, $tenant, self::A, 1, $wh1);
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -120,9 +119,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testTransferRacingSaleAtSource(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcxfersale';
         $this->bootLane($tenant);
@@ -131,7 +128,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $this->seedTracked($tenant, self::A, 4);
             $main = $this->main($tenant);
             $wh1 = $this->createLocation('WH1');
-            $this->stock->increment($this->pgContext, $tenant, self::A, 3, $wh1);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 3, $wh1);
 
             $handle = $this->launch('hold_transfer', [
                 'tenant' => $tenant,
@@ -144,7 +141,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $sold = $this->stock->decrement($this->pgContext, $tenant, self::A, 1, $wh1);
+            $sold = $this->stock->decrement($this->serverContext, $tenant, self::A, 1, $wh1);
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -170,21 +167,19 @@ final class StockLocationRaceTest extends CommerceTestCase
      * orders. The deadlock is forced, not hoped for: the parent holds a lock on
      * A@WH1 (a gate), T2 (WH1->MAIN) queues on it first, T1 (MAIN->WH1) then
      * locks A@MAIN and queues behind T2. Releasing the gate hands A@WH1 to T2,
-     * which then needs A@MAIN (T1) while T1 needs A@WH1 (T2): PostgreSQL
-     * aborts one with 40P01, and that transfer's own outermost
+     * which then needs A@MAIN (T1) while T1 needs A@WH1 (T2): the database
+     * aborts one (PostgreSQL 40P01, MySQL 1213), and that transfer's own outermost
      * `db()->transaction()` replays the WHOLE transfer (spec §7.0, §7.6).
      * Both transfers run standalone in children so each is its own outermost
      * frame; either may be the victim.
      */
     public function testOppositeTransfersBothComplete(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcopposite';
         $this->bootLane($tenant);
-        $gate = new Connection($this->pgConfig());
+        $gate = new Connection($this->laneConfig());
         $gatePdo = $gate->getPDO();
 
         try {
@@ -192,7 +187,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $wh1 = $this->createLocation('WH1');
             foreach ([self::A, self::B] as $variant) {
                 $this->seedTracked($tenant, $variant, 10);
-                $this->stock->increment($this->pgContext, $tenant, $variant, 10, $wh1);
+                $this->stock->increment($this->serverContext, $tenant, $variant, 10, $wh1);
             }
             $deadlocksBefore = $this->deadlockCount();
 
@@ -250,7 +245,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $attempts = [(int) $first['attempts'], (int) $second['attempts']];
             sort($attempts);
             self::assertSame([1, 2], $attempts, 'exactly one transfer was replayed after the deadlock');
-            self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'PostgreSQL detected exactly one deadlock');
+            self::assertSame(1, $this->deadlocksSince($deadlocksBefore), 'the database detected exactly one deadlock');
 
             foreach ([self::A, self::B] as $variant) {
                 self::assertSame(20, $this->total($tenant, $variant), 'transfers never change the total');
@@ -282,9 +277,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentSameKeyTransfersMoveStockOnce(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcsamekey1';
         $this->bootLane($tenant);
@@ -308,7 +301,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $mine = $this->inventory->transfer($this->pgContext, $main, $wh1, $lines, 'race-same-key', 'NOTE-1');
+            $mine = $this->inventory->transfer($this->serverContext, $main, $wh1, $lines, 'race-same-key', 'NOTE-1');
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -346,9 +339,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentSameKeyDifferentBodyConflictsAndMovesOnce(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcsamekey2';
         $this->bootLane($tenant);
@@ -372,7 +363,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $conflict = null;
             try {
                 $this->inventory->transfer(
-                    $this->pgContext,
+                    $this->serverContext,
                     $main,
                     $wh1,
                     [['variant_uuid' => self::A, 'quantity' => 5]],
@@ -409,9 +400,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentDefaultCreationYieldsOneDefault(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcdefault1';
         $this->bootLane($tenant);
@@ -423,7 +412,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $mine = $this->resolver->defaultFor($this->pgContext, $tenant);
+            $mine = $this->resolver->defaultFor($this->serverContext, $tenant);
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -447,9 +436,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentDefaultCreationInsideOpenTransactionKeepsItUsable(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcdefault2';
         $this->bootLane($tenant);
@@ -459,10 +446,10 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $mine = $this->pg->transaction(function () use ($tenant): string {
-                $default = $this->resolver->defaultFor($this->pgContext, $tenant);
-                $this->stock->ensureRow($this->pgContext, $tenant, self::A, true);
-                $this->stock->increment($this->pgContext, $tenant, self::A, 2);
+            $mine = $this->server->transaction(function () use ($tenant): string {
+                $default = $this->resolver->defaultFor($this->serverContext, $tenant);
+                $this->stock->ensureRow($this->serverContext, $tenant, self::A, true);
+                $this->stock->increment($this->serverContext, $tenant, self::A, 2);
 
                 return $default;
             });
@@ -490,9 +477,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testConcurrentFirstReceiptsAtNewLocation(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcreceipt1';
         $this->bootLane($tenant);
@@ -513,7 +498,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $this->stock->increment($this->pgContext, $tenant, self::A, 3, $wh2);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 3, $wh2);
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -538,9 +523,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testAdoptionRaceWithStableDefaultCreatesExactlyOneLevel(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcadopt001';
         $this->bootLane($tenant);
@@ -558,7 +541,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             usleep(self::HEAD_START_US);
 
             $parentStart = microtime(true);
-            $this->stock->increment($this->pgContext, $tenant, self::A, 1);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 1);
             $parentEnd = microtime(true);
 
             $child = $this->collect($handle);
@@ -587,9 +570,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testAdoptionRaceAcrossDefaultChangeAdoptsOpeningBalanceOnce(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcadopt002';
         $this->bootLane($tenant);
@@ -634,7 +615,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
             $parentStart = microtime(true);
             self::assertLessThan($parentStart, $changed['committedAt'], 'the default moved before the parent wrote');
-            $this->stock->increment($this->pgContext, $tenant, self::A, 1);
+            $this->stock->increment($this->serverContext, $tenant, self::A, 1);
 
             $levels = $this->levelsOf($tenant, self::A);
             self::assertSame(8, $this->total($tenant, self::A));
@@ -668,9 +649,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testArchiveWaitsForAnInFlightReceiptAndRefuses(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcarchrcv1';
         $this->bootLane($tenant);
@@ -691,7 +670,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $parentStart = microtime(true);
             $refusal = null;
             try {
-                $this->locationService->archive($this->pgContext, $wh1);
+                $this->locationService->archive($this->serverContext, $wh1);
             } catch (StockLocationConflictException $e) {
                 $refusal = $e;
             }
@@ -721,9 +700,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testReceiptWaitsForAnInFlightArchiveAndIsRefused(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcarchrcv2';
         $this->bootLane($tenant);
@@ -742,7 +719,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $parentStart = microtime(true);
             $refusal = null;
             try {
-                $this->stock->increment($this->pgContext, $tenant, self::A, 2, $wh1);
+                $this->stock->increment($this->serverContext, $tenant, self::A, 2, $wh1);
             } catch (ValidationException $e) {
                 $refusal = $e;
             }
@@ -771,9 +748,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     public function testTransferIntoALocationBeingArchivedIsRefused(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
+        ServerLane::requireDriver();
 
         $tenant = 'slrcarchrcv3';
         $this->bootLane($tenant);
@@ -794,7 +769,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $refusal = null;
             try {
                 $this->inventory->transfer(
-                    $this->pgContext,
+                    $this->serverContext,
                     $main,
                     $wh1,
                     [['variant_uuid' => self::A, 'quantity' => 2]],
@@ -825,8 +800,8 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function bootLane(string $tenant): void
     {
-        $this->pg = $this->migratedConnection($this->pgConfig());
-        $this->pgContext = $this->pgsqlContext($this->pg);
+        $this->server = $this->migratedConnection($this->laneConfig());
+        $this->serverContext = $this->laneContext($this->server);
 
         $tenants = new class ($tenant) implements CurrentTenantResolver {
             public function __construct(private string $tenant)
@@ -849,7 +824,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             transfers: new StockTransferRepository(),
         );
 
-        $this->purgeStockTenant($this->pg, $tenant);
+        $this->purgeStockTenant($this->server, $tenant);
     }
 
     /** Collects every child still running (so none writes after the purge), then purges. */
@@ -859,7 +834,7 @@ final class StockLocationRaceTest extends CommerceTestCase
             $this->collectRaceChild($handle);
         }
         $this->openChildren = [];
-        $this->purgeStockTenant($this->pg, $tenant);
+        $this->purgeStockTenant($this->server, $tenant);
     }
 
     /**
@@ -868,7 +843,7 @@ final class StockLocationRaceTest extends CommerceTestCase
      */
     private function launch(string $action, array $args): array
     {
-        $handle = $this->launchRaceChild(self::FIXTURE, $this->pgConfig(), $action, $args);
+        $handle = $this->launchRaceChild(self::FIXTURE, $this->laneConfig(), $action, $args);
         $this->openChildren[] = $handle;
 
         return $handle;
@@ -921,8 +896,8 @@ final class StockLocationRaceTest extends CommerceTestCase
     /** A tracked variant created through StockRepository, its stock at the default. */
     private function seedTracked(string $tenant, string $variant, int $quantity): void
     {
-        $this->stock->ensureRow($this->pgContext, $tenant, $variant, true);
-        $this->stock->increment($this->pgContext, $tenant, $variant, $quantity);
+        $this->stock->ensureRow($this->serverContext, $tenant, $variant, true);
+        $this->stock->increment($this->serverContext, $tenant, $variant, $quantity);
     }
 
     /**
@@ -932,7 +907,7 @@ final class StockLocationRaceTest extends CommerceTestCase
     private function seedLegacyStock(string $tenant, string $variant, int $quantity): void
     {
         $this->seedTracked($tenant, $variant, $quantity);
-        $this->pg->table('commerce_stock_levels')
+        $this->server->table('commerce_stock_levels')
             ->where('tenant_uuid', '=', $tenant)
             ->where('variant_uuid', '=', $variant)
             ->delete();
@@ -940,28 +915,30 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function main(string $tenant): string
     {
-        return $this->resolver->defaultFor($this->pgContext, $tenant);
+        return $this->resolver->defaultFor($this->serverContext, $tenant);
     }
 
     private function createLocation(string $code): string
     {
-        return (string) $this->locationService->create($this->pgContext, ['name' => $code, 'code' => $code])['uuid'];
+        $created = $this->locationService->create($this->serverContext, ['name' => $code, 'code' => $code]);
+
+        return (string) $created['uuid'];
     }
 
     private function total(string $tenant, string $variant): int
     {
-        return $this->stock->quantity($this->pgContext, $tenant, $variant);
+        return $this->stock->quantity($this->serverContext, $tenant, $variant);
     }
 
     private function levelAt(string $tenant, string $variant, string $location): int
     {
-        return $this->stock->quantity($this->pgContext, $tenant, $variant, $location);
+        return $this->stock->quantity($this->serverContext, $tenant, $variant, $location);
     }
 
     /** @return array<string,int> location_uuid => quantity, straight from the table */
     private function levelsOf(string $tenant, string $variant): array
     {
-        $rows = $this->pg->table('commerce_stock_levels')
+        $rows = $this->server->table('commerce_stock_levels')
             ->where('tenant_uuid', '=', $tenant)
             ->where('variant_uuid', '=', $variant)
             ->get();
@@ -985,7 +962,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function levelRowCountAt(string $tenant, string $variant, string $location): int
     {
-        return $this->pg->table('commerce_stock_levels')
+        return $this->server->table('commerce_stock_levels')
             ->where('tenant_uuid', '=', $tenant)
             ->where('variant_uuid', '=', $variant)
             ->where('location_uuid', '=', $location)
@@ -994,7 +971,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function movementCount(string $tenant, string $transferUuid): int
     {
-        return $this->pg->table('commerce_stock_movements')
+        return $this->server->table('commerce_stock_movements')
             ->where('tenant_uuid', '=', $tenant)
             ->where('reference_uuid', '=', $transferUuid)
             ->count();
@@ -1002,12 +979,12 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function transferRowCount(string $tenant): int
     {
-        return $this->pg->table('commerce_stock_transfers')->where('tenant_uuid', '=', $tenant)->count();
+        return $this->server->table('commerce_stock_transfers')->where('tenant_uuid', '=', $tenant)->count();
     }
 
     private function movementRowCount(string $tenant): int
     {
-        return $this->pg->table('commerce_stock_movements')->where('tenant_uuid', '=', $tenant)->count();
+        return $this->server->table('commerce_stock_movements')->where('tenant_uuid', '=', $tenant)->count();
     }
 
     /** The A9 invariant, whichever side won: an archived location holds no stock. */
@@ -1016,7 +993,7 @@ final class StockLocationRaceTest extends CommerceTestCase
         if ($this->locationStatus($tenant, $location) !== 'archived') {
             return;
         }
-        $row = $this->pg->table('commerce_stock_levels')->executeRawFirst(
+        $row = $this->server->table('commerce_stock_levels')->executeRawFirst(
             'SELECT COALESCE(SUM(quantity), 0) AS held FROM commerce_stock_levels WHERE tenant_uuid = ? AND location_uuid = ?',
             [$tenant, $location]
         );
@@ -1025,7 +1002,7 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function locationStatus(string $tenant, string $location): string
     {
-        $row = $this->pg->table('commerce_stock_locations')
+        $row = $this->server->table('commerce_stock_locations')
             ->where('tenant_uuid', '=', $tenant)
             ->where('uuid', '=', $location)
             ->first();
@@ -1035,12 +1012,12 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     private function locationRowCount(string $tenant): int
     {
-        return $this->pg->table('commerce_stock_locations')->where('tenant_uuid', '=', $tenant)->count();
+        return $this->server->table('commerce_stock_locations')->where('tenant_uuid', '=', $tenant)->count();
     }
 
     private function defaultRowCount(string $tenant): int
     {
-        $row = $this->pg->table('commerce_stock_locations')->executeRawFirst(
+        $row = $this->server->table('commerce_stock_locations')->executeRawFirst(
             'SELECT COUNT(*) AS n FROM commerce_stock_locations WHERE tenant_uuid = ? AND default_marker IS NOT NULL',
             [$tenant]
         );
@@ -1048,40 +1025,20 @@ final class StockLocationRaceTest extends CommerceTestCase
         return (int) ($row['n'] ?? 0);
     }
 
-    /** Other sessions of this database currently blocked on a heavyweight lock. */
+    /** Other sessions of this database currently blocked on a row lock ({@see ServerLane}). */
     private function backendsWaitingOnLocks(): int
     {
-        $row = $this->pg->table('commerce_stock_levels')->executeRawFirst(
-            "SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
-                . "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
-        );
-
-        return (int) ($row['n'] ?? 0);
+        return ServerLane::sessionsWaitingOnLocks($this->server);
     }
 
     private function deadlockCount(): int
     {
-        $this->pg->getPDO()->query('SELECT pg_stat_clear_snapshot()');
-        $row = $this->pg->table('commerce_stock_levels')->executeRawFirst(
-            'SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()'
-        );
-
-        return (int) ($row['deadlocks'] ?? 0);
+        return ServerLane::deadlockCount($this->server);
     }
 
-    /**
-     * Deadlocks PostgreSQL recorded for this database since `$before`. The
-     * detecting backend flushes its statistics when it exits, which can trail
-     * the child process by a moment, so this polls briefly for the first
-     * increment before reading the final count.
-     */
+    /** Deadlocks the server detected since `$before` ({@see ServerLane::deadlocksSince()}). */
     private function deadlocksSince(int $before): int
     {
-        $deadline = microtime(true) + 5.0;
-        while ($this->deadlockCount() === $before && microtime(true) < $deadline) {
-            usleep(100_000);
-        }
-
-        return $this->deadlockCount() - $before;
+        return ServerLane::deadlocksSince($this->server, $before);
     }
 }

@@ -6,13 +6,11 @@ namespace Glueful\Extensions\Commerce\Tests\Support;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
-use Psr\Container\ContainerInterface;
 
 /**
- * The real-PostgreSQL race lane, copied from DraftFinalizationTest's pgsql
- * block (pgConfig, migratedConnection, pgsqlContext, launchRaceChild,
- * collectRaceChild, purge) so the stock-location race tests can share it
- * without refactoring that test.
+ * The real-server race lane (PostgreSQL or MySQL, see {@see ServerLane}),
+ * first copied from DraftFinalizationTest's pgsql block so the
+ * stock-location race tests could share it without refactoring that test.
  *
  * Use it only from a {@see CommerceTestCase}: it migrates with
  * `CommerceTestCase::MIGRATIONS` (the full live list, migration 024
@@ -24,35 +22,23 @@ use Psr\Container\ContainerInterface;
  * The lane runs against a shared database: every fixture lives under its
  * own tenant and {@see self::purgeStockTenant()} is scoped to it.
  */
-trait PgsqlRaceLane
+trait ServerRaceLane
 {
     /**
-     * Same retry config as StockWriteScopeTest (Task 2): the framework default
-     * attempts, without the 500ms backoff so a replay starts at once.
+     * The lane's config with the framework default attempts and no backoff
+     * (same as StockWriteScopeTest). Skips the test when no server lane is set.
      *
      * @return array<string,mixed>
      */
-    private function pgConfig(): array
+    private function laneConfig(): array
     {
-        return [
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-            'retry' => ['max_attempts' => 3, 'backoff_base_ms' => 0],
-        ];
+        return ServerLane::config();
     }
 
-    /** @param array<string,mixed> $pgConfig */
-    private function migratedConnection(array $pgConfig): Connection
+    /** @param array<string,mixed> $config */
+    private function migratedConnection(array $config): Connection
     {
-        $connection = new Connection($pgConfig);
+        $connection = new Connection($config);
         $schema = $connection->getSchemaBuilder();
         foreach (CommerceTestCase::MIGRATIONS as $migration) {
             (new $migration())->up($schema);
@@ -61,33 +47,9 @@ trait PgsqlRaceLane
         return $connection;
     }
 
-    private function pgsqlContext(Connection $connection): ApplicationContext
+    private function laneContext(Connection $connection): ApplicationContext
     {
-        $container = new class ($connection) implements ContainerInterface {
-            public function __construct(private Connection $connection)
-            {
-            }
-
-            public function get(string $id): mixed
-            {
-                if ($id === 'database' || $id === Connection::class) {
-                    return $this->connection;
-                }
-
-                throw new \RuntimeException("Unknown service: {$id}");
-            }
-
-            public function has(string $id): bool
-            {
-                return $id === 'database' || $id === Connection::class;
-            }
-        };
-
-        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
-        $context->setContainer($container);
-        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../config/commerce.php');
-
-        return $context;
+        return ServerLane::context($connection);
     }
 
     /** Removes every stock-location fixture row of `$tenant`. */
@@ -107,17 +69,17 @@ trait PgsqlRaceLane
     }
 
     /**
-     * @param array<string,mixed> $pgConfig
+     * @param array<string,mixed> $config
      * @param array<string,mixed> $args
      * @return array{0: resource, 1: array<int,resource>}
      */
-    private function launchRaceChild(string $fixture, array $pgConfig, string $action, array $args): array
+    private function launchRaceChild(string $fixture, array $config, string $action, array $args): array
     {
         $process = proc_open(
             [
                 PHP_BINARY,
                 $fixture,
-                json_encode($pgConfig, JSON_THROW_ON_ERROR),
+                json_encode($config, JSON_THROW_ON_ERROR),
                 $action,
                 json_encode($args, JSON_THROW_ON_ERROR),
             ],

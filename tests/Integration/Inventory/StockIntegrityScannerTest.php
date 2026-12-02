@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
-use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
@@ -16,7 +15,7 @@ use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Support\DiagnosticsReport;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Psr\Container\ContainerInterface;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 
 /**
  * Read-only integrity scans for per-location stock (spec §10). Clean state is built through
@@ -191,31 +190,12 @@ final class StockIntegrityScannerTest extends CommerceTestCase
         self::assertSame(0, $this->connection->table('commerce_stock_locations')->count());
     }
 
-    public function testPostgresLaneRunsEveryScan(): void
+    public function testServerLaneRunsEveryScan(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires the PostgreSQL test lane.');
-        }
-
-        $connection = new Connection([
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-        ]);
-        $schema = $connection->getSchemaBuilder();
-        foreach (static::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
-        $context = $this->pgsqlContext($connection);
+        $connection = ServerLane::migratedConnection(retry: false);
+        $context = ServerLane::context($connection);
         $tenant = 'scanpgtenant';
-        $this->purgePgsql($connection, $tenant);
+        $this->purgeServerLane($connection, $tenant);
 
         try {
             $connection->table('commerce_stock')->insert([
@@ -258,7 +238,7 @@ final class StockIntegrityScannerTest extends CommerceTestCase
             self::assertSame(4, $archived[0]['quantity']);
             self::assertContains($tenant, $scanner->tenantsWithoutDefault($context));
         } finally {
-            $this->purgePgsql($connection, $tenant);
+            $this->purgeServerLane($connection, $tenant);
         }
     }
 
@@ -311,36 +291,7 @@ final class StockIntegrityScannerTest extends CommerceTestCase
         ]);
     }
 
-    private function pgsqlContext(Connection $connection): ApplicationContext
-    {
-        $container = new class ($connection) implements ContainerInterface {
-            public function __construct(private Connection $connection)
-            {
-            }
-
-            public function get(string $id): mixed
-            {
-                if ($id === 'database' || $id === Connection::class) {
-                    return $this->connection;
-                }
-
-                throw new \RuntimeException("Unknown service: {$id}");
-            }
-
-            public function has(string $id): bool
-            {
-                return $id === 'database' || $id === Connection::class;
-            }
-        };
-
-        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
-        $context->setContainer($container);
-        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../config/commerce.php');
-
-        return $context;
-    }
-
-    private function purgePgsql(Connection $connection, string $tenant): void
+    private function purgeServerLane(Connection $connection, string $tenant): void
     {
         foreach (['commerce_stock_levels', 'commerce_stock', 'commerce_stock_locations'] as $table) {
             $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();

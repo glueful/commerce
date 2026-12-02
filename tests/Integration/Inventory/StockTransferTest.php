@@ -22,9 +22,9 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Validation\ValidationException;
-use Psr\Container\ContainerInterface;
 
 /**
  * Idempotent stock transfers (stock locations spec §6.3, §7.0, §7.6): level-only moves
@@ -503,31 +503,12 @@ final class StockTransferTest extends CommerceTestCase
         self::assertSame(0, $changed->count);
     }
 
-    public function testPostgresLaneRunsLockingReReadAndTransfer(): void
+    public function testServerLaneRunsLockingReReadAndTransfer(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires the PostgreSQL test lane.');
-        }
-
-        $connection = new Connection([
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-        ]);
-        $schema = $connection->getSchemaBuilder();
-        foreach (static::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
-        $context = $this->pgsqlContext($connection);
+        $connection = ServerLane::migratedConnection(retry: false);
+        $context = ServerLane::context($connection);
         $tenant = 'trfpgtenant1';
-        $this->purgePgsql($connection, $tenant);
+        $this->purgeServerLane($connection, $tenant);
 
         try {
             $repository = new StockLocationRepository();
@@ -581,7 +562,7 @@ final class StockTransferTest extends CommerceTestCase
                 // expected
             }
         } finally {
-            $this->purgePgsql($connection, $tenant);
+            $this->purgeServerLane($connection, $tenant);
         }
     }
 
@@ -639,36 +620,7 @@ final class StockTransferTest extends CommerceTestCase
         return $capture;
     }
 
-    private function pgsqlContext(Connection $connection): ApplicationContext
-    {
-        $container = new class ($connection) implements ContainerInterface {
-            public function __construct(private Connection $connection)
-            {
-            }
-
-            public function get(string $id): mixed
-            {
-                if ($id === 'database' || $id === Connection::class) {
-                    return $this->connection;
-                }
-
-                throw new \RuntimeException("Unknown service: {$id}");
-            }
-
-            public function has(string $id): bool
-            {
-                return $id === 'database' || $id === Connection::class;
-            }
-        };
-
-        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
-        $context->setContainer($container);
-        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../config/commerce.php');
-
-        return $context;
-    }
-
-    private function purgePgsql(Connection $connection, string $tenant): void
+    private function purgeServerLane(Connection $connection, string $tenant): void
     {
         foreach (
             [

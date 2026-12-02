@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Standalone subprocess for StockLocationRaceTest's real-pgsql race lane
+ * Standalone subprocess for StockLocationRaceTest's real-server race lane
  * (stock locations Task 10, spec §11): runs one stock-location write in a
  * genuinely separate OS process, database connection and session. The hold_*
  * actions and change_default keep their transaction OPEN for `args.sleepMs`
@@ -11,7 +11,8 @@
  * Same argv contract and stdout JSON shape as
  * `Orders/fixtures/draft_finalization_race_child.php`.
  *
- * argv: 1=pgConfig JSON (with the framework `retry` config), 2=action, 3=args JSON
+ * argv: 1=the lane's Connection config JSON (pgsql or mysql, with the framework
+ * `retry` config; see tests/Support/ServerLane.php), 2=action, 3=args JSON
  *
  * Every args object carries `tenant`. Holding actions (begin, do the action,
  * sleep `args.sleepMs` milliseconds, commit) run inside
@@ -58,13 +59,13 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Psr\Container\ContainerInterface;
 
-[, $pgConfigJson, $action, $argsJson] = $argv;
-/** @var array<string,mixed> $pgConfig */
-$pgConfig = json_decode($pgConfigJson, true, 512, JSON_THROW_ON_ERROR);
+[, $configJson, $action, $argsJson] = $argv;
+/** @var array<string,mixed> $config */
+$config = json_decode($configJson, true, 512, JSON_THROW_ON_ERROR);
 /** @var array<string,mixed> $args */
 $args = json_decode($argsJson, true, 512, JSON_THROW_ON_ERROR);
 
-$connection = new Connection($pgConfig);
+$connection = new Connection($config);
 $container = new class ($connection) implements ContainerInterface {
     public function __construct(private Connection $connection)
     {

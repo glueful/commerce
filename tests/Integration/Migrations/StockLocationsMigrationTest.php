@@ -9,6 +9,7 @@ use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations;
 use Glueful\Extensions\Commerce\Schema\CommerceSchemaVerifier;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 
 /**
  * Migration 024 (stock locations, design spec §6/§9): schema shape, the per-tenant default
@@ -135,7 +136,7 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         foreach ($levels as $level) {
             $byKey[$level['tenant_uuid'] . '|' . $level['variant_uuid'] . '|' . $level['location_uuid']]
                 = (int) $level['quantity'];
-            self::assertSame(12, strlen((string) $level['uuid']));
+            self::assertMatchesRegularExpression('/^[0-9a-f]{12}$/', (string) $level['uuid']);
         }
         ksort($byKey);
         $expected = [
@@ -220,6 +221,45 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         self::assertSame($expected, $levels);
     }
 
+    /**
+     * Many un-levelled tracked variants backfilled by ONE `INSERT ... SELECT`:
+     * the per-row uuid expression must be evaluated per row (MySQL `RAND()`,
+     * pgsql `random()`), so every minted uuid is 12 lowercase hex characters
+     * and no two collide.
+     */
+    private function assertBulkBackfillMintsDistinctLevelUuids(Connection $c, string $tenant): void
+    {
+        $stock = $c->getPDO()->prepare(
+            'INSERT INTO commerce_stock (uuid, tenant_uuid, variant_uuid, quantity, tracked) VALUES (?, ?, ?, ?, ?)'
+        );
+        for ($i = 0; $i < 300; $i++) {
+            $stock->bindValue(1, sprintf('blk%09d', $i));
+            $stock->bindValue(2, $tenant);
+            $stock->bindValue(3, sprintf('blv%09d', $i));
+            $stock->bindValue(4, $i, \PDO::PARAM_INT);
+            $stock->bindValue(5, true, \PDO::PARAM_BOOL);
+            $stock->execute();
+        }
+
+        (new CreateStockLocations())->up($c->getSchemaBuilder());
+
+        $uuids = array_column(
+            $c->table('commerce_stock_levels')->where('tenant_uuid', '=', $tenant)->get(),
+            'uuid',
+            'variant_uuid'
+        );
+        $bulk = array_filter(
+            $uuids,
+            static fn (string $variant): bool => str_starts_with($variant, 'blv'),
+            ARRAY_FILTER_USE_KEY
+        );
+        self::assertCount(300, $bulk, 'every bulk variant got exactly one level');
+        foreach ($bulk as $uuid) {
+            self::assertMatchesRegularExpression('/^[0-9a-f]{12}$/', (string) $uuid);
+        }
+        self::assertCount(count($uuids), array_unique($uuids), 'level uuids are distinct');
+    }
+
     public function testRerunDoesNotAddAMainLevelForAVariantLevelledOnlyElsewhere(): void
     {
         $this->seedPre024Install();
@@ -295,28 +335,16 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         self::assertFalse($verifier->verify($this->connection, '024_CreateStockLocations.php'));
     }
 
-    public function testBackfillOnPostgresql(): void
+    /**
+     * The upgrade path on the server lane (PostgreSQL or MySQL): the backfill
+     * with each driver's level-uuid expression (`random()`/md5 on pgsql,
+     * `RAND()`/md5 inside `INSERT ... SELECT` on MySQL), the re-run guards,
+     * and level uuids that are well-formed and distinct across many rows.
+     */
+    public function testBackfillOnServerLane(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
-
-        $c = new Connection([
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-        ]);
+        $c = ServerLane::migratedConnection(retry: false);
         $schema = $c->getSchemaBuilder();
-        foreach (static::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
 
         $tenants = ['pgloc0000001', 'pgloc0000002'];
         $tag = 'pglane00';
@@ -347,6 +375,8 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             $this->assertBackfilled($c, $tenants[0], $tenants[1], $tag);
 
             $this->assertRerunSkipsVariantLevelledElsewhere($c, $tenants[0], $tag);
+
+            $this->assertBulkBackfillMintsDistinctLevelUuids($c, $tenants[1]);
         } finally {
             // Leave the shared database migrated through 024 with none of this test's rows.
             (new CreateStockLocations())->up($schema);

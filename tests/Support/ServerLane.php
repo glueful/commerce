@@ -1,0 +1,215 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Glueful\Extensions\Commerce\Tests\Support;
+
+use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Connection;
+use PHPUnit\Framework\Assert;
+use Psr\Container\ContainerInterface;
+
+/**
+ * The real-server test lane (`COMMERCE_TEST_DB_DRIVER=pgsql` or `=mysql`),
+ * shared by every server-lane test of the stock-locations feature so one test
+ * body runs on PostgreSQL and on MySQL.
+ *
+ * Configuration (the framework's Connection keys: host, port, db, user, pass,
+ * plus `schema` on pgsql):
+ * - pgsql: `DB_PGSQL_HOST` (127.0.0.1), `DB_PGSQL_PORT` (5432),
+ *   `DB_PGSQL_DATABASE` (glueful_test), `DB_PGSQL_USERNAME` (postgres),
+ *   `DB_PGSQL_PASSWORD` (empty), `DB_PGSQL_SCHEMA` (public);
+ * - mysql: `DB_MYSQL_HOST` (127.0.0.1), `DB_MYSQL_PORT` (3306),
+ *   `DB_MYSQL_DATABASE` (glueful_test), `DB_MYSQL_USERNAME` (root),
+ *   `DB_MYSQL_PASSWORD` (empty).
+ *
+ * The database is shared: every fixture lives under its own tenant and is
+ * purged by tenant.
+ */
+final class ServerLane
+{
+    /** The lane's driver, or null when no server lane is selected. */
+    public static function driver(): ?string
+    {
+        $driver = getenv('COMMERCE_TEST_DB_DRIVER');
+
+        return in_array($driver, ['pgsql', 'mysql'], true) ? $driver : null;
+    }
+
+    /** The lane's driver; skips the calling test when no server lane is selected. */
+    public static function requireDriver(): string
+    {
+        return self::driver()
+            ?? Assert::markTestSkipped('Requires a server test lane (COMMERCE_TEST_DB_DRIVER=pgsql or mysql).');
+    }
+
+    /**
+     * Connection config for the lane. `$retry`: the framework's default retry
+     * attempts without the 500ms backoff, so a deadlock victim's outermost
+     * `Connection::transaction()` replays at once (spec §7.0, §7.6).
+     *
+     * @return array<string,mixed>
+     */
+    public static function config(bool $retry = true): array
+    {
+        $driver = self::requireDriver();
+
+        $config = [
+            'engine' => $driver,
+            $driver => $driver === 'pgsql'
+                ? [
+                    'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
+                    'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
+                    'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
+                    'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
+                    'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
+                    'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
+                ]
+                : [
+                    'host' => getenv('DB_MYSQL_HOST') ?: '127.0.0.1',
+                    'port' => (int) (getenv('DB_MYSQL_PORT') ?: 3306),
+                    'db' => getenv('DB_MYSQL_DATABASE') ?: 'glueful_test',
+                    'user' => getenv('DB_MYSQL_USERNAME') ?: 'root',
+                    'pass' => getenv('DB_MYSQL_PASSWORD') ?: '',
+                ],
+            'pooling' => ['enabled' => false],
+        ];
+        if ($retry) {
+            $config['retry'] = ['max_attempts' => 3, 'backoff_base_ms' => 0];
+        }
+
+        return $config;
+    }
+
+    /** A fresh session (its own PDO) to the lane's database. */
+    public static function connection(bool $retry = true): Connection
+    {
+        return new Connection(self::config($retry));
+    }
+
+    /** A fresh session with every migration in `CommerceTestCase::MIGRATIONS` applied (idempotent). */
+    public static function migratedConnection(bool $retry = true): Connection
+    {
+        $connection = self::connection($retry);
+        $schema = $connection->getSchemaBuilder();
+        foreach (self::migrations() as $migration) {
+            (new $migration())->up($schema);
+        }
+
+        return $connection;
+    }
+
+    /** An application context whose `database` service is `$connection`. */
+    public static function context(Connection $connection): ApplicationContext
+    {
+        $container = new class ($connection) implements ContainerInterface {
+            public function __construct(private Connection $connection)
+            {
+            }
+
+            public function get(string $id): mixed
+            {
+                if ($id === 'database' || $id === Connection::class) {
+                    return $this->connection;
+                }
+
+                throw new \RuntimeException("Unknown service: {$id}");
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === 'database' || $id === Connection::class;
+            }
+        };
+
+        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
+        $context->setContainer($container);
+        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../config/commerce.php');
+
+        return $context;
+    }
+
+    /**
+     * Sessions of this database (other than `$connection`'s own) currently
+     * blocked on a row/table lock: `pg_stat_activity` on PostgreSQL,
+     * `information_schema.INNODB_TRX` (state `LOCK WAIT`) joined to the
+     * processlist on MySQL (5.7 and 8.0; performance_schema is not required).
+     */
+    public static function sessionsWaitingOnLocks(Connection $connection): int
+    {
+        $sql = $connection->getDriverName() === 'pgsql'
+            ? "SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
+                . "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            : "SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX t "
+                . "JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id "
+                . "WHERE t.trx_state = 'LOCK WAIT' AND p.DB = DATABASE() "
+                . "AND t.trx_mysql_thread_id <> CONNECTION_ID()";
+
+        $row = $connection->getPDO()->query($sql)->fetch(\PDO::FETCH_ASSOC);
+
+        return (int) ($row['n'] ?? 0);
+    }
+
+    /**
+     * Deadlocks the server has detected so far: `pg_stat_database.deadlocks`
+     * for this database on PostgreSQL; the server-wide InnoDB metric
+     * `lock_deadlocks` on MySQL (enabled by default on 5.7 and 8.0).
+     */
+    public static function deadlockCount(Connection $connection): int
+    {
+        $pdo = $connection->getPDO();
+        if ($connection->getDriverName() === 'pgsql') {
+            $pdo->query('SELECT pg_stat_clear_snapshot()');
+            $row = $pdo->query('SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()')
+                ->fetch(\PDO::FETCH_ASSOC);
+        } else {
+            $row = $pdo->query(
+                "SELECT `count` AS n FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'"
+            )->fetch(\PDO::FETCH_ASSOC);
+        }
+
+        return (int) ($row['n'] ?? 0);
+    }
+
+    /**
+     * Deadlocks detected since `$before`. PostgreSQL's detecting backend
+     * flushes its statistics when it exits, which can trail the child process
+     * by a moment, so this polls briefly for the first increment.
+     */
+    public static function deadlocksSince(Connection $connection, int $before): int
+    {
+        $deadline = microtime(true) + 5.0;
+        while (self::deadlockCount($connection) === $before && microtime(true) < $deadline) {
+            usleep(100_000);
+        }
+
+        return self::deadlockCount($connection) - $before;
+    }
+
+    /**
+     * Polls until `$expected` other sessions wait on a lock, up to `$timeoutS`;
+     * returns the last count seen.
+     */
+    public static function awaitWaitingSessions(Connection $connection, int $expected, float $timeoutS = 3.0): int
+    {
+        $deadline = microtime(true) + $timeoutS;
+        do {
+            $waiting = self::sessionsWaitingOnLocks($connection);
+            if ($waiting >= $expected) {
+                return $waiting;
+            }
+            usleep(50_000);
+        } while (microtime(true) < $deadline);
+
+        return $waiting;
+    }
+
+    /** @return list<class-string> */
+    private static function migrations(): array
+    {
+        $constant = new \ReflectionClassConstant(CommerceTestCase::class, 'MIGRATIONS');
+
+        /** @var list<class-string> */
+        return $constant->getValue();
+    }
+}

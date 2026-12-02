@@ -9,8 +9,8 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Glueful\Extensions\Commerce\Tests\Support\PgsqlRaceLane;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
+use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
 
 /**
  * A5: a decrement of an untracked variant decides "not claimable" from a
@@ -20,7 +20,7 @@ use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
  */
 final class UntrackedDecrementLockTest extends CommerceTestCase
 {
-    use PgsqlRaceLane;
+    use ServerRaceLane;
 
     private const UNTRACKED = 'untrkdecv001';
 
@@ -36,25 +36,30 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
         self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
     }
 
-    public function testUntrackedDecrementHoldsNoRowLockOnPostgres(): void
+    /**
+     * On the server lanes: no locking read is issued, and while the decrement's
+     * transaction is still open a second session can lock the stock row at
+     * once (`FOR UPDATE NOWAIT` on PostgreSQL and MySQL 8.0; MySQL 5.7 has no
+     * NOWAIT, so there the probe runs with `innodb_lock_wait_timeout = 1`).
+     * The second half is the MySQL-specific proof: InnoDB keeps a row lock
+     * taken inside a savepoint after `ROLLBACK TO SAVEPOINT`, so a locking read
+     * inside the decrement's scope would still be held here.
+     */
+    public function testUntrackedDecrementHoldsNoRowLock(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
-            self::markTestSkipped('Requires a PostgreSQL test lane.');
-        }
-
         $tenant = 'untrkdectn01';
-        $pg = $this->migratedConnection($this->pgConfig());
-        $context = $this->pgsqlContext($pg);
-        $other = new Connection($this->pgConfig());
-        $this->purgeStockTenant($pg, $tenant);
+        $server = $this->migratedConnection($this->laneConfig());
+        $context = $this->laneContext($server);
+        $other = new Connection($this->laneConfig());
+        $this->purgeStockTenant($server, $tenant);
 
         try {
             $stock = new StockRepository(null, new StockLocationResolver(new StockLocationRepository()));
             $stock->ensureRow($context, $tenant, self::UNTRACKED, false);
-            $pg->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [QueryLoggingPdoStatement::class]);
+            $server->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [QueryLoggingPdoStatement::class]);
             QueryLoggingPdoStatement::$queries = [];
 
-            $manager = $pg->getTransactionManager();
+            $manager = $server->getTransactionManager();
             $manager->begin();
             try {
                 self::assertFalse($stock->decrement($context, $tenant, self::UNTRACKED, 1));
@@ -62,26 +67,55 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
                     QueryLoggingPdoStatement::$queries,
                     static fn (string $sql): bool => stripos($sql, 'FOR UPDATE') !== false
                         || stripos($sql, 'FOR SHARE') !== false
+                        || stripos($sql, 'LOCK IN SHARE MODE') !== false
                 ));
                 self::assertSame([], $locking, 'no locking read for an untracked variant');
 
                 // The first transaction is still open: another session can lock the row at once.
-                $probe = $other->getPDO()->prepare(
-                    'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE NOWAIT'
+                self::assertTrue(
+                    $this->lockRowWithoutWaiting($other, $tenant, self::UNTRACKED),
+                    'a second session locks the untracked stock row while the decrement\'s transaction is open'
                 );
-                $other->getPDO()->beginTransaction();
-                try {
-                    self::assertTrue($probe->execute([$tenant, self::UNTRACKED]));
-                    self::assertSame(1, count($probe->fetchAll()));
-                } finally {
-                    $other->getPDO()->rollBack();
-                }
             } finally {
                 $manager->rollback();
             }
         } finally {
-            $pg->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [\PDOStatement::class]);
-            $this->purgeStockTenant($pg, $tenant);
+            $server->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [\PDOStatement::class]);
+            $this->purgeStockTenant($server, $tenant);
+        }
+    }
+
+    /**
+     * Tries to lock the stock row from `$other` without waiting for another
+     * session's lock: true when locked, false when it is held elsewhere.
+     */
+    private function lockRowWithoutWaiting(Connection $other, string $tenant, string $variant): bool
+    {
+        $pdo = $other->getPDO();
+        $sql = 'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE';
+        $mysql57 = $other->getDriverName() === 'mysql'
+            && version_compare((string) $pdo->getAttribute(\PDO::ATTR_SERVER_VERSION), '8.0.1', '<');
+        if ($mysql57) {
+            $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+        } else {
+            $sql .= ' NOWAIT';
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $probe = $pdo->prepare($sql);
+            $probe->execute([$tenant, $variant]);
+
+            return count($probe->fetchAll()) === 1;
+        } catch (\PDOException $e) {
+            // 55P03 (pgsql NOWAIT), 3572 (MySQL 8.0 NOWAIT), 1205 (MySQL lock wait timeout).
+            if (in_array((string) ($e->errorInfo[1] ?? ''), ['3572', '1205'], true) || $e->getCode() === '55P03') {
+                return false;
+            }
+
+            throw $e;
+        } finally {
+            $pdo->rollBack();
         }
     }
 }
