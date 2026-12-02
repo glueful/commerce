@@ -32,7 +32,6 @@ use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Glueful\Http\Exceptions\Client\NotFoundException;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response as HttpResponse;
 
@@ -98,20 +97,28 @@ final class DraftLocationClaimTest extends CommerceTestCase
             'status' => 'active',
             'revision' => 0,
         ]);
+        // Ruling R12: an unknown or foreign body reference is a field-level 422, not a 404.
         foreach ([$foreign, 'nosuchlocat1'] as $bad) {
-            try {
-                $this->controller()->store($this->request(['stock_location_uuid' => $bad]));
-                self::fail('An unknown or foreign location must be a 404.');
-            } catch (NotFoundException) {
-                self::assertSame(0, $this->connection->table('commerce_orders')->count());
-            }
+            $response = $this->controller()->store($this->request(['stock_location_uuid' => $bad]));
+            self::assertSame(422, $response->getStatusCode(), $bad);
+            self::assertArrayHasKey('stock_location_uuid', $this->json($response)['error']['details'], $bad);
+            self::assertSame(0, $this->connection->table('commerce_orders')->count());
         }
 
-        $uuid = (string) $this->json($this->controller()->store($this->request([])))['data']['uuid'];
-        $update = $this->controller()->update($this->request(['stock_location_uuid' => $archived]), $uuid);
-        self::assertSame(422, $update->getStatusCode());
-        $this->expectException(NotFoundException::class);
-        $this->controller()->update($this->request(['stock_location_uuid' => $foreign]), $uuid);
+        $wh1 = $this->createLocation('WH1');
+        $uuid = (string) $this->json(
+            $this->controller()->store($this->request(['stock_location_uuid' => $wh1]))
+        )['data']['uuid'];
+        foreach ([$archived, $foreign, 'nosuchlocat1'] as $bad) {
+            $update = $this->controller()->update($this->request(['stock_location_uuid' => $bad]), $uuid);
+            self::assertSame(422, $update->getStatusCode(), $bad);
+            self::assertArrayHasKey('stock_location_uuid', $this->json($update)['error']['details'], $bad);
+            self::assertSame(
+                $wh1,
+                $this->orderRow($uuid)['stock_location_uuid'],
+                'a refused update leaves the stored location unchanged'
+            );
+        }
     }
 
     public function testFinalizeClaimsFromTheDraftLocationAndStampsLines(): void

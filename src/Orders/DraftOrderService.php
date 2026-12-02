@@ -1194,8 +1194,8 @@ final class DraftOrderService
      * The optional claim location (stock locations spec §7.5). Presence-sensitive
      * like every other draft field: absent = unchanged/unset, explicit null (or
      * blank) = no location (finalize then claims from the default), a string must
-     * be an ACTIVE location of this tenant -- an unknown/foreign uuid is the
-     * resolver's 404, an archived one a 422 on `stock_location_uuid`.
+     * be an ACTIVE location of this tenant -- an unknown, foreign or archived
+     * uuid is a 422 on `stock_location_uuid` (the resolver's field error, ruling R12).
      *
      * @param array<string,mixed> $input
      * @return array<string,string|null>

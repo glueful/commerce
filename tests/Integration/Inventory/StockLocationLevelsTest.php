@@ -19,7 +19,6 @@ use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
-use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
 use Psr\Container\ContainerInterface;
 use Psr\Log\AbstractLogger;
@@ -264,7 +263,9 @@ final class StockLocationLevelsTest extends CommerceTestCase
         try {
             $this->stock->increment($this->context, '', self::VARIANT, 1, $wh1Free);
             self::fail('An unknown location must be rejected.');
-        } catch (NotFoundException) {
+        } catch (ValidationException $e) {
+            // Ruling R12: an unknown location reference is a field error, not a 404.
+            self::assertArrayHasKey('location_uuid', $e->errors());
             self::assertSame(0, $this->levelRowCount(self::VARIANT));
         }
 

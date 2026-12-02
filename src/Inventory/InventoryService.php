@@ -38,7 +38,7 @@ use Glueful\Validation\ValidationException;
  *
  * `$locations` (stock locations spec §7.4): the SAME convention, resolving the
  * location {@see self::adjustAt()} writes at (null = the tenant default; an
- * unknown location is a 404, an archived one a 422 on `location_uuid`).
+ * unknown, foreign or archived location is a 422 on `location_uuid`).
  *
  * `$transfers`/`$locationRepository` (spec §7.6): the SAME convention, backing
  * {@see self::transfer()} -- the idempotency ledger and the source-location
@@ -213,10 +213,10 @@ final class InventoryService
      *
      * @param list<array{variant_uuid: mixed, quantity: mixed}>|array<mixed> $lines
      * @return array{transfer: array<string,mixed>, replayed: bool}
-     * @throws ValidationException 422 on `lines` / `to`
+     * @throws ValidationException 422 on `lines`, or on `from` / `to` for an unknown,
+     *         foreign (or, for `to`, archived) location
      * @throws StockTransferShortageException 422 on `lines` with per-line shortages
      * @throws StockTransferConflictException the key is bound to a different request
-     * @throws NotFoundException unknown or foreign location
      */
     public function transfer(
         ApplicationContext $context,
@@ -265,10 +265,11 @@ final class InventoryService
                 return ['transfer' => $claim['transfer'], 'replayed' => true];
             }
 
-            // An archived source is allowed (spec §6.1: drained by transfer-out).
+            // An archived source is allowed (spec §6.1: drained by transfer-out). An
+            // unknown or foreign one is a request-body field error (ruling R12).
             $source = $this->locationRepository->find($context, $tenant, $from);
             if ($source === null) {
-                throw new NotFoundException('Stock location not found.');
+                throw ValidationException::forField('from', 'Unknown stock location.');
             }
             $this->locations->resolveActive($context, $tenant, $to, 'to');
 

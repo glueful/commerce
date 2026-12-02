@@ -31,8 +31,10 @@ use Symfony\Component\HttpFoundation\Request;
  *
  * Error mapping: {@see StockTransferConflictException} -> 409;
  * {@see StockTransferShortageException} -> 422 on `lines` carrying `shortages`;
- * {@see ValidationException} -> the ordinary 422 envelope; an unknown or
- * cross-tenant location/transfer is the framework's {@see NotFoundException} (404).
+ * {@see ValidationException} -> the ordinary 422 envelope, which includes an
+ * unknown or cross-tenant location referenced in a request body (`location_uuid`,
+ * `from`, `to`: a field error, ruling R12). An unknown or cross-tenant transfer in
+ * the PATH is the framework's {@see NotFoundException} (404).
  */
 final class AdminStockController
 {
@@ -56,13 +58,13 @@ final class AdminStockController
         description: 'Adjusts stock at `location_uuid` (omitted: the tenant default location). `quantity` is the '
             . 'variant\'s tenant-wide total afterwards; `location_uuid` is the resolved location and '
             . '`location_quantity` its level afterwards. An untracked variant has no per-location levels, so its '
-            . '`location_quantity` is always 0 while `quantity` still reflects the adjustment. An unknown location '
-            . 'is a 404; an archived location, or a negative delta the location cannot cover, is a 422.',
+            . '`location_quantity` is always 0 while `quantity` still reflects the adjustment. An unknown, '
+            . 'another tenant\'s or an archived `location_uuid` is a 422 on `location_uuid`; a negative delta the '
+            . 'location cannot cover is a 422 on `quantity`.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Stock adjusted')]
-    #[ApiResponse(404, description: 'Stock location not found')]
-    #[ApiResponse(422, description: 'Validation failed')]
+    #[ApiResponse(422, description: 'Validation failed (including an unknown or archived location_uuid)')]
     public function adjust(StockAdjustmentData $input, Request $request, string $variantUuid): Response
     {
         try {
@@ -92,14 +94,18 @@ final class AdminStockController
             . 'repeating it with the same body moves nothing and returns 200 with the same transfer; the same key '
             . 'with a different body is a 409. Only per-location levels move; variant totals never change. A line '
             . 'the source cannot cover is a 422 on `lines` whose `error.details.shortages` lists every short line '
-            . 'as `{variant_uuid, requested, available}`; nothing is moved then.',
+            . 'as `{variant_uuid, requested, available}`; nothing is moved then. An unknown or another tenant\'s '
+            . '`from`/`to`, or an archived `to`, is a 422 on that field.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(201, description: 'Stock transferred')]
     #[ApiResponse(200, description: 'Replay of an already-applied transfer')]
-    #[ApiResponse(404, description: 'Stock location not found')]
     #[ApiResponse(409, description: 'The idempotency key was already used for a different transfer')]
-    #[ApiResponse(422, description: 'Validation failed, or insufficient stock at the source (with shortages)')]
+    #[ApiResponse(
+        422,
+        description: 'Validation failed (including an unknown from/to location), or insufficient stock at the '
+            . 'source (with shortages)'
+    )]
     public function transfer(StockTransferData $input, Request $request): Response
     {
         try {

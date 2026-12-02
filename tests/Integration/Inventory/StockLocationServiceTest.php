@@ -293,9 +293,16 @@ final class StockLocationServiceTest extends CommerceTestCase
             self::assertArrayHasKey('location_uuid', $e->errors());
         }
 
+        // Ruling R12: unknown and foreign are body-field errors on the given field (422).
         $foreign = $this->resolver->freshDefaultFor($this->context, 'tenantother1');
-        $this->expectException(NotFoundException::class);
-        $this->resolver->resolveActive($this->context, '', $foreign);
+        foreach ([$foreign, 'nosuchlocat1'] as $bad) {
+            try {
+                $this->resolver->resolveActive($this->context, '', $bad, 'to');
+                self::fail('Unknown or foreign location accepted: ' . $bad);
+            } catch (ValidationException $e) {
+                self::assertSame(['to'], array_keys($e->errors()), $bad);
+            }
+        }
     }
 
     public function testRestockDestinationFallsBackToDefaultForArchived(): void

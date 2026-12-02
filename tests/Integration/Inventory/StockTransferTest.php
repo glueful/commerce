@@ -23,7 +23,6 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
-use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
 use Psr\Container\ContainerInterface;
 
@@ -303,22 +302,32 @@ final class StockTransferTest extends CommerceTestCase
         self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
     }
 
-    public function testUnknownSourceOrDestinationIsNotFound(): void
+    /** Ruling R12: an unknown or another tenant's `from`/`to` is a 422 on that field. */
+    public function testUnknownOrForeignSourceOrDestinationIsAFieldError(): void
     {
         $this->seedTracked(self::A, 10);
         $main = $this->main();
         $wh1 = $this->createLocation('WH1');
+        $foreign = $this->resolver->freshDefaultFor($this->context, 'tenantother1');
         $lines = [['variant_uuid' => self::A, 'quantity' => 1]];
 
-        foreach ([['nosuchlocat1', $wh1], [$main, 'nosuchlocat1']] as $i => [$from, $to]) {
+        foreach (
+            [
+                ['nosuchlocat1', $wh1, 'from'],
+                [$foreign, $wh1, 'from'],
+                [$main, 'nosuchlocat1', 'to'],
+                [$main, $foreign, 'to'],
+            ] as $i => [$from, $to, $field]
+        ) {
             try {
                 $this->inventory->transfer($this->context, $from, $to, $lines, 'key-nf' . $i);
-                self::fail('Expected NotFoundException.');
-            } catch (NotFoundException) {
-                // expected
+                self::fail('Expected a validation error on ' . $field);
+            } catch (ValidationException $e) {
+                self::assertSame([$field], array_keys($e->errors()), "case {$i}");
             }
         }
         self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+        self::assertSame([['location_uuid' => $main, 'quantity' => 10]], $this->stock->levels($this->context, '', self::A));
     }
 
     public function testArchivedSourceCanBeDrainedButArchivedDestinationRefused(): void

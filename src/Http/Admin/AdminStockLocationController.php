@@ -29,8 +29,10 @@ use Symfony\Component\HttpFoundation\Request;
  *  - {@see StockLocationConflictException} (stale revision; archiving the default
  *    or a location holding stock) -> 409;
  *  - {@see ValidationException} -> the ordinary 422 field-error envelope;
- *  - an unknown or cross-tenant location raises the framework's
- *    {@see NotFoundException}, left to bubble to its 404.
+ *  - an unknown or cross-tenant location in the PATH raises the framework's
+ *    {@see NotFoundException}, left to bubble to its 404. These lookups never go
+ *    through `StockLocationResolver::resolveActive()`, whose unknown-location
+ *    error is a body-field 422 (ruling R12).
  */
 final class AdminStockLocationController
 {
@@ -53,6 +55,7 @@ final class AdminStockLocationController
 
     #[ApiOperation(summary: 'List stock locations', tags: ['Commerce Admin'])]
     #[ApiResponse(200, description: 'Stock locations retrieved')]
+    #[ApiResponse(422, description: 'Validation failed')]
     public function index(StockLocationListQuery $query, Request $request): Response
     {
         $page = max(1, $query->page ?? 1);

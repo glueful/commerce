@@ -8,7 +8,6 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Helpers\Utils;
-use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
 
 /**
@@ -72,8 +71,16 @@ final class StockLocationResolver
     }
 
     /**
-     * `null` resolves to the default; an unknown or foreign uuid is a 404; an
-     * archived location is a validation error on `$field`.
+     * Resolves a location reference taken from a REQUEST BODY field: `null`
+     * resolves to the default; an unknown or foreign uuid, and an archived
+     * location, are validation errors on `$field` (422).
+     *
+     * Unknown/foreign is deliberately a field-level 422, not the
+     * NotFoundException the implementation plan named: ruling R12 follows the
+     * house precedent for body references (`user_uuid` is a field 422) before
+     * the API contract freezes at 1.15.0. Path-parameter lookups
+     * (`/locations/{uuid}`, `/stock/transfers/{uuid}`) do not come through here
+     * and stay 404.
      */
     public function resolveActive(
         ApplicationContext $context,
@@ -87,7 +94,7 @@ final class StockLocationResolver
 
         $row = $this->locations->find($context, $tenant, $locationUuid);
         if ($row === null) {
-            throw new NotFoundException('Stock location not found.');
+            throw ValidationException::forField($field, 'Unknown stock location.');
         }
         if (($row['status'] ?? '') !== 'active') {
             throw ValidationException::forField($field, 'Location is archived.');

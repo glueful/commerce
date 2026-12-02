@@ -180,17 +180,16 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         self::assertSame($wh1['uuid'], $data['location_uuid']);
         self::assertSame(3, $data['location_quantity']);
 
-        // A negative delta the location cannot cover is a 422; an unknown location a 404.
+        // A negative delta the location cannot cover is a 422; so is an unknown location,
+        // as a field error on `location_uuid` (ruling R12).
         self::assertSame(
             422,
             $this->call($router, 'POST', "/stock/{$variant}/adjust", ['delta' => -4, 'location_uuid' => $wh1['uuid']])
                 ->getStatusCode()
         );
-        self::assertSame(
-            404,
-            $this->call($router, 'POST', "/stock/{$variant}/adjust", ['delta' => 1, 'location_uuid' => 'nosuchlocat1'])
-                ->getStatusCode()
-        );
+        $unknown = $this->call($router, 'POST', "/stock/{$variant}/adjust", ['delta' => 1, 'location_uuid' => 'nosuchlocat1']);
+        self::assertSame(422, $unknown->getStatusCode());
+        self::assertArrayHasKey('location_uuid', $this->json($unknown)['error']['details']);
     }
 
     public function testAdjustWithoutLocationResponseIsUnchangedPlusAdditiveKeys(): void
@@ -336,10 +335,83 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
             $this->call($router, 'POST', '/stock/transfers', [...$valid, 'to' => $main])->getStatusCode(),
             'from == to is refused by the service'
         );
-        self::assertSame(
-            404,
-            $this->call($router, 'POST', '/stock/transfers', [...$valid, 'from' => 'nosuchlocat1'])->getStatusCode()
+        // Ruling R12: an unknown body location is a field-level 422, not a 404.
+        foreach (['from', 'to'] as $field) {
+            $unknown = $this->call($router, 'POST', '/stock/transfers', [...$valid, $field => 'nosuchlocat1']);
+            self::assertSame(422, $unknown->getStatusCode(), $field);
+            self::assertArrayHasKey($field, $this->json($unknown)['error']['details'], $field);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Cross-tenant isolation
+    // -----------------------------------------------------------------
+
+    public function testAnotherTenantsLocationsAndTransfersAreInvisible(): void
+    {
+        $routerA = $this->freshRouter();
+        $variantA = $this->seedTrackedVariant('xt-a');
+        $whA = $this->createLocation($routerA, 'WH1');
+        $mainA = $this->defaultLocationUuid($routerA);
+        $this->adjust($routerA, $variantA, 10);
+        $transferA = $this->json($this->call($routerA, 'POST', '/stock/transfers', [
+            'from' => $mainA,
+            'to' => $whA['uuid'],
+            'idempotency_key' => 'xt-key-1',
+            'lines' => [['variant_uuid' => $variantA, 'quantity' => 4]],
+        ]))['data'];
+
+        $tenantA = $this->tenant;
+        $this->tenant = 'otherTenant1';
+        $routerB = $this->freshRouter();
+        $variantB = $this->seedTrackedVariant('xt-b');
+        $whB = $this->createLocation($routerB, 'BWH');
+        $mainB = $this->defaultLocationUuid($routerB);
+        $this->adjust($routerB, $variantB, 5);
+
+        // Path lookups stay non-revealing 404s.
+        self::assertSame(404, $this->call($routerB, 'GET', '/locations/' . $whA['uuid'])->getStatusCode());
+        self::assertSame(404, $this->call($routerB, 'GET', '/locations/' . $mainA)->getStatusCode());
+        self::assertSame(404, $this->call($routerB, 'GET', '/stock/transfers/' . $transferA['uuid'])->getStatusCode());
+
+        // The index lists only this tenant's locations, in every status filter.
+        foreach (['', '?status=active', '?status=archived'] as $filter) {
+            $listed = array_column($this->json($this->call($routerB, 'GET', '/locations' . $filter))['data'], 'uuid');
+            self::assertNotContains($whA['uuid'], $listed, $filter);
+            self::assertNotContains($mainA, $listed, $filter);
+        }
+        self::assertEqualsCanonicalizing(
+            [$mainB, $whB['uuid']],
+            array_column($this->json($this->call($routerB, 'GET', '/locations'))['data'], 'uuid')
         );
+
+        // Body references to another tenant's location are field-level 422s (ruling R12).
+        $adjust = $this->call($routerB, 'POST', "/stock/{$variantB}/adjust", [
+            'delta' => 1,
+            'location_uuid' => $whA['uuid'],
+        ]);
+        self::assertSame(422, $adjust->getStatusCode(), (string) $adjust->getContent());
+        self::assertArrayHasKey('location_uuid', $this->json($adjust)['error']['details']);
+
+        $body = [
+            'from' => $mainB,
+            'to' => $whB['uuid'],
+            'idempotency_key' => 'xt-key-b',
+            'lines' => [['variant_uuid' => $variantB, 'quantity' => 1]],
+        ];
+        foreach (['from' => $mainA, 'to' => $whA['uuid']] as $field => $foreign) {
+            $response = $this->call($routerB, 'POST', '/stock/transfers', [...$body, $field => $foreign]);
+            self::assertSame(422, $response->getStatusCode(), $field);
+            self::assertArrayHasKey($field, $this->json($response)['error']['details'], $field);
+        }
+
+        // Nothing moved on either side.
+        self::assertSame(0, $this->json($this->call($routerB, 'GET', '/locations/' . $whB['uuid']))['data']['units_held']);
+        self::assertSame(0, $this->json($this->call($routerB, 'GET', '/stock/movements?reason=transfer_in'))['total']);
+        $this->tenant = $tenantA;
+        $routerA = $this->freshRouter();
+        self::assertSame(4, $this->json($this->call($routerA, 'GET', '/locations/' . $whA['uuid']))['data']['units_held']);
+        self::assertSame(1, $this->json($this->call($routerA, 'GET', '/stock/movements?reason=transfer_in'))['total']);
     }
 
     // -----------------------------------------------------------------
