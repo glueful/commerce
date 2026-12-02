@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Validation\ValidationException;
 use PDO;
 
 /**
@@ -127,6 +128,27 @@ final class StockWriteScope
     public static function refuse(\Throwable $refusal): never
     {
         throw new StockWriteAborted(new StockWriteRefusal($refusal));
+    }
+
+    /**
+     * Returns `$check()`; a {@see ValidationException} it throws (an unknown or
+     * archived location, say) is {@see self::refuse()}d instead, so the enclosing
+     * `run()` throws it unchanged once its work is undone. Any other exception
+     * propagates as it is.
+     *
+     * Call it only from within a `run()` work callable; anywhere else nothing catches it.
+     *
+     * @template T
+     * @param callable(): T $check
+     * @return T
+     */
+    public static function refuseInvalid(callable $check): mixed
+    {
+        try {
+            return $check();
+        } catch (ValidationException $refusal) {
+            self::refuse($refusal);
+        }
     }
 
     /**

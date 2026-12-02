@@ -12,7 +12,6 @@ use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Helpers\Utils;
-use Glueful\Validation\ValidationException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -701,13 +700,11 @@ SQL,
             if ($resolved && $locationUuid !== null) {
                 $location = $locationUuid;
             } else {
-                try {
-                    // A receipt: an explicit location is share-locked until commit (§7.6).
-                    $location = $this->locations->resolveReceipt($context, $tenant, $locationUuid);
-                } catch (ValidationException $refusal) {
-                    // Thrown by run() after the undo, never from inside the transaction.
-                    StockWriteScope::refuse($refusal);
-                }
+                // A receipt: an explicit location is share-locked until commit (§7.6). A
+                // refusal is thrown by run() after the undo, never inside the transaction.
+                $location = StockWriteScope::refuseInvalid(
+                    fn (): string => $this->locations->resolveReceipt($context, $tenant, $locationUuid)
+                );
             }
 
             $tracked = $this->trackedState($context, $tenant, $variantUuid);

@@ -176,13 +176,9 @@ final class InventoryService
             // Resolved once and passed down. Stock arriving (delta > 0) is a receipt: an
             // explicit location is share-locked until commit so it cannot be archived
             // under this adjustment (spec §7.6); a claim takes no location lock.
-            try {
-                $location = $delta > 0
-                    ? $this->locations->resolveReceipt($context, $tenant, $locationUuid)
-                    : $this->locations->resolveActive($context, $tenant, $locationUuid);
-            } catch (ValidationException $refusal) {
-                StockWriteScope::refuse($refusal);
-            }
+            $location = StockWriteScope::refuseInvalid(fn (): string => $delta > 0
+                ? $this->locations->resolveReceipt($context, $tenant, $locationUuid)
+                : $this->locations->resolveActive($context, $tenant, $locationUuid));
 
             if ($delta < 0) {
                 $ok = $this->stock->decrement($context, $tenant, $variantUuid, abs($delta), $location);
@@ -288,12 +284,10 @@ final class InventoryService
             if ($source === null) {
                 StockWriteScope::refuse(ValidationException::forField('from', 'Unknown stock location.'));
             }
-            try {
-                // The destination is a receipt: share-locked until commit (spec §7.6).
-                $this->locations->resolveReceipt($context, $tenant, $to, 'to');
-            } catch (ValidationException $refusal) {
-                StockWriteScope::refuse($refusal);
-            }
+            // The destination is a receipt: share-locked until commit (spec §7.6).
+            StockWriteScope::refuseInvalid(
+                fn (): string => $this->locations->resolveReceipt($context, $tenant, $to, 'to')
+            );
 
             foreach ($normalized as $line) {
                 if ($this->stock->trackedState($context, $tenant, $line['variant_uuid']) !== true) {
