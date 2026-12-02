@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Database\Exceptions\SerializationFailureException;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
@@ -62,6 +61,10 @@ use Psr\Log\NullLogger;
  *   finalize claim at a default they read by a plain read through
  *   {@see self::decrementAtDefault()}, which replays instead of splitting
  *   from adoption when the default moved since that read (R24).
+ * - The level rows themselves are read and written through
+ *   {@see StockLevelStore} (`$levelStore`, an appended optional collaborator);
+ *   which location, adoption, the total, lock order and transaction
+ *   boundaries stay here.
  */
 final class StockRepository
 {
@@ -69,14 +72,17 @@ final class StockRepository
 
     private StockLocationResolver $locations;
     private LoggerInterface $logger;
+    private StockLevelStore $levelStore;
 
     public function __construct(
         private ?StorefrontCatalogChangeDispatcher $catalogEvents = null,
         ?StockLocationResolver $locations = null,
         ?LoggerInterface $logger = null,
+        ?StockLevelStore $levelStore = null,
     ) {
         $this->locations = $locations ?? new StockLocationResolver(new StockLocationRepository());
         $this->logger = $logger ?? new NullLogger();
+        $this->levelStore = $levelStore ?? new StockLevelStore();
     }
 
     /**
@@ -119,7 +125,7 @@ final class StockRepository
             // new variant's level row at the default it is replacing (and on MySQL
             // REPEATABLE READ the read is current, never an older snapshot's default).
             StockWriteScope::run($context, function () use ($context, $tenant, $variantUuid): void {
-                $this->createLevel(
+                $this->levelStore->createLevel(
                     $context,
                     $tenant,
                     $variantUuid,
@@ -269,7 +275,7 @@ final class StockRepository
             );
             $location = $locationUuid ?? $adoptedAt ?? $this->locations->defaultFor($context, $tenant);
 
-            if ($this->takeFromLevel($context, $tenant, $variantUuid, $location, $quantity) === 0) {
+            if ($this->levelStore->takeFromLevel($context, $tenant, $variantUuid, $location, $quantity) === 0) {
                 StockWriteScope::abort(false);
             }
 
@@ -416,11 +422,11 @@ SQL,
         ): ?int {
             $this->adopt($context, $tenant, $variantUuid);
 
-            if ($this->takeFromLevel($context, $tenant, $variantUuid, $from, $quantity) === 0) {
-                $held = $this->levelRow($context, $tenant, $variantUuid, $from, true);
+            if ($this->levelStore->takeFromLevel($context, $tenant, $variantUuid, $from, $quantity) === 0) {
+                $held = $this->levelStore->levelRow($context, $tenant, $variantUuid, $from, true);
                 StockWriteScope::abort($held === null ? 0 : (int) $held['quantity']);
             }
-            $this->addToLevel($context, $tenant, $variantUuid, $to, $quantity);
+            $this->levelStore->addToLevel($context, $tenant, $variantUuid, $to, $quantity);
 
             return null;
         });
@@ -466,7 +472,7 @@ SQL,
         ?string $locationUuid = null
     ): int {
         if ($locationUuid !== null) {
-            $level = $this->levelRow($context, $tenant, $variantUuid, $locationUuid, false);
+            $level = $this->levelStore->levelRow($context, $tenant, $variantUuid, $locationUuid, false);
 
             return $level === null ? 0 : (int) $level['quantity'];
         }
@@ -758,46 +764,18 @@ SQL,
      */
     public function levels(ApplicationContext $context, string $tenant, string $variantUuid): array
     {
-        return $this->levelsForVariants($context, $tenant, [$variantUuid])[$variantUuid];
+        return $this->levelStore->levels($context, $tenant, $variantUuid);
     }
 
     /**
-     * Batched {@see self::levels()}: one query for a page of variants. Every
-     * requested variant is a key; one without level rows (untracked, or not
-     * yet adopted) maps to an empty list. A level whose location row is
-     * missing is still listed (after the coded ones) rather than hidden.
+     * Batched {@see self::levels()}: see {@see StockLevelStore::levelsForVariants()}.
      *
      * @param list<string> $variantUuids
      * @return array<string,list<array{location_uuid: string, quantity: int}>>
      */
     public function levelsForVariants(ApplicationContext $context, string $tenant, array $variantUuids): array
     {
-        if ($variantUuids === []) {
-            return [];
-        }
-
-        $grouped = array_fill_keys($variantUuids, []);
-        $placeholders = implode(', ', array_fill(0, count($grouped), '?'));
-
-        $rows = db($context)->table('commerce_stock_levels')->executeRaw(
-            <<<SQL
-SELECT l.variant_uuid AS variant_uuid, l.location_uuid AS location_uuid, l.quantity AS quantity
-FROM commerce_stock_levels l
-LEFT JOIN commerce_stock_locations loc ON loc.tenant_uuid = l.tenant_uuid AND loc.uuid = l.location_uuid
-WHERE l.tenant_uuid = ? AND l.variant_uuid IN ({$placeholders})
-ORDER BY l.variant_uuid ASC, CASE WHEN loc.code IS NULL THEN 1 ELSE 0 END ASC, loc.code ASC, l.location_uuid ASC
-SQL,
-            [$tenant, ...array_map('strval', array_keys($grouped))]
-        );
-
-        foreach ($rows as $row) {
-            $grouped[(string) $row['variant_uuid']][] = [
-                'location_uuid' => (string) $row['location_uuid'],
-                'quantity' => (int) $row['quantity'],
-            ];
-        }
-
-        return $grouped;
+        return $this->levelStore->levelsForVariants($context, $tenant, $variantUuids);
     }
 
     private function now(ApplicationContext $context): string
@@ -875,7 +853,7 @@ SQL,
             }
 
             $this->adopt($context, $tenant, $variantUuid, $lockedDefault);
-            $this->addToLevel($context, $tenant, $variantUuid, $location, $quantity);
+            $this->levelStore->addToLevel($context, $tenant, $variantUuid, $location, $quantity);
 
             if ($this->addToTotal($context, $tenant, $variantUuid, $quantity, $checked) === 0) {
                 // The row vanished or lost tracking since it was read: undo the level.
@@ -907,143 +885,6 @@ SQL,
                 . "WHERE tenant_uuid = ? AND variant_uuid = ?{$trackedClause}",
             $bindings
         );
-    }
-
-    /** Guarded level claim; returns the affected row count (0 = location short or no row). */
-    private function takeFromLevel(
-        ApplicationContext $context,
-        string $tenant,
-        string $variantUuid,
-        string $locationUuid,
-        int $quantity
-    ): int {
-        return db($context)->table('commerce_stock_levels')->executeModification(
-            <<<'SQL'
-UPDATE commerce_stock_levels
-SET quantity = quantity - ?, updated_at = ?
-WHERE tenant_uuid = ? AND variant_uuid = ? AND location_uuid = ? AND quantity >= ?
-SQL,
-            [$quantity, $this->now($context), $tenant, $variantUuid, $locationUuid, $quantity]
-        );
-    }
-
-    /** Adds to the level, creating the row at `$quantity` when the location has none yet. */
-    private function addToLevel(
-        ApplicationContext $context,
-        string $tenant,
-        string $variantUuid,
-        string $locationUuid,
-        int $quantity
-    ): void {
-        $sql = <<<'SQL'
-UPDATE commerce_stock_levels
-SET quantity = quantity + ?, updated_at = ?
-WHERE tenant_uuid = ? AND variant_uuid = ? AND location_uuid = ?
-SQL;
-        $bindings = [$quantity, $this->now($context), $tenant, $variantUuid, $locationUuid];
-
-        if (db($context)->table('commerce_stock_levels')->executeModification($sql, $bindings) > 0) {
-            return;
-        }
-        if ($this->createLevel($context, $tenant, $variantUuid, $locationUuid, $quantity)) {
-            return;
-        }
-        // A concurrent writer created the row first; it now exists and is locked by us.
-        if (db($context)->table('commerce_stock_levels')->executeModification($sql, $bindings) === 0) {
-            throw new \LogicException('Stock level row is missing after it was created.');
-        }
-    }
-
-    /**
-     * Savepoint-guarded level insert (spec §7.0 duplicate handling). Returns
-     * false when a concurrent writer already holds the row, re-read with a
-     * locking read; rethrows a violation that is not that duplicate.
-     *
-     * Two scopes: the insert runs in an inner `run()`, so a duplicate is undone
-     * at the inner savepoint and caught inside the outer `run()`, where the
-     * re-read happens. Standalone, the outer `run()`'s framework transaction
-     * therefore commits normally instead of logging "Transaction failed", and
-     * the re-read runs inside it.
-     */
-    private function createLevel(
-        ApplicationContext $context,
-        string $tenant,
-        string $variantUuid,
-        string $locationUuid,
-        int $quantity
-    ): bool {
-        $now = $this->now($context);
-
-        return (bool) StockWriteScope::run($context, function () use (
-            $context,
-            $tenant,
-            $variantUuid,
-            $locationUuid,
-            $quantity,
-            $now
-        ): bool {
-            try {
-                StockWriteScope::run($context, function () use (
-                    $context,
-                    $tenant,
-                    $variantUuid,
-                    $locationUuid,
-                    $quantity,
-                    $now
-                ): void {
-                    db($context)->table('commerce_stock_levels')->insert([
-                        'uuid' => Utils::generateNanoID(),
-                        'tenant_uuid' => $tenant,
-                        'variant_uuid' => $variantUuid,
-                        'location_uuid' => $locationUuid,
-                        'quantity' => $quantity,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ]);
-                });
-
-                return true;
-            } catch (ConstraintViolationException $violation) {
-                // Parent class on purpose: SQLite reports a duplicate as the bare
-                // constraint code (see DraftAttemptRepository). The inner savepoint is
-                // already rolled back.
-                if ($this->levelRow($context, $tenant, $variantUuid, $locationUuid, true) === null) {
-                    throw $violation;
-                }
-
-                return false;
-            }
-        });
-    }
-
-    /**
-     * @return array<string,mixed>|null
-     */
-    private function levelRow(
-        ApplicationContext $context,
-        string $tenant,
-        string $variantUuid,
-        string $locationUuid,
-        bool $forUpdate
-    ): ?array {
-        $lock = $forUpdate ? $this->lockClause($context) : '';
-
-        return db($context)->table('commerce_stock_levels')->executeRawFirst(
-            'SELECT quantity FROM commerce_stock_levels '
-                . "WHERE tenant_uuid = ? AND variant_uuid = ? AND location_uuid = ?{$lock}",
-            [$tenant, $variantUuid, $locationUuid]
-        );
-    }
-
-    private function hasLevels(ApplicationContext $context, string $tenant, string $variantUuid, bool $forUpdate): bool
-    {
-        $lock = $forUpdate ? $this->lockClause($context) : '';
-
-        return db($context)->table('commerce_stock_levels')->executeRawFirst(
-            'SELECT location_uuid FROM commerce_stock_levels '
-                . "WHERE tenant_uuid = ? AND variant_uuid = ? LIMIT 1{$lock}",
-            [$tenant, $variantUuid]
-        ) !== null;
     }
 
     /**
@@ -1105,7 +946,7 @@ SQL;
         ?string $lockedDefault = null,
         ?string $plainDefault = null
     ): ?string {
-        if ($this->hasLevels($context, $tenant, $variantUuid, false)) {
+        if ($this->levelStore->hasLevels($context, $tenant, $variantUuid, false)) {
             return null;
         }
 
@@ -1118,7 +959,7 @@ SQL;
             return null;
         }
 
-        if ($this->hasLevels($context, $tenant, $variantUuid, true)) {
+        if ($this->levelStore->hasLevels($context, $tenant, $variantUuid, true)) {
             if ($plainDefault !== null) {
                 // R7: another adopter levelled the variant after this transaction's plain
                 // check (step 1) said it had none, so it committed inside this caller's
@@ -1143,7 +984,7 @@ SQL;
                 'Stock adoption: the default location changed after the caller read it.'
             );
         }
-        $this->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
+        $this->levelStore->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
 
         return $default;
     }

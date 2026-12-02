@@ -46,6 +46,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
+use Glueful\Extensions\Commerce\Inventory\StockLevelStore;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
@@ -259,6 +260,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
                 StockMovementRepository::class,
                 StockLocationResolver::class,
                 StockLocationService::class,
+                StockLevelStore::class,
                 StockRepository::class,
                 InventoryService::class,
                 AdminStockController::class,
@@ -282,6 +284,13 @@ final class ServiceProviderWiringTest extends CommerceTestCase
         self::assertSame(200, $index->getStatusCode());
         self::assertSame(['MAIN', 'WH1'], array_column($this->json($index)['data'], 'code'));
 
+        // D1: the repository writes its level rows through the shared StockLevelStore.
+        self::assertSame(
+            $container->get(StockLevelStore::class),
+            (new \ReflectionProperty(StockRepository::class, 'levelStore'))
+                ->getValue($container->get(StockRepository::class)),
+            'StockRepository is wired with the shared StockLevelStore'
+        );
         $container->get(StockRepository::class)->ensureRow($this->context, '', 'varwiring001', true);
         $adjusted = $container->get(AdminStockController::class)->adjust(
             new StockAdjustmentData(delta: 5, location_uuid: (string) $location['uuid']),
@@ -376,6 +385,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             AdminDiscountController::class,
             AdminOrderController::class,
             // Stock locations (1.15.0).
+            StockLevelStore::class,
             StockLocationRepository::class,
             StockTransferRepository::class,
             StockMovementRepository::class,
