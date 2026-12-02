@@ -101,6 +101,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Mail\CommerceMailer;
 use Glueful\Extensions\Commerce\Mail\NotificationCommerceMailer;
 use Glueful\Extensions\Commerce\Mail\OrderMailListener;
@@ -324,6 +325,10 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             StockLocationRepository::class => [
                 'class' => StockLocationRepository::class,
+                'shared' => true,
+            ],
+            StockTransferRepository::class => [
+                'class' => StockTransferRepository::class,
                 'shared' => true,
             ],
             StockLocationResolver::class => [
@@ -1165,7 +1170,9 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(SellerRepository::class),
             $container->get(SellerWebhookOutboxPublisher::class),
             $container->get(MarketplaceMode::class),
-            $container->get(StockLocationResolver::class)
+            $container->get(StockLocationResolver::class),
+            $container->get(StockTransferRepository::class),
+            $container->get(StockLocationRepository::class)
         );
     }
 

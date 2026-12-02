@@ -1,0 +1,603 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
+
+use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Connection;
+use Glueful\Events\EventDispatcher;
+use Glueful\Events\EventService;
+use Glueful\Events\ListenerProvider;
+use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
+use Glueful\Extensions\Commerce\Events\StockTransferred;
+use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferConflictException;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
+use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
+use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
+use Glueful\Http\Exceptions\Client\NotFoundException;
+use Glueful\Validation\ValidationException;
+use Psr\Container\ContainerInterface;
+
+/**
+ * Idempotent stock transfers (stock locations spec §6.3, §7.0, §7.6): level-only moves
+ * recorded in the `commerce_stock_transfers` ledger so a retry never moves stock twice.
+ */
+final class StockTransferTest extends CommerceTestCase
+{
+    private const A = 'trfvariantA01';
+    private const B = 'trfvariantB01';
+
+    private StockLocationResolver $resolver;
+    private StockLocationService $locations;
+    private StockRepository $stock;
+    private InventoryService $inventory;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $repository = new StockLocationRepository();
+        $this->resolver = new StockLocationResolver($repository);
+        $this->locations = new StockLocationService($repository, $this->resolver, new SentinelTenantResolver());
+        $this->stock = new StockRepository(new StorefrontCatalogChangeDispatcher(), $this->resolver);
+        $this->inventory = new InventoryService(
+            $this->stock,
+            new SentinelTenantResolver(),
+            locations: $this->resolver,
+            transfers: new StockTransferRepository(),
+        );
+    }
+
+    public function testTransferMovesBetweenLocationsAndKeepsTotal(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        $result = $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 4]],
+            'key-move-1',
+            'REF-1'
+        );
+
+        self::assertFalse($result['replayed']);
+        self::assertSame($main, $result['transfer']['from_location_uuid']);
+        self::assertSame($wh1, $result['transfer']['to_location_uuid']);
+        self::assertSame('REF-1', $result['transfer']['reference']);
+        self::assertSame(6, $this->stock->quantity($this->context, '', self::A, $main));
+        self::assertSame(4, $this->stock->quantity($this->context, '', self::A, $wh1));
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::A));
+
+        $uuid = (string) $result['transfer']['uuid'];
+        $movements = $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)
+            ->orderBy('delta')
+            ->get();
+        self::assertCount(2, $movements);
+        self::assertSame(['transfer_out', -4, $main], [
+            $movements[0]['reason'], (int) $movements[0]['delta'], $movements[0]['location_uuid'],
+        ]);
+        self::assertSame(['transfer_in', 4, $wh1], [
+            $movements[1]['reason'], (int) $movements[1]['delta'], $movements[1]['location_uuid'],
+        ]);
+    }
+
+    public function testShortLineFailsWholeTransferAndWritesNoLedger(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $this->seedTracked(self::B, 2);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [
+                ['variant_uuid' => self::A, 'quantity' => 3],
+                ['variant_uuid' => self::B, 'quantity' => 5],
+            ], 'key-short');
+            self::fail('Expected a shortage.');
+        } catch (StockTransferShortageException $e) {
+            self::assertInstanceOf(ValidationException::class, $e);
+            self::assertTrue($e->hasError('lines'));
+            self::assertSame(
+                [['variant_uuid' => self::B, 'requested' => 5, 'available' => 2]],
+                $e->shortages
+            );
+        }
+
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::A, $main));
+        self::assertSame(0, $this->stock->quantity($this->context, '', self::A, $wh1));
+        self::assertSame(0, $this->connection->table('commerce_stock_movements')
+            ->whereIn('reason', ['transfer_out', 'transfer_in'])->count());
+    }
+
+    public function testShortLineReportsAdoptionAwareAvailableForLegacyVariantAtDefault(): void
+    {
+        // A pre-release row: total 7, no level rows. Default holds all of it.
+        $this->insertRawStock(self::A, 7);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer(
+                $this->context,
+                $main,
+                $wh1,
+                [['variant_uuid' => self::A, 'quantity' => 9]],
+                'key-legacy-short'
+            );
+            self::fail('Expected a shortage.');
+        } catch (StockTransferShortageException $e) {
+            self::assertSame(
+                [['variant_uuid' => self::A, 'requested' => 9, 'available' => 7]],
+                $e->shortages
+            );
+        }
+
+        // From a non-default source an unadopted variant has nothing.
+        try {
+            $this->inventory->transfer(
+                $this->context,
+                $wh1,
+                $main,
+                [['variant_uuid' => self::A, 'quantity' => 1]],
+                'key-legacy-short-2'
+            );
+            self::fail('Expected a shortage.');
+        } catch (StockTransferShortageException $e) {
+            self::assertSame(
+                [['variant_uuid' => self::A, 'requested' => 1, 'available' => 0]],
+                $e->shortages
+            );
+        }
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testReplayWithSameKeyMovesNothing(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $lines = [['variant_uuid' => self::A, 'quantity' => 4]];
+
+        $first = $this->inventory->transfer($this->context, $main, $wh1, $lines, 'key-replay');
+        $second = $this->inventory->transfer($this->context, $main, $wh1, $lines, 'key-replay');
+
+        self::assertFalse($first['replayed']);
+        self::assertTrue($second['replayed']);
+        self::assertSame($first['transfer']['uuid'], $second['transfer']['uuid']);
+        self::assertSame(6, $this->stock->quantity($this->context, '', self::A, $main));
+        self::assertSame(4, $this->stock->quantity($this->context, '', self::A, $wh1));
+        self::assertSame(2, $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $first['transfer']['uuid'])->count());
+    }
+
+    public function testSameKeyDifferentBodyIsConflict(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 4]], 'key-c');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 5]], 'key-c');
+            self::fail('Expected a conflict.');
+        } catch (StockTransferConflictException) {
+            // expected
+        }
+        self::assertSame(6, $this->stock->quantity($this->context, '', self::A, $main));
+    }
+
+    public function testDuplicateVariantLinesAreMergedAndOrderInsensitive(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $this->seedTracked(self::B, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        $first = $this->inventory->transfer($this->context, $main, $wh1, [
+            ['variant_uuid' => self::A, 'quantity' => 2],
+            ['variant_uuid' => self::B, 'quantity' => 1],
+            ['variant_uuid' => self::A, 'quantity' => 3],
+        ], 'key-merge');
+
+        self::assertSame(5, $this->stock->quantity($this->context, '', self::A, $wh1));
+        self::assertSame(
+            [['variant_uuid' => self::A, 'quantity' => 5], ['variant_uuid' => self::B, 'quantity' => 1]],
+            $first['transfer']['lines']
+        );
+
+        $second = $this->inventory->transfer($this->context, $main, $wh1, [
+            ['variant_uuid' => self::B, 'quantity' => 1],
+            ['variant_uuid' => self::A, 'quantity' => 3],
+            ['variant_uuid' => self::A, 'quantity' => 2],
+        ], 'key-merge');
+
+        self::assertTrue($second['replayed']);
+        self::assertSame(5, $this->stock->quantity($this->context, '', self::A, $wh1));
+    }
+
+    public function testNegativeDuplicateIsRejectedNotNetted(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [
+                ['variant_uuid' => self::A, 'quantity' => 5],
+                ['variant_uuid' => self::A, 'quantity' => -2],
+            ], 'key-neg');
+            self::fail('Expected a validation error.');
+        } catch (ValidationException $e) {
+            self::assertSame(422, $e->getStatusCode());
+            self::assertTrue($e->hasError('lines'));
+        }
+
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::A, $main));
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    /** @return iterable<string, array{mixed}> */
+    public static function badLines(): iterable
+    {
+        yield 'empty' => [[]];
+        yield 'zero quantity' => [[['variant_uuid' => self::A, 'quantity' => 0]]];
+        yield 'string quantity' => [[['variant_uuid' => self::A, 'quantity' => '3']]];
+        yield 'missing variant' => [[['quantity' => 3]]];
+        yield 'empty variant' => [[['variant_uuid' => '', 'quantity' => 3]]];
+        yield 'not a list' => [['x' => ['variant_uuid' => self::A, 'quantity' => 3]]];
+        yield 'line not array' => [['nope']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('badLines')]
+    public function testMalformedLinesAreRejected(array $lines): void
+    {
+        $this->seedTracked(self::A, 10);
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $this->main(), $wh1, $lines, 'key-bad');
+            self::fail('Expected a validation error.');
+        } catch (ValidationException $e) {
+            self::assertTrue($e->hasError('lines'));
+        }
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testRejectsSameLocationAndUntrackedVariant(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $this->stock->ensureRow($this->context, '', self::B, false);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $main, [['variant_uuid' => self::A, 'quantity' => 1]], 'k1');
+            self::fail('Expected a validation error.');
+        } catch (ValidationException $e) {
+            self::assertTrue($e->hasError('to'));
+        }
+
+        foreach ([self::B, 'trfnostock01'] as $i => $variant) {
+            try {
+                $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => $variant, 'quantity' => 1]], 'k2' . $i);
+                self::fail('Expected a validation error.');
+            } catch (ValidationException $e) {
+                self::assertTrue($e->hasError('lines'));
+            }
+        }
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testUnknownSourceOrDestinationIsNotFound(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $lines = [['variant_uuid' => self::A, 'quantity' => 1]];
+
+        foreach ([['nosuchlocat1', $wh1], [$main, 'nosuchlocat1']] as $i => [$from, $to]) {
+            try {
+                $this->inventory->transfer($this->context, $from, $to, $lines, 'key-nf' . $i);
+                self::fail('Expected NotFoundException.');
+            } catch (NotFoundException) {
+                // expected
+            }
+        }
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testArchivedSourceCanBeDrainedButArchivedDestinationRefused(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 4]], 'k-fill');
+        $this->archive($wh1);
+
+        $drain = $this->inventory->transfer(
+            $this->context,
+            $wh1,
+            $main,
+            [['variant_uuid' => self::A, 'quantity' => 4]],
+            'k-drain'
+        );
+        self::assertFalse($drain['replayed']);
+        self::assertSame(0, $this->stock->quantity($this->context, '', self::A, $wh1));
+        self::assertSame(10, $this->stock->quantity($this->context, '', self::A, $main));
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 1]], 'k-into');
+            self::fail('Expected a validation error.');
+        } catch (ValidationException $e) {
+            self::assertTrue($e->hasError('to'));
+        }
+        self::assertSame(2, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testStockTransferredDispatchedAfterCommitOnly(): void
+    {
+        $captured = $this->bindEventCapture();
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 99]], 'k-ev-fail');
+            self::fail('Expected a shortage.');
+        } catch (ValidationException) {
+            // expected
+        }
+        self::assertCount(0, $captured->events);
+
+        $result = $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 2]],
+            'k-ev-ok',
+            'REF-EV'
+        );
+        self::assertCount(1, $captured->events);
+        $payload = $captured->events[0]->payload;
+        self::assertSame(
+            ['transfer_uuid', 'tenant_uuid', 'from', 'to', 'lines', 'reference'],
+            array_keys($payload)
+        );
+        self::assertSame($result['transfer']['uuid'], $payload['transfer_uuid']);
+        self::assertSame('', $payload['tenant_uuid']);
+        self::assertSame($main, $payload['from']);
+        self::assertSame($wh1, $payload['to']);
+        self::assertSame([['variant_uuid' => self::A, 'quantity' => 2]], $payload['lines']);
+        self::assertSame('REF-EV', $payload['reference']);
+
+        $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 2]],
+            'k-ev-ok',
+            'REF-EV'
+        );
+        self::assertCount(1, $captured->events, 'a replay dispatches nothing');
+    }
+
+    public function testTransferDoesNotFireStorefrontStockChanged(): void
+    {
+        $this->seedTracked(self::A, 10);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        $listeners = new ListenerProvider();
+        $changed = new class {
+            public int $count = 0;
+        };
+        $listeners->addListener(
+            StorefrontCatalogChanged::class,
+            static function (StorefrontCatalogChanged $event) use ($changed): void {
+                if ($event->reason === StorefrontCatalogChanged::REASON_STOCK_CHANGED) {
+                    $changed->count++;
+                }
+            }
+        );
+        $this->bind(EventService::class, new EventService(new EventDispatcher($listeners), $listeners));
+
+        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 2]], 'k-sc');
+
+        self::assertSame(0, $changed->count);
+    }
+
+    public function testPostgresLaneRunsLockingReReadAndTransfer(): void
+    {
+        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+            self::markTestSkipped('Requires the PostgreSQL test lane.');
+        }
+
+        $connection = new Connection([
+            'engine' => 'pgsql',
+            'pgsql' => [
+                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
+                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
+                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
+                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
+                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
+                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
+            ],
+            'pooling' => ['enabled' => false],
+        ]);
+        $schema = $connection->getSchemaBuilder();
+        foreach (static::MIGRATIONS as $migration) {
+            (new $migration())->up($schema);
+        }
+        $context = $this->pgsqlContext($connection);
+        $tenant = 'trfpgtenant1';
+        $this->purgePgsql($connection, $tenant);
+
+        try {
+            $repository = new StockLocationRepository();
+            $resolver = new StockLocationResolver($repository);
+            $tenants = new class ($tenant) implements CurrentTenantResolver {
+                public function __construct(private string $tenant)
+                {
+                }
+
+                public function tenantUuid(ApplicationContext $context): string
+                {
+                    return $this->tenant;
+                }
+            };
+            $service = new StockLocationService($repository, $resolver, $tenants);
+            $stock = new StockRepository(null, $resolver);
+            $transfers = new StockTransferRepository();
+            $inventory = new InventoryService($stock, $tenants, locations: $resolver, transfers: $transfers);
+
+            $stock->ensureRow($context, $tenant, 'trfpgvar0001', true);
+            $stock->increment($context, $tenant, 'trfpgvar0001', 8);
+            $main = $resolver->defaultFor($context, $tenant);
+            $wh1 = (string) $service->create($context, ['name' => 'WH1', 'code' => 'WH1'])['uuid'];
+            $lines = [['variant_uuid' => 'trfpgvar0001', 'quantity' => 3]];
+
+            $first = $inventory->transfer($context, $main, $wh1, $lines, 'pg-key-1');
+            $second = $inventory->transfer($context, $main, $wh1, $lines, 'pg-key-1');
+            self::assertTrue($second['replayed']);
+            self::assertSame($first['transfer']['uuid'], $second['transfer']['uuid']);
+            self::assertSame(5, $stock->quantity($context, $tenant, 'trfpgvar0001', $main));
+            self::assertSame(3, $stock->quantity($context, $tenant, 'trfpgvar0001', $wh1));
+
+            // The race path cannot be provoked single-process (the unlocked fast path always
+            // finds a committed winner), so run its locking re-read SQL (`FOR UPDATE`)
+            // directly inside an open transaction, as the duplicate-key catch does.
+            $locked = new \ReflectionMethod($transfers, 'findByKey');
+            $connection->getTransactionManager()->begin();
+            try {
+                $winner = $locked->invoke($transfers, $context, $tenant, 'pg-key-1', true);
+                $connection->getTransactionManager()->commit();
+            } catch (\Throwable $e) {
+                $connection->getTransactionManager()->rollback();
+                throw $e;
+            }
+            self::assertSame($first['transfer']['uuid'], $winner['uuid'] ?? null);
+
+            try {
+                $inventory->transfer($context, $main, $wh1, [['variant_uuid' => 'trfpgvar0001', 'quantity' => 1]], 'pg-key-1');
+                self::fail('Expected a conflict.');
+            } catch (StockTransferConflictException) {
+                // expected
+            }
+        } finally {
+            $this->purgePgsql($connection, $tenant);
+        }
+    }
+
+    // --- fixtures ---------------------------------------------------------
+
+    private function seedTracked(string $variant, int $quantity): void
+    {
+        $this->stock->ensureRow($this->context, '', $variant, true);
+        $this->stock->increment($this->context, '', $variant, $quantity);
+    }
+
+    private function main(): string
+    {
+        return $this->resolver->defaultFor($this->context, '');
+    }
+
+    private function createLocation(string $code): string
+    {
+        return (string) $this->locations->create($this->context, ['name' => $code, 'code' => $code])['uuid'];
+    }
+
+    private function archive(string $uuid): void
+    {
+        $this->connection->table('commerce_stock_locations')
+            ->where('uuid', '=', $uuid)
+            ->update(['status' => 'archived']);
+    }
+
+    /** A stock row as written before levels existed. */
+    private function insertRawStock(string $variantUuid, int $quantity): void
+    {
+        $this->connection->table('commerce_stock')->insert([
+            'uuid' => 'raw' . substr($variantUuid, -9),
+            'tenant_uuid' => '',
+            'variant_uuid' => $variantUuid,
+            'quantity' => $quantity,
+            'tracked' => true,
+        ]);
+    }
+
+    /** @return object{events: list<StockTransferred>} */
+    private function bindEventCapture(): object
+    {
+        $capture = new class {
+            /** @var list<StockTransferred> */
+            public array $events = [];
+        };
+        $listeners = new ListenerProvider();
+        $eventService = new EventService(new EventDispatcher($listeners), $listeners);
+        $eventService->addListener(StockTransferred::class, function (StockTransferred $e) use ($capture): void {
+            $capture->events[] = $e;
+        });
+        $this->bind(EventService::class, $eventService);
+
+        return $capture;
+    }
+
+    private function pgsqlContext(Connection $connection): ApplicationContext
+    {
+        $container = new class ($connection) implements ContainerInterface {
+            public function __construct(private Connection $connection)
+            {
+            }
+
+            public function get(string $id): mixed
+            {
+                if ($id === 'database' || $id === Connection::class) {
+                    return $this->connection;
+                }
+
+                throw new \RuntimeException("Unknown service: {$id}");
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === 'database' || $id === Connection::class;
+            }
+        };
+
+        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
+        $context->setContainer($container);
+        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../config/commerce.php');
+
+        return $context;
+    }
+
+    private function purgePgsql(Connection $connection, string $tenant): void
+    {
+        foreach (
+            [
+                'commerce_stock_transfers',
+                'commerce_stock_movements',
+                'commerce_stock_levels',
+                'commerce_stock',
+                'commerce_stock_locations',
+            ] as $table
+        ) {
+            $connection->table($table)->where('tenant_uuid', '=', $tenant)->delete();
+        }
+    }
+}

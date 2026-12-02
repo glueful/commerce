@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
 use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Events\StockTransferred;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Marketplace\SellerRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerWebhookOutboxPublisher;
+use Glueful\Helpers\Utils;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
@@ -36,6 +39,11 @@ use Glueful\Validation\ValidationException;
  * `$locations` (stock locations spec §7.4): the SAME convention, resolving the
  * location {@see self::adjustAt()} writes at (null = the tenant default; an
  * unknown location is a 404, an archived one a 422 on `location_uuid`).
+ *
+ * `$transfers`/`$locationRepository` (spec §7.6): the SAME convention, backing
+ * {@see self::transfer()} -- the idempotency ledger and the source-location
+ * lookup (an archived source may be drained, so it cannot go through
+ * {@see StockLocationResolver::resolveActive()}).
  */
 final class InventoryService
 {
@@ -48,12 +56,16 @@ final class InventoryService
         private ?SellerWebhookOutboxPublisher $webhooks = null,
         private ?MarketplaceMode $marketplaceMode = null,
         private ?StockLocationResolver $locations = null,
+        private ?StockTransferRepository $transfers = null,
+        private ?StockLocationRepository $locationRepository = null,
     ) {
         $this->variants ??= new VariantRepository();
         $this->products ??= new ProductRepository();
         $this->sellers ??= new SellerRepository();
         $this->marketplaceMode ??= new MarketplaceMode();
-        $this->locations ??= new StockLocationResolver(new StockLocationRepository());
+        $this->locationRepository ??= new StockLocationRepository();
+        $this->locations ??= new StockLocationResolver($this->locationRepository);
+        $this->transfers ??= new StockTransferRepository();
     }
 
     /**
@@ -179,6 +191,208 @@ final class InventoryService
                 'location_uuid' => $location,
             ];
         });
+    }
+
+    /**
+     * Idempotent level-only transfer between two locations (spec §6.3, §7.6).
+     * The per-variant total never changes. A retry with the same key and body
+     * replays the stored transfer and moves nothing; the same key with a
+     * different body is a {@see StockTransferConflictException}.
+     *
+     * The whole operation is one outermost transaction: the ledger row, the
+     * level moves and the movements commit or roll back together, so any
+     * validation failure or shortage leaves no ledger row behind.
+     *
+     * @param list<array{variant_uuid: mixed, quantity: mixed}>|array<mixed> $lines
+     * @return array{transfer: array<string,mixed>, replayed: bool}
+     * @throws ValidationException 422 on `lines` / `to`
+     * @throws StockTransferShortageException 422 on `lines` with per-line shortages
+     * @throws StockTransferConflictException the key is bound to a different request
+     * @throws NotFoundException unknown or foreign location
+     */
+    public function transfer(
+        ApplicationContext $context,
+        string $from,
+        string $to,
+        array $lines,
+        string $idempotencyKey,
+        ?string $reference = null,
+    ): array {
+        $normalized = $this->normalizeTransferLines($lines);
+        if ($from === $to) {
+            throw ValidationException::forField('to', 'Source and destination must be different locations.');
+        }
+
+        $tenant = $this->tenants->tenantUuid($context);
+        $hash = hash('sha256', json_encode(
+            ['from' => $from, 'to' => $to, 'lines' => $normalized],
+            JSON_THROW_ON_ERROR
+        ));
+
+        /** @var array{transfer: array<string,mixed>, replayed: bool} */
+        return db($context)->transaction(function () use (
+            $context,
+            $tenant,
+            $from,
+            $to,
+            $normalized,
+            $idempotencyKey,
+            $reference,
+            $hash
+        ): array {
+            $claim = $this->transfers->claimOrReplay($context, $tenant, $idempotencyKey, $hash, [
+                'uuid' => Utils::generateNanoID(),
+                'from_location_uuid' => $from,
+                'to_location_uuid' => $to,
+                'lines' => $normalized,
+                'reference' => $reference,
+            ]);
+            if ($claim['state'] === 'mismatch') {
+                throw new StockTransferConflictException(
+                    'This idempotency key was already used for a different transfer.'
+                );
+            }
+            if ($claim['state'] === 'replay') {
+                return ['transfer' => $claim['transfer'], 'replayed' => true];
+            }
+
+            // An archived source is allowed (spec §6.1: drained by transfer-out).
+            $source = $this->locationRepository->find($context, $tenant, $from);
+            if ($source === null) {
+                throw new NotFoundException('Stock location not found.');
+            }
+            $this->locations->resolveActive($context, $tenant, $to, 'to');
+
+            foreach ($normalized as $line) {
+                if ($this->stock->trackedState($context, $tenant, $line['variant_uuid']) !== true) {
+                    throw ValidationException::forField(
+                        'lines',
+                        'Variant ' . $line['variant_uuid'] . ' does not track stock.'
+                    );
+                }
+            }
+
+            $shortages = [];
+            foreach ($normalized as $line) {
+                $moved = $this->stock->moveLevel(
+                    $context,
+                    $tenant,
+                    $line['variant_uuid'],
+                    $line['quantity'],
+                    $from,
+                    $to
+                );
+                if (!$moved) {
+                    $shortages[] = [
+                        'variant_uuid' => $line['variant_uuid'],
+                        'requested' => $line['quantity'],
+                        'available' => $this->availableAt($context, $tenant, $line['variant_uuid'], $from),
+                    ];
+                }
+            }
+            if ($shortages !== []) {
+                throw new StockTransferShortageException($shortages);
+            }
+
+            $transferUuid = (string) $claim['transfer']['uuid'];
+            foreach ($normalized as $line) {
+                $this->stock->recordMovement(
+                    $context,
+                    $tenant,
+                    $line['variant_uuid'],
+                    -$line['quantity'],
+                    'transfer_out',
+                    $transferUuid,
+                    $from
+                );
+                $this->stock->recordMovement(
+                    $context,
+                    $tenant,
+                    $line['variant_uuid'],
+                    $line['quantity'],
+                    'transfer_in',
+                    $transferUuid,
+                    $to
+                );
+            }
+
+            // Registered after the last possible throw: a savepoint rollback cannot
+            // un-register a callback the manager already holds.
+            $payload = [
+                'transfer_uuid' => $transferUuid,
+                'tenant_uuid' => $tenant,
+                'from' => $from,
+                'to' => $to,
+                'lines' => $normalized,
+                'reference' => $reference,
+            ];
+            db($context)->afterCommit(function () use ($context, $payload): void {
+                $container = container($context);
+                if ($container->has(EventService::class)) {
+                    $container->get(EventService::class)->dispatch(new StockTransferred($payload));
+                }
+            });
+
+            return ['transfer' => $claim['transfer'], 'replayed' => false];
+        });
+    }
+
+    /**
+     * Validates the RAW lines first (so `[{A,5},{A,-2}]` is rejected rather than
+     * netted to a move of 3), then sums duplicate variants and sorts by variant
+     * uuid: a deterministic lock order and an order-insensitive request hash.
+     *
+     * @param array<mixed> $lines
+     * @return list<array{variant_uuid: string, quantity: int}>
+     */
+    private function normalizeTransferLines(array $lines): array
+    {
+        if ($lines === [] || !array_is_list($lines)) {
+            throw ValidationException::forField('lines', 'At least one line is required.');
+        }
+
+        $merged = [];
+        foreach ($lines as $line) {
+            $variant = is_array($line) ? ($line['variant_uuid'] ?? null) : null;
+            $quantity = is_array($line) ? ($line['quantity'] ?? null) : null;
+            if (!is_string($variant) || $variant === '' || !is_int($quantity) || $quantity <= 0) {
+                throw ValidationException::forField(
+                    'lines',
+                    'Each line needs a variant_uuid and a whole quantity greater than zero.'
+                );
+            }
+            $merged[$variant] = ($merged[$variant] ?? 0) + $quantity;
+        }
+
+        ksort($merged, SORT_STRING);
+        $normalized = [];
+        foreach ($merged as $variant => $quantity) {
+            $normalized[] = ['variant_uuid' => (string) $variant, 'quantity' => $quantity];
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * What a source location can actually give up, for a short line. A failed
+     * `moveLevel` undoes its own lazy adoption, so an unadopted legacy variant
+     * has no level rows: the default location then holds the whole total and any
+     * other location holds nothing. Otherwise it is the level itself (transfers
+     * are level-only, so no `min` against the total).
+     */
+    private function availableAt(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        string $location
+    ): int {
+        if ($this->stock->levels($context, $tenant, $variantUuid) === []) {
+            return $location === $this->locations->defaultFor($context, $tenant)
+                ? $this->stock->quantity($context, $tenant, $variantUuid)
+                : 0;
+        }
+
+        return $this->stock->quantity($context, $tenant, $variantUuid, $location);
     }
 
     /**
