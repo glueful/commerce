@@ -867,6 +867,96 @@ final class StockLocationRaceTest extends CommerceTestCase
     }
 
     /**
+     * C7, the reverse interleaving: the default change is in flight FIRST. The
+     * child runs makeDefault(WH1) and holds it (MAIN and WH1 locked, not
+     * committed); the parent's write then adopts the legacy variant, so it reads
+     * the default with the shared lock, waits for the child, and only goes on
+     * once the change committed. Adoption lands at the NEW default WH1: exactly
+     * one level row holds the opening balance, SUM(levels) == total, and no
+     * second default (nor a stray MAIN) is created.
+     * - PostgreSQL (measured): the shared read re-checks MAIN after the wait,
+     *   no longer finds it the default and returns nothing; lazy creation then
+     *   fails on the unique index (MAIN's code already exists) and the shared
+     *   re-read returns WH1.
+     * - MySQL 5.7 / 8.0 (measured): the shared read returns WH1 after the wait.
+     *
+     * @dataProvider adoptingWritesBehindADefaultChange
+     */
+    public function testAdoptionBehindAnInFlightDefaultChangeLandsAtTheNewDefault(string $write): void
+    {
+        ServerLane::requireDriver();
+
+        $tenant = 'slrcreverse1';
+        $this->bootLane($tenant);
+
+        try {
+            $this->seedLegacyStock($tenant, self::A, 6);
+            $main = $this->main($tenant);
+            $wh1 = $this->createLocation('WH1');
+            $wh2 = $this->createLocation('WH2');
+            self::assertSame([], $this->levelsOf($tenant, self::A), 'legacy stock: not adopted yet');
+
+            $handle = $this->launch('change_default', [
+                'tenant' => $tenant,
+                'location' => $wh1,
+                'sleepMs' => self::HOLD_MS,
+            ]);
+            usleep(self::HEAD_START_US);
+
+            $this->recordStatements();
+            $parentStart = microtime(true);
+            $result = match ($write) {
+                'increment' => $this->stock->increment($this->serverContext, $tenant, self::A, 1),
+                'decrement' => $this->stock->decrement($this->serverContext, $tenant, self::A, 1),
+                'receipt at WH2' => $this->stock->increment($this->serverContext, $tenant, self::A, 1, $wh2),
+            };
+            $parentEnd = microtime(true);
+            $statements = $this->recordedStatements();
+
+            $child = $this->collect($handle);
+            self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
+            $this->assertParentWaitedOnChild($child, $parentStart, $parentEnd);
+            self::assertSame($wh1, $this->main($tenant), 'the default moved to WH1');
+
+            $levels = $this->levelsOf($tenant, self::A);
+            $expected = match ($write) {
+                'increment' => [$wh1 => 7],
+                'decrement' => [$wh1 => 5],
+                'receipt at WH2' => [$wh1 => 6, $wh2 => 1],
+            };
+            ksort($expected);
+            self::assertSame($expected, $levels, 'the opening balance was adopted once, at the new default');
+            self::assertArrayNotHasKey($main, $levels, 'nothing at MAIN, the default being replaced');
+            $this->assertLevelsSumToTotal($tenant, self::A);
+            if ($write === 'decrement') {
+                self::assertTrue($result, 'the sale was made from the adopted balance');
+            }
+            self::assertSame(1, $this->defaultRowCount($tenant));
+            self::assertSame(3, $this->locationRowCount($tenant), 'no second default or stray MAIN was created');
+
+            $lazyInserts = $this->matching($statements, self::LOCATION_INSERT);
+            if (ServerLane::driver() === 'pgsql') {
+                self::assertCount(1, $lazyInserts, 'PostgreSQL: the shared read found no default; lazy creation ran');
+            } else {
+                self::assertSame([], $lazyInserts, 'MySQL: the shared read returned WH1 after the wait');
+            }
+        } finally {
+            $this->stopRecordingStatements();
+            $this->tearDownLane($tenant);
+        }
+    }
+
+    /** @return array<string,array{string}> */
+    public static function adoptingWritesBehindADefaultChange(): array
+    {
+        return [
+            'null-location increment' => ['increment'],
+            'null-location sale' => ['decrement'],
+            'receipt at an explicit location' => ['receipt at WH2'],
+        ];
+    }
+
+    /**
      * A9, receipt first: the child receives stock at WH1 and holds; WH1 is
      * share-locked until it commits. The parent's archive takes WH1 `FOR UPDATE`
      * before its "holds no stock" check, so it waits for the receipt, then sees
