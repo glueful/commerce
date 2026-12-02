@@ -46,14 +46,15 @@ final class AdminRouteCatalogTest extends TestCase
         }
     }
 
-    public function testEntryCountIs119(): void
+    public function testEntryCountIs129(): void
     {
         // 98 (1.3.x, spec §3) + 6 Task A6 per-product read endpoints (spec §3, 1.5.0)
         // + 1 (1.6.0 per-product order activity) + 10 draft order endpoints
         // (admin-order-creation cycle 2: 9 from Task 9, `orders.drafts.finalize` from Task 10)
         // + 3 payment-link endpoints (payment-links Task 8, design spec §2.2)
-        // + 1 draft-artifact deletion endpoint (cleanup-train Task 5).
-        self::assertCount(119, AdminRouteCatalog::entries());
+        // + 1 draft-artifact deletion endpoint (cleanup-train Task 5)
+        // + 10 stock location / transfer / movement endpoints (stock locations Task 8, spec §8).
+        self::assertCount(129, AdminRouteCatalog::entries());
     }
 
     /**

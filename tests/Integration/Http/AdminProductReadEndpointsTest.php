@@ -23,6 +23,10 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminMediaController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminProductController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\DTOs\SetProductAttributesData;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockIntegrityException;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
@@ -650,7 +654,8 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
         self::assertSame(200, $response->getStatusCode());
         self::assertCount(1, $body['data']['items']);
         $item = $body['data']['items'][0];
-        self::assertEqualsCanonicalizing(['variant_uuid', 'tracked', 'quantity'], array_keys($item));
+        // Stock locations Task 8: `locations` is the one additive key (spec §8).
+        self::assertEqualsCanonicalizing(['variant_uuid', 'tracked', 'quantity', 'locations'], array_keys($item));
         self::assertSame('varreads0001', $item['variant_uuid']);
         self::assertTrue($item['tracked']);
         self::assertSame(5, $item['quantity']);
@@ -661,6 +666,72 @@ final class AdminProductReadEndpointsTest extends CommerceTestCase
      * SQLite's 0/1 -- `assertTrue`/`assertFalse` are strict (`===`), so an
      * unconverted int fails this test.
      */
+    /**
+     * Stock locations Task 8 (spec §8): each variant carries
+     * `locations: [{location_uuid, quantity}]` from ONE batched
+     * `levelsForVariants` read, ordered by location code; an untracked variant
+     * has no levels and so an empty list. Stock is written only through
+     * {@see InventoryService}/{@see StockLocationService}.
+     */
+    public function testStockForProductIncludesPerLocationBreakdown(): void
+    {
+        $tenants = new SentinelTenantResolver();
+        $locationRepository = new StockLocationRepository();
+        $resolver = new StockLocationResolver($locationRepository);
+        $catalog = new CatalogService(
+            new ProductRepository(),
+            new VariantRepository(),
+            $tenants,
+            new StockRepository(null, $resolver),
+            new ProductChildrenRepository()
+        );
+        $product = $catalog->createProduct($this->context, [
+            'slug' => 'breakdown',
+            'name' => 'Breakdown',
+            'type' => 'physical',
+            'status' => 'active',
+            'variants' => [
+                ['sku' => 'BD-1', 'option_values' => ['size' => 'S'], 'price' => 100, 'currency' => 'USD'],
+                ['sku' => 'BD-2', 'option_values' => ['size' => 'M'], 'price' => 100, 'currency' => 'USD'],
+            ],
+        ]);
+        [$first, $second] = array_map(static fn (array $v): string => (string) $v['uuid'], $product['variants']);
+        $wh1 = (new StockLocationService($locationRepository, $resolver, $tenants))
+            ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1'])['uuid'];
+        $main = $resolver->defaultFor($this->context, '');
+        $inventory = new InventoryService(new StockRepository(null, $resolver), $tenants, null, null, null, null, null, $resolver);
+        $inventory->adjust($this->context, $first, 6);
+        $inventory->adjust($this->context, $first, 4, 'adjustment', null, $wh1);
+        $inventory->adjust($this->context, $second, 2, 'adjustment', null, $wh1);
+
+        $items = $this->json(
+            $this->productController()->stockForProductIndex(Request::create('/x'), (string) $product['uuid'])
+        )['data']['items'];
+
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 6], ['location_uuid' => $wh1, 'quantity' => 4]],
+            $items[0]['locations']
+        );
+        self::assertSame(10, $items[0]['quantity']);
+        self::assertSame(
+            [['location_uuid' => $main, 'quantity' => 0], ['location_uuid' => $wh1, 'quantity' => 2]],
+            $items[1]['locations']
+        );
+
+        $untracked = $catalog->createProduct($this->context, [
+            'slug' => 'breakdown-digital',
+            'name' => 'Breakdown digital',
+            'type' => 'digital',
+            'status' => 'active',
+            'variants' => [['sku' => 'BD-D', 'option_values' => [], 'price' => 100, 'currency' => 'USD']],
+        ]);
+        $untrackedItem = $this->json(
+            $this->productController()->stockForProductIndex(Request::create('/x'), (string) $untracked['uuid'])
+        )['data']['items'][0];
+        self::assertFalse($untrackedItem['tracked']);
+        self::assertSame([], $untrackedItem['locations']);
+    }
+
     public function testStockForProductBooleansAreRealBooleansNotInts(): void
     {
         $product = $this->seedProduct('prodreads002');

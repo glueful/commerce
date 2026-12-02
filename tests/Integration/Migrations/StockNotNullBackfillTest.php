@@ -290,10 +290,13 @@ final class StockNotNullBackfillTest extends CommerceTestCase
         (new EnforceStockQuantityTrackedNotNull())->up($connection->getSchemaBuilder());
 
         $result = $catalog->stockForProduct($context, $product['uuid']);
-        self::assertSame(
-            ['variant_uuid' => $variantUuid, 'tracked' => false, 'quantity' => 0],
-            $result['items'][0]
-        );
+        // Stock locations Task 8: `locations` is an additive key; the existing three are unchanged.
+        // The variant was created tracked (so it got a default-location level row at 0) before the
+        // backfill flipped it to untracked, so that real level row is reported as stored.
+        $item = $result['items'][0];
+        unset($item['locations']);
+        self::assertSame(['variant_uuid' => $variantUuid, 'tracked' => false, 'quantity' => 0], $item);
+        self::assertSame([0], array_column($result['items'][0]['locations'], 'quantity'));
     }
 
     /**

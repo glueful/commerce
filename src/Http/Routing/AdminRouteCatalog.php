@@ -23,6 +23,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminReviewController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingClassController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingZoneController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Routing\Router;
@@ -174,7 +175,65 @@ final class AdminRouteCatalog
                 'json',
                 'inventory',
             ],
+            // Stock locations (1.15.0, spec §8). The static `/stock/transfers` and `/stock/movements`
+            // paths are registered BEFORE `/stock/{variantUuid}/adjust`: static routes already win in
+            // the router, and within a dynamic bucket routes are tried in registration order.
+            ['stock.transfer', 'POST', '/stock/transfers', AdminStockController::class, 'transfer', 'manage', 'unusual', 'inventory'],
+            [
+                'stock.transfers.show',
+                'GET',
+                '/stock/transfers/{uuid}',
+                AdminStockController::class,
+                'showTransfer',
+                'view',
+                'json',
+                'inventory',
+            ],
+            ['stock.movements', 'GET', '/stock/movements', AdminStockController::class, 'movements', 'view', 'json', 'inventory'],
             ['stock.adjust', 'POST', '/stock/{variantUuid}/adjust', AdminStockController::class, 'adjust', 'manage', 'unusual', 'inventory'],
+            ['locations.index', 'GET', '/locations', AdminStockLocationController::class, 'index', 'view', 'json', 'inventory'],
+            ['locations.store', 'POST', '/locations', AdminStockLocationController::class, 'store', 'manage', 'json', 'inventory'],
+            ['locations.show', 'GET', '/locations/{uuid}', AdminStockLocationController::class, 'show', 'view', 'json', 'inventory'],
+            [
+                'locations.update',
+                'PATCH',
+                '/locations/{uuid}',
+                AdminStockLocationController::class,
+                'update',
+                'manage',
+                'json',
+                'inventory',
+            ],
+            [
+                'locations.default',
+                'POST',
+                '/locations/{uuid}/default',
+                AdminStockLocationController::class,
+                'makeDefault',
+                'manage',
+                'unusual',
+                'inventory',
+            ],
+            [
+                'locations.archive',
+                'POST',
+                '/locations/{uuid}/archive',
+                AdminStockLocationController::class,
+                'archive',
+                'manage',
+                'unusual',
+                'inventory',
+            ],
+            [
+                'locations.unarchive',
+                'POST',
+                '/locations/{uuid}/unarchive',
+                AdminStockLocationController::class,
+                'unarchive',
+                'manage',
+                'unusual',
+                'inventory',
+            ],
             // — Discounts —
             ['discounts.index', 'GET', '/discounts', AdminDiscountController::class, 'index', 'view', 'json', 'discounts'],
             ['discounts.store', 'POST', '/discounts', AdminDiscountController::class, 'store', 'manage', 'json', 'discounts'],

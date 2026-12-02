@@ -16,6 +16,8 @@ final class StockAdjustmentData implements RequestData
         public readonly string $reason = 'adjustment',
         #[Rule('string')]
         public readonly ?string $reference_uuid = null,
+        #[Rule('string')]
+        public readonly ?string $location_uuid = null,
     ) {
     }
 }

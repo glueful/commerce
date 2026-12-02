@@ -73,6 +73,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminReviewController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingClassController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingZoneController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Extensions\Commerce\Http\Admin\MarketplaceAdminController;
@@ -100,6 +101,7 @@ use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Mail\CommerceMailer;
@@ -806,6 +808,14 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             AdminStockController::class => [
                 'factory' => [self::class, 'makeAdminStockController'],
+                'shared' => true,
+            ],
+            AdminStockLocationController::class => [
+                'factory' => [self::class, 'makeAdminStockLocationController'],
+                'shared' => true,
+            ],
+            StockMovementRepository::class => [
+                'class' => StockMovementRepository::class,
                 'shared' => true,
             ],
             AdminDiscountController::class => [
@@ -1744,7 +1754,21 @@ final class CommerceServiceProvider extends ServiceProvider
     {
         return new AdminStockController(
             $container->get(ApplicationContext::class),
-            $container->get(InventoryService::class)
+            $container->get(InventoryService::class),
+            $container->get(StockTransferRepository::class),
+            $container->get(StockMovementRepository::class),
+            self::tenantResolver($container)
+        );
+    }
+
+    public static function makeAdminStockLocationController(
+        ContainerInterface $container
+    ): AdminStockLocationController {
+        return new AdminStockLocationController(
+            $container->get(ApplicationContext::class),
+            $container->get(StockLocationService::class),
+            $container->get(StockLocationRepository::class),
+            self::tenantResolver($container)
         );
     }
 
