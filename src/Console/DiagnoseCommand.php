@@ -25,6 +25,27 @@ final class DiagnoseCommand extends BaseCommand
         $this->line('');
         $this->line('Tenancy enabled: ' . ($report['tenancy']['enabled'] ? 'yes' : 'no'));
 
+        $this->line('');
+        $this->line('<info>Stock locations</info>');
+        $stock = $report['stock_locations'];
+        $problems = [
+            'level_drift' => 'Variants whose total differs from their per-location levels',
+            'orphan_levels' => 'Level rows pointing at a missing location',
+            'stock_on_archived_locations' => 'Stock held at archived locations',
+            'tenants_without_default' => 'Tenants with tracked stock but no default location',
+        ];
+        $clean = true;
+        foreach ($problems as $key => $label) {
+            $count = count($stock[$key]);
+            if ($count > 0) {
+                $clean = false;
+                $this->line("<comment>{$label}: {$count}</comment>");
+            }
+        }
+        if ($clean) {
+            $this->line('OK: no stock location integrity problems found.');
+        }
+
         return self::SUCCESS;
     }
 }

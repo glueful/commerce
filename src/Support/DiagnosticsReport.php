@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Support;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
+use Glueful\Extensions\Commerce\Inventory\StockIntegrityScanner;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Payments\ManualPaymentCollector;
 use Glueful\Extensions\Commerce\Shipping\DelegatingShippingRateProvider;
@@ -53,6 +54,7 @@ final class DiagnosticsReport
                 'commerce_tables_present' => self::tablesPresent($context),
                 'variants_missing_stock' => self::variantsMissingStock($context),
             ],
+            'stock_locations' => self::stockLocations($context),
             'container' => [
                 'has_payment_collector' => $container->has(PaymentCollector::class),
                 'has_current_tenant_resolver' => $container->has(CurrentTenantResolver::class),
@@ -163,6 +165,44 @@ final class DiagnosticsReport
         }
 
         return (new StockRepository())->variantsMissingStock($context);
+    }
+
+    /**
+     * Per-location stock integrity (stock locations spec §10). Read-only: it only runs
+     * {@see StockIntegrityScanner}'s SELECTs and never resolves (hence never creates) a
+     * default location. Like `variants_missing_stock`, every list is empty on a healthy
+     * install; a non-empty list is the problem signal. Tables missing (partial migration
+     * state) yields empty lists rather than throwing.
+     *
+     * @return array{
+     *     level_drift: list<array<string,mixed>>,
+     *     orphan_levels: list<array<string,mixed>>,
+     *     stock_on_archived_locations: list<array<string,mixed>>,
+     *     tenants_without_default: list<string>
+     * }
+     */
+    private static function stockLocations(ApplicationContext $context): array
+    {
+        $schema = db($context)->getSchemaBuilder();
+        foreach (['commerce_stock', 'commerce_stock_levels', 'commerce_stock_locations'] as $table) {
+            if (!$schema->hasTable($table)) {
+                return [
+                    'level_drift' => [],
+                    'orphan_levels' => [],
+                    'stock_on_archived_locations' => [],
+                    'tenants_without_default' => [],
+                ];
+            }
+        }
+
+        $scanner = new StockIntegrityScanner();
+
+        return [
+            'level_drift' => $scanner->levelDrift($context),
+            'orphan_levels' => $scanner->orphanLevels($context),
+            'stock_on_archived_locations' => $scanner->stockOnArchivedLocations($context),
+            'tenants_without_default' => $scanner->tenantsWithoutDefault($context),
+        ];
     }
 
     /** @return array<string,bool> */

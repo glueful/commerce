@@ -33,6 +33,8 @@ final class TenantAdopter
                 }
             }
 
+            $this->assertNoLocationCollision($context, $tenantUuid, $tables);
+
             $counts = [];
             foreach ($tables as $table) {
                 $count = (int) db($context)->table($table)
@@ -50,6 +52,37 @@ final class TenantAdopter
 
             return ['tenant_uuid' => $tenantUuid, 'tables' => $counts];
         });
+    }
+
+    /**
+     * Stock locations are per-tenant with exactly one default (`(tenant_uuid, default_marker)`
+     * unique) and a unique code. Merging two non-empty location sets would collide on both, so
+     * adoption refuses up front -- before any row moves. If only the sentinel has locations they
+     * move with everything else, default marker included, so the target resolves it as its default.
+     *
+     * @param list<string> $tables
+     */
+    private function assertNoLocationCollision(ApplicationContext $context, string $tenantUuid, array $tables): void
+    {
+        if (!in_array('commerce_stock_locations', $tables, true)) {
+            return;
+        }
+
+        $sentinel = (int) db($context)->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', '')
+            ->count();
+        if ($sentinel === 0) {
+            return;
+        }
+
+        $target = (int) db($context)->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', $tenantUuid)
+            ->count();
+        if ($target > 0) {
+            throw new \RuntimeException(
+                'Commerce tenancy adoption refused: both the sentinel store and the target tenant have stock locations.'
+            );
+        }
     }
 
     /** @return list<string> */
