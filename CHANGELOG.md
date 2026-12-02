@@ -87,6 +87,12 @@ gained optional trailing location parameters.
   and the transfer history are lost; `commerce_stock.quantity` stays the authoritative total and
   single-location behaviour is unchanged.
 - Legacy stock without level rows is adopted into the default location the first time it is touched.
+  After 024 every tracked variant has a level row, so only stock written by pre-1.15 code after 024
+  ran (a rolling deploy that ignored the note above) is adopted. On MySQL, two such first adoptions
+  of different variants whose level rows fall in the same index gap can deadlock on InnoDB's gap
+  locks; the database detects it and the losing write is replayed by its outermost transaction, so
+  nothing is lost or adopted twice (proven on the MySQL 5.7 and 8.0 test lanes). PostgreSQL has no
+  gap locks.
 - MySQL: migration 005 now names its redemption unique index explicitly on MySQL only
   (`commerce_discount_redemptions_buyer_unique`). The generated name exceeded MySQL's 64-character
   identifier limit, so 005 failed there. PostgreSQL and SQLite keep the generated name their
