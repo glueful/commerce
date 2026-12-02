@@ -9,6 +9,7 @@ use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Events\RefundCompleted;
 use Glueful\Extensions\Commerce\Events\RefundFailed;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\LedgerPostingService;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceRefundGuard;
 use Glueful\Extensions\Commerce\Marketplace\SellerRepository;
@@ -117,7 +118,7 @@ final class RefundService
         ?string $initiatedBy
     ): array {
         try {
-            return db($c)->transaction(function () use (
+            return $this->refusing($c, function () use (
                 $c,
                 $tenant,
                 $orderUuid,
@@ -195,7 +196,7 @@ final class RefundService
         ?string $initiatedBy
     ): array {
         try {
-            $refund = db($c)->transaction(function () use (
+            $refund = $this->refusing($c, function () use (
                 $c,
                 $tenant,
                 $orderUuid,
@@ -347,7 +348,7 @@ final class RefundService
         $snapshot = $this->refunds->findByUuid($c, $tenant, $refundUuid)
             ?? throw new NotFoundException('Resource not found.');
 
-        return db($c)->transaction(function () use ($c, $tenant, $refundUuid, $result, $snapshot): array {
+        return $this->refusing($c, function () use ($c, $tenant, $refundUuid, $result, $snapshot): array {
             // Global refund lock order: order claim first, refund status claim second.
             if (!$this->orders->claimOrderFinancialMutation($c, $tenant, (string) $snapshot['order_uuid'])) {
                 throw new NotFoundException('Resource not found.');
@@ -409,6 +410,35 @@ final class RefundService
             }
 
             return $refund + ['lines' => $this->refunds->linesFor($c, $tenant, $refundUuid)];
+        });
+    }
+
+    /**
+     * The transaction boundary of every refund write: {@see StockWriteScope::run()}, not
+     * `db()->transaction()` (A21). A business refusal found inside (an unknown order, a
+     * validation error, a concurrent refund, an idempotency conflict) is refused, so the
+     * claim, the refund row, any restock and the callbacks they registered are undone
+     * and it is thrown, unchanged, once the transaction is over: never logged as
+     * "Transaction failed". Standalone it is the outermost transaction and owns deadlock
+     * replay, as before. A database failure (the idempotency-key backstop's duplicate
+     * insert included) still propagates through the framework transaction.
+     *
+     * @param callable(): array<string,mixed> $work
+     * @return array<string,mixed>
+     */
+    private function refusing(ApplicationContext $c, callable $work): array
+    {
+        return StockWriteScope::run($c, static function () use ($work): array {
+            try {
+                return $work();
+            } catch (
+                NotFoundException
+                | RefundValidationException
+                | ConcurrentRefundException
+                | IdempotencyConflictException $refusal
+            ) {
+                StockWriteScope::refuse($refusal);
+            }
         });
     }
 

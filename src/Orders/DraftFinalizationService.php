@@ -16,6 +16,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictExcepti
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
@@ -187,10 +188,32 @@ final class DraftFinalizationService
 
         $fingerprint = self::fingerprint($uuid, $expected);
 
+        // StockWriteScope, not db()->transaction() (A21): a business refusal found inside
+        // (a draft conflict, a short or vanished location, a validation error) is
+        // refused, so the work, the attempt claim and any callbacks are undone and it is
+        // thrown only once the transaction is over, never logged as "Transaction failed".
+        // Standalone this is the outermost transaction and owns deadlock replay, as before.
         /** @var array{order: array<string,mixed>, lines: list<array<string,mixed>>, replay: bool} $result */
-        $result = db($context)->transaction(
-            fn (): array => $this->run($context, $tenant, $uuid, $key, $fingerprint, $expected)
-        );
+        $result = StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $uuid,
+            $key,
+            $fingerprint,
+            $expected
+        ): array {
+            try {
+                return $this->run($context, $tenant, $uuid, $key, $fingerprint, $expected);
+            } catch (
+                DraftConflictException
+                | DraftLineRejectedException
+                | StockLocationConflictException
+                | ValidationException
+                | NotFoundException $refusal
+            ) {
+                StockWriteScope::refuse($refusal);
+            }
+        });
 
         // After-commit dispatch, matching CheckoutService.php:231 semantics: a
         // throw above never reaches this line (zero dispatch on rollback), a

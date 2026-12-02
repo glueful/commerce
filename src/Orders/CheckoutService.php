@@ -18,6 +18,7 @@ use Glueful\Extensions\Commerce\Events\OrderPlaced;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\CheckoutConflictException;
 use Glueful\Extensions\Commerce\Marketplace\CommissionCalculator;
 use Glueful\Extensions\Commerce\Marketplace\CommissionPolicyResolver;
@@ -186,7 +187,13 @@ final class CheckoutService
         $result = null;
         for ($attemptNo = 1; $attemptNo <= $maxAttempts; $attemptNo++) {
             try {
-                $result = db($context)->transaction(function () use (
+                // StockWriteScope, not db()->transaction() (A21): a business refusal
+                // (insufficient stock, a validation error, a checkout conflict, ownership
+                // drift) is refused, so the attempt's writes and callbacks are undone and
+                // it is thrown once the transaction is over, never logged as
+                // "Transaction failed". Standalone it is the outermost transaction and
+                // owns deadlock replay, as before.
+                $result = StockWriteScope::run($context, function () use (
                     $context,
                     $tenant,
                     $rawCartToken,
@@ -198,18 +205,27 @@ final class CheckoutService
                     $marketplaceInstalled,
                     $attempt
                 ): array {
-                    return $this->placeOrderAttempt(
-                        $context,
-                        $tenant,
-                        $rawCartToken,
-                        $buyer,
-                        $guestToken,
-                        $addresses,
-                        $storeCurrency,
-                        $shippingMethodId,
-                        $marketplaceInstalled,
-                        $attempt
-                    );
+                    try {
+                        return $this->placeOrderAttempt(
+                            $context,
+                            $tenant,
+                            $rawCartToken,
+                            $buyer,
+                            $guestToken,
+                            $addresses,
+                            $storeCurrency,
+                            $shippingMethodId,
+                            $marketplaceInstalled,
+                            $attempt
+                        );
+                    } catch (
+                        InsufficientStockException
+                        | ValidationException
+                        | CheckoutConflictException
+                        | OwnershipDriftException $refusal
+                    ) {
+                        StockWriteScope::refuse($refusal);
+                    }
                 });
                 break;
             } catch (OwnershipDriftException) {

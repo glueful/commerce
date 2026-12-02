@@ -32,6 +32,7 @@ use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response as HttpResponse;
 
@@ -172,6 +173,53 @@ final class DraftLocationClaimTest extends CommerceTestCase
         self::assertSame(11, $this->stock->quantity($this->context, self::TENANT, $variant));
         self::assertSame(10, $this->stock->quantity($this->context, self::TENANT, $variant, $this->main()));
         self::assertSame(1, $this->stock->quantity($this->context, self::TENANT, $variant, $wh1));
+        self::assertSame('draft', (string) $this->orderRow($uuid)['status']);
+        self::assertSame(0, $this->connection->table('commerce_stock_movements')
+            ->where('reference_uuid', '=', $uuid)->count());
+    }
+
+    /**
+     * A21: finalize refusals (a line short after an earlier line was claimed, an
+     * archived location, a stale revision) are business outcomes: each still answers
+     * with its status, nothing is claimed, and the TransactionManager logs nothing at
+     * error level.
+     */
+    public function testFinalizeRefusalsAreNotLoggedAsTransactionFailures(): void
+    {
+        $wh1 = $this->createLocation('WH1');
+        $plenty = $this->seedVariant('SKU-LOG-1');
+        $short = $this->seedVariant('SKU-LOG-2');
+        $this->stock->increment($this->context, self::TENANT, $plenty, 5, $wh1);
+        $this->stock->increment($this->context, self::TENANT, $short, 1, $wh1);
+        $uuid = $this->draft($wh1);
+        $this->addLine($uuid, $plenty, 2);
+        $this->addLine($uuid, $short, 2);
+        $log = TransactionLogSpy::attach($this->connection);
+
+        self::assertSame(409, $this->finalize($uuid)->getStatusCode());
+
+        $stale = $this->controller()->finalize(
+            Request::create(
+                '/commerce/admin/orders/drafts/' . $uuid . '/finalize',
+                'POST',
+                [],
+                [],
+                [],
+                ['CONTENT_TYPE' => 'application/json', 'HTTP_X_IDEMPOTENCY_KEY' => 'finalize-key-stale01'],
+                json_encode(['expected_revision' => 999], JSON_THROW_ON_ERROR)
+            ),
+            $uuid
+        );
+        self::assertSame(409, $stale->getStatusCode());
+
+        $wh2 = $this->createLocation('WH2');
+        $archived = $this->draft($wh2);
+        $this->addLine($archived, $plenty, 1);
+        $this->locations->archive($this->context, $wh2);
+        self::assertSame(422, $this->finalize($archived)->getStatusCode());
+
+        self::assertSame([], $log->errors());
+        self::assertSame(5, $this->stock->quantity($this->context, self::TENANT, $plenty, $wh1));
         self::assertSame('draft', (string) $this->orderRow($uuid)['status']);
         self::assertSame(0, $this->connection->table('commerce_stock_movements')
             ->where('reference_uuid', '=', $uuid)->count());
