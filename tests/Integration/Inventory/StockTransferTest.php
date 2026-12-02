@@ -164,6 +164,45 @@ final class StockTransferTest extends CommerceTestCase
         self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
     }
 
+    /**
+     * A2: every short line is reported, each with what the source held when its
+     * own move was refused (the locked read inside the move, adoption-aware),
+     * and a line that fit is undone with them.
+     */
+    public function testEveryShortLineIsReportedWithTheLockedAvailable(): void
+    {
+        $c = 'trfvariantC01';
+        $this->insertRawStock(self::A, 7);      // legacy: adopted at MAIN inside the move
+        $this->seedTracked(self::B, 2);
+        $this->seedTracked($c, 4);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+
+        try {
+            $this->inventory->transfer($this->context, $main, $wh1, [
+                ['variant_uuid' => $c, 'quantity' => 4],
+                ['variant_uuid' => self::B, 'quantity' => 5],
+                ['variant_uuid' => self::A, 'quantity' => 9],
+            ], 'key-two-short');
+            self::fail('Expected a shortage.');
+        } catch (StockTransferShortageException $e) {
+            self::assertSame(
+                [
+                    ['variant_uuid' => self::A, 'requested' => 9, 'available' => 7],
+                    ['variant_uuid' => self::B, 'requested' => 5, 'available' => 2],
+                ],
+                $e->shortages
+            );
+            self::assertTrue($e->hasError('lines'));
+        }
+
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+        self::assertSame(4, $this->stock->quantity($this->context, '', $c, $main), 'the line that fit was undone');
+        self::assertSame(0, $this->stock->quantity($this->context, '', $c, $wh1));
+        self::assertSame(2, $this->stock->quantity($this->context, '', self::B, $main));
+        self::assertSame([], $this->stock->levels($this->context, '', self::A), 'the adoption was undone too');
+    }
+
     public function testReplayWithSameKeyMovesNothing(): void
     {
         $this->seedTracked(self::A, 10);

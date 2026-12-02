@@ -56,6 +56,155 @@ final class StockRefusalLoggingTest extends CommerceTestCase
         $this->log = TransactionLogSpy::attach($this->connection);
     }
 
+    public function testShortTransferIsNotLoggedAsATransactionFailure(): void
+    {
+        $this->seed(3);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $this->log->records = [];
+
+        $caught = $this->capture(fn () => $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 5]],
+            'log-short'
+        ));
+
+        self::assertInstanceOf(StockTransferShortageException::class, $caught);
+        self::assertSame([['variant_uuid' => self::A, 'requested' => 5, 'available' => 3]], $caught->shortages);
+        self::assertSame(['The source location does not hold enough stock for every line.'], $caught->errors()['lines']);
+        $this->assertNothingLogged();
+        self::assertSame(0, $this->connection->table('commerce_stock_transfers')->count());
+        self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
+    }
+
+    public function testOtherTransferRefusalsAreNotLogged(): void
+    {
+        $this->seed(3);
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $this->inventory->transfer($this->context, $main, $wh1, [['variant_uuid' => self::A, 'quantity' => 1]], 'k1');
+        $this->log->records = [];
+
+        $mismatch = $this->capture(fn () => $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 2]],
+            'k1'
+        ));
+        self::assertInstanceOf(StockTransferConflictException::class, $mismatch);
+
+        $unknownFrom = $this->capture(fn () => $this->inventory->transfer(
+            $this->context,
+            'nosuchloc001',
+            $wh1,
+            [['variant_uuid' => self::A, 'quantity' => 1]],
+            'k2'
+        ));
+        self::assertInstanceOf(ValidationException::class, $unknownFrom);
+        self::assertArrayHasKey('from', $unknownFrom->errors());
+
+        $unknownTo = $this->capture(fn () => $this->inventory->transfer(
+            $this->context,
+            $main,
+            'nosuchloc001',
+            [['variant_uuid' => self::A, 'quantity' => 1]],
+            'k3'
+        ));
+        self::assertInstanceOf(ValidationException::class, $unknownTo);
+        self::assertArrayHasKey('to', $unknownTo->errors());
+
+        $untracked = $this->capture(fn () => $this->inventory->transfer(
+            $this->context,
+            $main,
+            $wh1,
+            [['variant_uuid' => 'reflognotrk1', 'quantity' => 1]],
+            'k4'
+        ));
+        self::assertInstanceOf(ValidationException::class, $untracked);
+        self::assertArrayHasKey('lines', $untracked->errors());
+
+        $this->assertNothingLogged();
+        self::assertSame(1, $this->connection->table('commerce_stock_transfers')->count());
+    }
+
+    public function testUncoveredNegativeAdjustIsNotLoggedAsATransactionFailure(): void
+    {
+        $this->seed(1);
+        $this->log->records = [];
+
+        $caught = $this->capture(fn () => $this->inventory->adjustAt($this->context, self::A, -2));
+
+        self::assertInstanceOf(ValidationException::class, $caught);
+        self::assertSame(['quantity' => ['Stock cannot go below zero.']], $caught->errors());
+        $this->assertNothingLogged();
+        self::assertSame(1, $this->stock->quantity($this->context, '', self::A));
+        self::assertSame(1, $this->connection->table('commerce_stock_movements')->count(), 'only the seed movement');
+    }
+
+    public function testAdjustAndIncrementAtAnUnusableLocationAreNotLogged(): void
+    {
+        $this->seed(1);
+        $wh1 = $this->createLocation('WH1');
+        $this->locations->archive($this->context, $wh1);
+        $this->log->records = [];
+
+        $unknown = $this->capture(fn () => $this->inventory->adjustAt(
+            $this->context,
+            self::A,
+            1,
+            'adjustment',
+            null,
+            'nosuchloc001'
+        ));
+        self::assertInstanceOf(ValidationException::class, $unknown);
+        self::assertSame(['location_uuid' => ['Unknown stock location.']], $unknown->errors());
+
+        $archived = $this->capture(fn () => $this->stock->increment($this->context, '', self::A, 1, $wh1));
+        self::assertInstanceOf(ValidationException::class, $archived);
+        self::assertSame(['location_uuid' => ['Location is archived.']], $archived->errors());
+
+        $this->assertNothingLogged();
+        self::assertSame(1, $this->stock->quantity($this->context, '', self::A));
+    }
+
+    public function testLocationServiceRefusalsAreNotLogged(): void
+    {
+        $main = $this->main();
+        $wh1 = $this->createLocation('WH1');
+        $this->locations->archive($this->context, $wh1);
+        $this->log->records = [];
+
+        self::assertInstanceOf(
+            StockLocationConflictException::class,
+            $this->capture(fn () => $this->locations->archive($this->context, $main))
+        );
+        self::assertInstanceOf(
+            NotFoundException::class,
+            $this->capture(fn () => $this->locations->archive($this->context, 'nosuchloc001'))
+        );
+        self::assertInstanceOf(
+            NotFoundException::class,
+            $this->capture(fn () => $this->locations->unarchive($this->context, 'nosuchloc001'))
+        );
+        $archivedTarget = $this->capture(fn () => $this->locations->makeDefault($this->context, $wh1));
+        self::assertInstanceOf(ValidationException::class, $archivedTarget);
+        self::assertArrayHasKey('location_uuid', $archivedTarget->errors());
+        $duplicate = $this->capture(fn () => $this->locations->create(
+            $this->context,
+            ['name' => 'Again', 'code' => 'WH1']
+        ));
+        self::assertInstanceOf(ValidationException::class, $duplicate);
+        self::assertSame(['code' => ['Code is already in use.']], $duplicate->errors());
+        $stale = $this->capture(fn () => $this->locations->update($this->context, $main, 99, ['name' => 'X']));
+        self::assertInstanceOf(StockLocationConflictException::class, $stale);
+
+        $this->assertNothingLogged();
+        self::assertSame(2, $this->connection->table('commerce_stock_locations')->count());
+    }
+
     /**
      * A13: ensureRow() runs outside any transaction, so createLevel() is the
      * outermost scope. A level row already present at the default makes its

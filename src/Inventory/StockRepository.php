@@ -11,6 +11,7 @@ use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Helpers\Utils;
+use Glueful\Validation\ValidationException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -218,6 +219,26 @@ SQL,
         string $from,
         string $to
     ): bool {
+        return $this->moveLevelOrShortage($context, $tenant, $variantUuid, $quantity, $from, $to) === null;
+    }
+
+    /**
+     * {@see self::moveLevel()} that reports a shortage: `null` once moved,
+     * otherwise what `$from` held when the move was refused, and nothing is
+     * written. That figure is read with a locking (current) read inside this
+     * move's own savepoint, after lazy adoption (§7.3) and before the undo, so
+     * it is the value the refusal was decided on: for an unadopted variant the
+     * default holds the whole total and any other location 0, and on MySQL
+     * REPEATABLE READ it is never an older snapshot.
+     */
+    public function moveLevelOrShortage(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $from,
+        string $to
+    ): ?int {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
         }
@@ -225,22 +246,24 @@ SQL,
             throw new \InvalidArgumentException('A stock move needs two different locations.');
         }
 
-        return (bool) StockWriteScope::run($context, function () use (
+        /** @var int|null */
+        return StockWriteScope::run($context, function () use (
             $context,
             $tenant,
             $variantUuid,
             $quantity,
             $from,
             $to
-        ): bool {
+        ): ?int {
             $this->adopt($context, $tenant, $variantUuid);
 
             if ($this->takeFromLevel($context, $tenant, $variantUuid, $from, $quantity) === 0) {
-                StockWriteScope::abort(false);
+                $held = $this->levelRow($context, $tenant, $variantUuid, $from, true);
+                StockWriteScope::abort($held === null ? 0 : (int) $held['quantity']);
             }
             $this->addToLevel($context, $tenant, $variantUuid, $to, $quantity);
 
-            return true;
+            return null;
         });
     }
 
@@ -638,7 +661,12 @@ SQL,
             $locationUuid,
             $checked
         ): bool {
-            $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+            try {
+                $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+            } catch (ValidationException $refusal) {
+                // Thrown by run() after the undo, never from inside the transaction.
+                StockWriteScope::refuse($refusal);
+            }
 
             $tracked = $this->trackedState($context, $tenant, $variantUuid);
             if ($tracked === null) {

@@ -44,8 +44,8 @@ final class StockLocationService
         $uuid = Utils::generateNanoID();
         $now = db($context)->getDriver()->formatDateTime();
 
-        try {
-            StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
+        StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
+            try {
                 $this->locations->insert($context, $fields + [
                     'uuid' => $uuid,
                     'tenant_uuid' => $tenant,
@@ -55,10 +55,12 @@ final class StockLocationService
                     'created_at' => $now,
                     'updated_at' => $now,
                 ]);
-            });
-        } catch (ConstraintViolationException) {
-            throw ValidationException::forField('code', 'Code is already in use.');
-        }
+            } catch (ConstraintViolationException) {
+                // No statement runs before refuse() rolls the savepoint back, so this is
+                // safe inside an aborted PostgreSQL transaction too.
+                StockWriteScope::refuse(ValidationException::forField('code', 'Code is already in use.'));
+            }
+        });
 
         return $this->require($context, $tenant, $uuid);
     }
@@ -73,18 +75,18 @@ final class StockLocationService
         $this->require($context, $tenant, $uuid);
         $changes = $this->validated($input, requireAll: false);
 
-        try {
-            $claimed = StockWriteScope::run(
-                $context,
-                fn (): bool => $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes)
-            );
-        } catch (ConstraintViolationException) {
-            throw ValidationException::forField('code', 'Code is already in use.');
-        }
-
-        if ($claimed !== true) {
-            throw new StockLocationConflictException('Stock location was modified by another request.');
-        }
+        StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $revision, $changes): void {
+            try {
+                $claimed = $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes);
+            } catch (ConstraintViolationException) {
+                StockWriteScope::refuse(ValidationException::forField('code', 'Code is already in use.'));
+            }
+            if (!$claimed) {
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('Stock location was modified by another request.')
+                );
+            }
+        });
 
         return $this->require($context, $tenant, $uuid);
     }
@@ -116,9 +118,9 @@ final class StockLocationService
     {
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
             $target = $this->locations->findForUpdate($context, $tenant, $uuid)
-                ?? throw new NotFoundException('Stock location not found.');
+                ?? StockWriteScope::refuse(new NotFoundException('Stock location not found.'));
             if (($target['status'] ?? '') !== 'active') {
-                throw ValidationException::forField('location_uuid', 'Location is archived.');
+                StockWriteScope::refuse(ValidationException::forField('location_uuid', 'Location is archived.'));
             }
             if ((int) ($target['default_marker'] ?? 0) === 1) {
                 return;
@@ -135,7 +137,9 @@ final class StockLocationService
                     ['default_marker' => null]
                 )
             ) {
-                throw new StockLocationConflictException('Stock location was modified by another request.');
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('Stock location was modified by another request.')
+                );
             }
             if (
                 !$this->locations->updateGuarded(
@@ -146,7 +150,9 @@ final class StockLocationService
                     ['default_marker' => 1]
                 )
             ) {
-                throw new StockLocationConflictException('Stock location was modified by another request.');
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('Stock location was modified by another request.')
+                );
             }
         });
     }
@@ -158,15 +164,17 @@ final class StockLocationService
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
             $row = $this->locations->findForUpdate($context, $tenant, $uuid)
-                ?? throw new NotFoundException('Stock location not found.');
+                ?? StockWriteScope::refuse(new NotFoundException('Stock location not found.'));
             if (($row['status'] ?? '') === 'archived') {
                 return;
             }
             if ((int) ($row['default_marker'] ?? 0) === 1) {
-                throw new StockLocationConflictException('The default location cannot be archived.');
+                StockWriteScope::refuse(new StockLocationConflictException('The default location cannot be archived.'));
             }
             if ($this->locations->unitsHeld($context, $tenant, $uuid) !== 0) {
-                throw new StockLocationConflictException('A location holding stock cannot be archived.');
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('A location holding stock cannot be archived.')
+                );
             }
             if (
                 !$this->locations->updateGuarded(
@@ -177,7 +185,9 @@ final class StockLocationService
                     ['status' => 'archived']
                 )
             ) {
-                throw new StockLocationConflictException('Stock location was modified by another request.');
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('Stock location was modified by another request.')
+                );
             }
         });
 
@@ -191,7 +201,7 @@ final class StockLocationService
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
             $row = $this->locations->findForUpdate($context, $tenant, $uuid)
-                ?? throw new NotFoundException('Stock location not found.');
+                ?? StockWriteScope::refuse(new NotFoundException('Stock location not found.'));
             if (($row['status'] ?? '') === 'active') {
                 return;
             }
@@ -204,7 +214,9 @@ final class StockLocationService
                     ['status' => 'active']
                 )
             ) {
-                throw new StockLocationConflictException('Stock location was modified by another request.');
+                StockWriteScope::refuse(
+                    new StockLocationConflictException('Stock location was modified by another request.')
+                );
             }
         });
 

@@ -161,6 +161,8 @@ final class InventoryService
         // StockWriteScope, never db()->transaction(): standalone it opens the outermost
         // transaction (retry + replay there); inside a caller's transaction it only
         // savepoints its own work and leaves the manager's depth alone (spec §7.0).
+        // Business refusals go through refuse(): run() throws them once the work is
+        // undone and, standalone, after the transaction, never as a transaction failure.
         /** @var array{quantity: int, location_quantity: int, location_uuid: string} */
         return StockWriteScope::run($context, function () use (
             $context,
@@ -171,12 +173,16 @@ final class InventoryService
             $reference,
             $locationUuid
         ): array {
-            $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+            try {
+                $location = $this->locations->resolveActive($context, $tenant, $locationUuid);
+            } catch (ValidationException $refusal) {
+                StockWriteScope::refuse($refusal);
+            }
 
             if ($delta < 0) {
                 $ok = $this->stock->decrement($context, $tenant, $variantUuid, abs($delta), $location);
                 if (!$ok) {
-                    throw ValidationException::forField('quantity', 'Stock cannot go below zero.');
+                    StockWriteScope::refuse(ValidationException::forField('quantity', 'Stock cannot go below zero.'));
                 }
             } elseif ($delta > 0) {
                 $this->stock->increment($context, $tenant, $variantUuid, $delta, $location);
@@ -241,7 +247,9 @@ final class InventoryService
             JSON_THROW_ON_ERROR
         ));
 
-        // See adjustAt(): StockWriteScope keeps a caller's transaction depth intact.
+        // See adjustAt(): StockWriteScope keeps a caller's transaction depth intact, and
+        // every business refusal below goes through refuse(), so it is thrown only after
+        // the work is undone (standalone: after the transaction), never logged as a failure.
         /** @var array{transfer: array<string,mixed>, replayed: bool} */
         return StockWriteScope::run($context, function () use (
             $context,
@@ -261,9 +269,9 @@ final class InventoryService
                 'reference' => $reference,
             ]);
             if ($claim['state'] === 'mismatch') {
-                throw new StockTransferConflictException(
+                StockWriteScope::refuse(new StockTransferConflictException(
                     'This idempotency key was already used for a different transfer.'
-                );
+                ));
             }
             if ($claim['state'] === 'replay') {
                 return ['transfer' => $claim['transfer'], 'replayed' => true];
@@ -273,22 +281,29 @@ final class InventoryService
             // unknown or foreign one is a request-body field error (ruling R12).
             $source = $this->locationRepository->find($context, $tenant, $from);
             if ($source === null) {
-                throw ValidationException::forField('from', 'Unknown stock location.');
+                StockWriteScope::refuse(ValidationException::forField('from', 'Unknown stock location.'));
             }
-            $this->locations->resolveActive($context, $tenant, $to, 'to');
+            try {
+                $this->locations->resolveActive($context, $tenant, $to, 'to');
+            } catch (ValidationException $refusal) {
+                StockWriteScope::refuse($refusal);
+            }
 
             foreach ($normalized as $line) {
                 if ($this->stock->trackedState($context, $tenant, $line['variant_uuid']) !== true) {
-                    throw ValidationException::forField(
+                    StockWriteScope::refuse(ValidationException::forField(
                         'lines',
                         'Variant ' . $line['variant_uuid'] . ' does not track stock.'
-                    );
+                    ));
                 }
             }
 
+            // Every line is attempted so every shortage is reported. `available` is what
+            // the source held when that line's move was refused, read under the lock in
+            // the move itself (adoption-aware), never a later plain read.
             $shortages = [];
             foreach ($normalized as $line) {
-                $moved = $this->stock->moveLevel(
+                $available = $this->stock->moveLevelOrShortage(
                     $context,
                     $tenant,
                     $line['variant_uuid'],
@@ -296,16 +311,16 @@ final class InventoryService
                     $from,
                     $to
                 );
-                if (!$moved) {
+                if ($available !== null) {
                     $shortages[] = [
                         'variant_uuid' => $line['variant_uuid'],
                         'requested' => $line['quantity'],
-                        'available' => $this->availableAt($context, $tenant, $line['variant_uuid'], $from),
+                        'available' => $available,
                     ];
                 }
             }
             if ($shortages !== []) {
-                throw new StockTransferShortageException($shortages);
+                StockWriteScope::refuse(new StockTransferShortageException($shortages));
             }
 
             $transferUuid = (string) $claim['transfer']['uuid'];
@@ -330,7 +345,7 @@ final class InventoryService
                 );
             }
 
-            // Registered after the last possible throw: a savepoint rollback cannot
+            // Registered after the last possible refusal: a savepoint rollback cannot
             // un-register a callback the manager already holds.
             $payload = [
                 'transfer_uuid' => $transferUuid,
@@ -385,28 +400,6 @@ final class InventoryService
         }
 
         return $normalized;
-    }
-
-    /**
-     * What a source location can actually give up, for a short line. A failed
-     * `moveLevel` undoes its own lazy adoption, so an unadopted legacy variant
-     * has no level rows: the default location then holds the whole total and any
-     * other location holds nothing. Otherwise it is the level itself (transfers
-     * are level-only, so no `min` against the total).
-     */
-    private function availableAt(
-        ApplicationContext $context,
-        string $tenant,
-        string $variantUuid,
-        string $location
-    ): int {
-        if ($this->stock->levels($context, $tenant, $variantUuid) === []) {
-            return $location === $this->locations->defaultFor($context, $tenant)
-                ? $this->stock->quantity($context, $tenant, $variantUuid)
-                : 0;
-        }
-
-        return $this->stock->quantity($context, $tenant, $variantUuid, $location);
     }
 
     /**
