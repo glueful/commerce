@@ -16,6 +16,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferConflictException;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
 use Glueful\Extensions\Commerce\Tests\Support\StockLaneFixtures;
@@ -59,6 +60,15 @@ final class StockLocationRaceTest extends CommerceTestCase
 
     /** The parent must have started at least this long before the child committed. */
     private const MIN_OVERLAP_S = 0.2;
+
+    /** Adoption's total-row lock (spec §7.3 step 2). */
+    private const TOTAL_ROW_LOCK = '/^SELECT quantity, tracked FROM commerce_stock WHERE .* FOR UPDATE$/';
+
+    /** An insert of a level row (createLevel). */
+    private const LEVEL_INSERT = '/^INSERT INTO\W+commerce_stock_levels\W/';
+
+    /** A location row insert (lazy default creation). */
+    private const LOCATION_INSERT = '/^INSERT INTO\W+commerce_stock_locations\W/';
 
     /** @var list<array{0: resource, 1: array<int,resource>}> children not yet collected */
     private array $openChildren = [];
@@ -193,7 +203,6 @@ final class StockLocationRaceTest extends CommerceTestCase
                 $this->seedTracked($tenant, $variant, 10);
                 $this->stock->increment($this->serverContext, $tenant, $variant, 10, $wh1);
             }
-            $deadlocksBefore = $this->deadlockMarker();
 
             $gatePdo->beginTransaction();
             $lock = $gatePdo->prepare(
@@ -249,7 +258,10 @@ final class StockLocationRaceTest extends CommerceTestCase
             $attempts = [(int) $first['attempts'], (int) $second['attempts']];
             sort($attempts);
             self::assertSame([1, 2], $attempts, 'exactly one transfer was replayed after the deadlock');
-            $this->assertDeadlocksSince($deadlocksBefore, 1, 'the database detected the deadlock');
+            $this->assertOneDeadlockReplay(
+                ['MAIN->WH1' => $first, 'WH1->MAIN' => $second],
+                'the database detected the deadlock and the victim replayed once'
+            );
 
             foreach ([self::A, self::B] as $variant) {
                 self::assertSame(20, $this->total($tenant, $variant), 'transfers never change the total');
@@ -589,6 +601,13 @@ final class StockLocationRaceTest extends CommerceTestCase
      * adopts the legacy balance at MAIN and holds; the parent's cheap check
      * sees no levels, it waits on the total-row lock, and its locking re-check
      * then finds the child's level and skips adoption.
+     *
+     * C8: the outcome alone cannot tell which branch skipped the second
+     * adoption (createLevel's duplicate catch would also end with one MAIN
+     * row), so the parent's statements are recorded: it never tries to insert
+     * a level row (the locking re-check, step 3, returned first). A later write
+     * of the now-levelled variant returns at the cheap check (step 1): it never
+     * locks the total row ahead of its level row.
      */
     public function testAdoptionRaceWithStableDefaultCreatesExactlyOneLevel(): void
     {
@@ -609,9 +628,11 @@ final class StockLocationRaceTest extends CommerceTestCase
             ]);
             usleep(self::HEAD_START_US);
 
+            $this->recordStatements();
             $parentStart = microtime(true);
             $this->stock->increment($this->serverContext, $tenant, self::A, 1);
             $parentEnd = microtime(true);
+            $racing = $this->recordedStatements();
 
             $child = $this->collect($handle);
             self::assertTrue($child['ok'] ?? false, (string) json_encode($child));
@@ -619,7 +640,24 @@ final class StockLocationRaceTest extends CommerceTestCase
 
             self::assertSame([$main => 8], $this->levelsOf($tenant, self::A), 'one level row, adopted once');
             self::assertSame(8, $this->total($tenant, self::A));
+            self::assertNotSame([], $this->matching($racing, self::TOTAL_ROW_LOCK), 'the parent locked the total row');
+            self::assertSame(
+                [],
+                $this->matching($racing, self::LEVEL_INSERT),
+                'the locking re-check skipped adoption; no level insert was attempted'
+            );
+
+            $this->recordStatements();
+            $this->stock->increment($this->serverContext, $tenant, self::A, 1);
+            $levelled = $this->recordedStatements();
+            self::assertSame(
+                [],
+                $this->matching($levelled, self::TOTAL_ROW_LOCK),
+                'a levelled variant returns at the cheap check, before any total-row lock'
+            );
+            self::assertSame([$main => 9], $this->levelsOf($tenant, self::A));
         } finally {
+            $this->stopRecordingStatements();
             $this->tearDownLane($tenant);
         }
     }
@@ -967,7 +1005,6 @@ final class StockLocationRaceTest extends CommerceTestCase
             $this->seedLegacyStock($tenant, $y, 4);
             $main = $this->main($tenant);
             $wh1 = $this->createLocation('WH1');
-            $deadlocksBefore = $this->deadlockMarker();
 
             $multi = $this->launch('hold_steps', [
                 'tenant' => $tenant,
@@ -1025,14 +1062,17 @@ final class StockLocationRaceTest extends CommerceTestCase
             // X at WH1 too. Each balance is still adopted once, at one location.
             $openingAt = $main;
             if ($mysql) {
-                $this->assertDeadlocksSince($deadlocksBefore, 1, 'MySQL detected the cycle');
-                self::assertSame(4, array_sum($attempts), 'exactly one of A, B, C was the victim and replayed once');
-                if ($attempts[0] === 2) {
+                $victim = $this->assertOneDeadlockReplay(
+                    ['A' => $a, 'B' => $b, 'C' => $c],
+                    'MySQL detected the cycle; exactly one of A, B, C was the victim and replayed once'
+                );
+                self::assertSame(4, array_sum($attempts));
+                if ($victim === 'A') {
                     $openingAt = $wh1;
                 }
             } else {
                 self::assertSame([1, 1, 1], $attempts, 'no cycle, nothing replayed');
-                $this->assertDeadlocksSince($deadlocksBefore, 0);
+                $this->assertNoReplays(['A' => $a, 'B' => $b, 'C' => $c]);
             }
             self::assertSame($wh1, $b['defaultUuid']);
             self::assertSame($wh1, $this->main($tenant), 'the default ends at WH1');
@@ -1079,7 +1119,6 @@ final class StockLocationRaceTest extends CommerceTestCase
             $this->seedLegacyStock($tenant, $x, 3);
             $this->seedLegacyStock($tenant, $y, 2);
             $main = $this->main($tenant);
-            $deadlocksBefore = $this->deadlockMarker();
 
             $p = $this->launch('hold_steps', [
                 'tenant' => $tenant,
@@ -1104,11 +1143,11 @@ final class StockLocationRaceTest extends CommerceTestCase
             }
             $attempts = [(int) $first['attempts'], (int) $second['attempts']];
             if ($mysql) {
-                $this->assertDeadlocksSince($deadlocksBefore, 1, 'MySQL detected the cycle');
+                $this->assertOneDeadlockReplay(['P' => $first, 'Q' => $second], 'MySQL detected the cycle');
                 self::assertSame(3, array_sum($attempts), 'the victim replayed once');
             } else {
                 self::assertSame([1, 1], $attempts, 'no gap locks, no cycle');
-                $this->assertDeadlocksSince($deadlocksBefore, 0);
+                $this->assertNoReplays(['P' => $first, 'Q' => $second]);
                 self::assertLessThan((float) $first['stepsAt'][2], (float) $second['committedAt'], 'Q never waited');
             }
 
@@ -1509,6 +1548,44 @@ final class StockLocationRaceTest extends CommerceTestCase
         );
     }
 
+    // --- statement recording --------------------------------------------------
+
+    /** Records, from now on, every statement the parent's session executes. */
+    private function recordStatements(): void
+    {
+        QueryLoggingPdoStatement::$queries = [];
+        $this->server->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [QueryLoggingPdoStatement::class]);
+    }
+
+    /** @return list<string> the statements recorded since {@see self::recordStatements()} */
+    private function recordedStatements(): array
+    {
+        $recorded = QueryLoggingPdoStatement::$queries;
+        QueryLoggingPdoStatement::$queries = [];
+
+        return $recorded;
+    }
+
+    private function stopRecordingStatements(): void
+    {
+        if (isset($this->server)) {
+            $this->server->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [\PDOStatement::class]);
+        }
+        QueryLoggingPdoStatement::$queries = [];
+    }
+
+    /**
+     * @param list<string> $statements
+     * @return list<string>
+     */
+    private function matching(array $statements, string $pattern): array
+    {
+        return array_values(array_filter(
+            $statements,
+            static fn (string $sql): bool => preg_match($pattern, trim($sql)) === 1
+        ));
+    }
+
     // --- fixtures and reads -------------------------------------------------
 
     /** A tracked variant created through StockRepository, its stock at the default. */
@@ -1620,14 +1697,50 @@ final class StockLocationRaceTest extends CommerceTestCase
         return ServerLane::sessionsWaitingOnLocks($this->server);
     }
 
-    private function deadlockMarker(): string
+    /**
+     * C8: a forced deadlock, proven from the children's OWN reports, never from
+     * database-wide statistics (other sessions on the server cannot skew it):
+     * each child's `retries` lists the failure behind every replay its outermost
+     * frame made. Exactly one replay among `$children`, and its failure is a
+     * deadlock the database detected (PostgreSQL SQLSTATE 40P01, MySQL error
+     * 1213, reported under SQLSTATE 40001). Returns the victim's name.
+     *
+     * @param array<string,array<string,mixed>> $children
+     */
+    private function assertOneDeadlockReplay(array $children, string $message): string
     {
-        return ServerLane::deadlockMarker($this->server);
+        $replays = $this->replays($children);
+        self::assertCount(1, $replays, $message . ': ' . json_encode($replays));
+        [$victim, $failure] = $replays[0];
+        self::assertMatchesRegularExpression(
+            '/SQLSTATE\[40P01\]|SQLSTATE\[40001\]: Serialization failure: 1213 /',
+            $failure,
+            "{$message}: {$victim} was replayed for a deadlock"
+        );
+
+        return $victim;
     }
 
-    /** {@see ServerLane::assertDeadlocksSince()} on this test's server session. */
-    private function assertDeadlocksSince(string $marker, int $expected, string $message = ''): void
+    /** @param array<string,array<string,mixed>> $children */
+    private function assertNoReplays(array $children): void
     {
-        ServerLane::assertDeadlocksSince($this->server, $marker, $expected, $message);
+        self::assertSame([], $this->replays($children), 'nothing was replayed');
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $children
+     * @return list<array{string, string}> [child name, failure message] per replay
+     */
+    private function replays(array $children): array
+    {
+        $replays = [];
+        foreach ($children as $name => $child) {
+            self::assertIsArray($child['retries'] ?? null, "{$name} reports its retries");
+            foreach ($child['retries'] as $failure) {
+                $replays[] = [$name, (string) $failure];
+            }
+        }
+
+        return $replays;
     }
 }

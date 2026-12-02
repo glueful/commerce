@@ -44,13 +44,19 @@
  * Every action waits `args.startDelayMs` (default 0) before it starts.
  *
  * Every action reports `attempts` (how many times the outermost frame ran the
- * work; > 1 means a retryable failure was replayed) and microtime(true)
- * timestamps on the shared host clock: `startedAt` (before the work),
- * `heldAt` (work done, transaction still open), `releasedAt` (just before the
- * commit) and `committedAt`.
+ * work; > 1 means a retryable failure was replayed) and `retries` (the failure
+ * message behind each replay, e.g. a deadlock's SQLSTATE 40P01 / MySQL 1213),
+ * both from ONE explicit hook: the framework TransactionManager's own
+ * "retrying" log entry, written once per replay by whichever frame is
+ * outermost (the child's, or a standalone service call's own). Nothing is
+ * counted from the queries the code under test happens to make, and nothing
+ * is read from server-wide statistics.
+ * Also microtime(true) timestamps on the shared host clock: `startedAt`
+ * (before the work), `heldAt` (work done, transaction still open),
+ * `releasedAt` (just before the commit) and `committedAt`.
  *
- * stdout: {"ok":true, ...result, attempts, timestamps} or
- * {"ok":false,"exceptionClass":"...","message":"..."}.
+ * stdout: {"ok":true, ...result, attempts, retries, timestamps} or
+ * {"ok":false,"exceptionClass":"...","message":"...", attempts, retries}.
  */
 
 declare(strict_types=1);
@@ -65,6 +71,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Psr\Container\ContainerInterface;
 
@@ -75,6 +82,7 @@ $config = json_decode($configJson, true, 512, JSON_THROW_ON_ERROR);
 $args = json_decode($argsJson, true, 512, JSON_THROW_ON_ERROR);
 
 $connection = new Connection($config);
+$replays = TransactionLogSpy::attach($connection);
 $container = new class ($connection) implements ContainerInterface {
     public function __construct(private Connection $connection)
     {
@@ -110,21 +118,6 @@ $tenants = new class ($tenant) implements CurrentTenantResolver {
     }
 };
 
-/**
- * Counts how often InventoryService::transfer()'s transaction body runs: it
- * looks the source location up through this repository exactly once per run.
- */
-$attemptCounter = new class extends StockLocationRepository {
-    public int $finds = 0;
-
-    public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
-    {
-        $this->finds++;
-
-        return parent::find($context, $tenant, $uuid);
-    }
-};
-
 $locationRepository = new StockLocationRepository();
 $resolver = new StockLocationResolver($locationRepository);
 $stock = new StockRepository(null, $resolver);
@@ -133,7 +126,7 @@ $inventory = new InventoryService(
     $tenants,
     locations: $resolver,
     transfers: new StockTransferRepository(),
-    locationRepository: $attemptCounter,
+    locationRepository: $locationRepository,
 );
 $locations = new StockLocationService($locationRepository, $resolver, $tenants);
 
@@ -225,22 +218,13 @@ $work = match ($action) {
  * hold_archive: archive() refuses to run inside an open transaction (A17), so it
  * runs standalone and holds from INSIDE its own transaction: this repository
  * sleeps `sleepMs` right after the archived status is written, before commit.
- * `attempts` counts archive's locking reads of the row (one per run).
  */
 $archiveHold = new class ((int) ($args['sleepMs'] ?? 0)) extends StockLocationRepository {
-    public int $runs = 0;
     /** @var array<string,float> */
     public array $timings = [];
 
     public function __construct(private int $sleepMs)
     {
-    }
-
-    public function findForUpdate(ApplicationContext $context, string $tenant, string $uuid): ?array
-    {
-        $this->runs++;
-
-        return parent::findForUpdate($context, $tenant, $uuid);
     }
 
     public function updateGuarded(
@@ -272,7 +256,6 @@ try {
         $out = [
             'ok' => true,
             'status' => (string) $archived['status'],
-            'attempts' => $archiveHold->runs,
             'startedAt' => $startedAt,
             'heldAt' => $archiveHold->timings['heldAt'] ?? null,
             'releasedAt' => $archiveHold->timings['releasedAt'] ?? null,
@@ -287,17 +270,14 @@ try {
             'ok' => true,
             'transferUuid' => (string) $result['transfer']['uuid'],
             'replayed' => $result['replayed'],
-            'attempts' => $attemptCounter->finds,
             'startedAt' => $startedAt,
             'committedAt' => $committedAt,
         ];
     } else {
         usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
-        $attempts = 0;
         $timings = [];
         $startedAt = microtime(true);
-        $result = $connection->transaction(static function () use ($work, $args, &$attempts, &$timings): array {
-            $attempts++;
+        $result = $connection->transaction(static function () use ($work, $args, &$timings): array {
             $result = $work();
             $timings['heldAt'] = microtime(true);
             usleep((int) $args['sleepMs'] * 1000);
@@ -306,7 +286,6 @@ try {
             return $result;
         });
         $out = ['ok' => true] + $result + [
-            'attempts' => $attempts,
             'startedAt' => $startedAt,
             'heldAt' => $timings['heldAt'],
             'releasedAt' => $timings['releasedAt'],
@@ -316,5 +295,7 @@ try {
 } catch (\Throwable $e) {
     $out = ['ok' => false, 'exceptionClass' => $e::class, 'message' => $e->getMessage()];
 }
+$out['retries'] = $replays->retries();
+$out['attempts'] = 1 + count($out['retries']);
 
 echo json_encode($out, JSON_THROW_ON_ERROR);
