@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Migrations;
 
+use Glueful\Database\Connection;
 use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations;
 use Glueful\Extensions\Commerce\Schema\CommerceSchemaVerifier;
@@ -21,18 +22,27 @@ final class StockLocationsMigrationTest extends CommerceTestCase
 {
     private function seedPre024Install(): void
     {
-        $schema = $this->connection->getSchemaBuilder();
+        $this->seedPre024On($this->connection, '', 'ten00000001', '00000000');
+    }
+
+    /**
+     * Rolls 024 back on $c, seeds a pre-024 install for two tenants, and re-runs 024.
+     * `$tag` (8 chars) keeps every seeded uuid unique on a shared database.
+     */
+    private function seedPre024On(Connection $c, string $tenantA, string $tenantB, string $tag): void
+    {
+        $schema = $c->getSchemaBuilder();
         (new CreateStockLocations())->down($schema);
 
-        $pdo = $this->connection->getPDO();
+        $pdo = $c->getPDO();
         $stock = $pdo->prepare(
             'INSERT INTO commerce_stock (uuid, tenant_uuid, variant_uuid, quantity, tracked) VALUES (?, ?, ?, ?, ?)'
         );
         foreach (
             [
-                ['stk000000001', '', 'var000000001', 7, true],
-                ['stk000000002', '', 'var000000002', 5, false],
-                ['stk000000003', 'ten00000001', 'var000000003', 4, true],
+                ['stk' . $tag . '1', $tenantA, 'var' . $tag . '1', 7, true],
+                ['stk' . $tag . '2', $tenantA, 'var' . $tag . '2', 5, false],
+                ['stk' . $tag . '3', $tenantB, 'var' . $tag . '3', 4, true],
             ] as [$uuid, $tenant, $variant, $quantity, $tracked]
         ) {
             $stock->bindValue(1, $uuid);
@@ -43,24 +53,24 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             $stock->execute();
         }
 
-        $this->connection->table('commerce_stock_movements')->insert([
-            'uuid' => 'mov000000001', 'tenant_uuid' => '', 'variant_uuid' => 'var000000001',
+        $c->table('commerce_stock_movements')->insert([
+            'uuid' => 'mov' . $tag . '1', 'tenant_uuid' => $tenantA, 'variant_uuid' => 'var' . $tag . '1',
             'delta' => 7, 'reason' => 'restock',
         ]);
-        $this->connection->table('commerce_stock_movements')->insert([
-            'uuid' => 'mov000000002', 'tenant_uuid' => 'ten00000001', 'variant_uuid' => 'var000000003',
+        $c->table('commerce_stock_movements')->insert([
+            'uuid' => 'mov' . $tag . '2', 'tenant_uuid' => $tenantB, 'variant_uuid' => 'var' . $tag . '3',
             'delta' => 4, 'reason' => 'restock',
         ]);
 
-        foreach ([['ord000000001', ''], ['ord000000002', 'ten00000001']] as [$order, $tenant]) {
-            $this->connection->table('commerce_orders')->insert([
+        foreach ([['ord' . $tag . '1', $tenantA], ['ord' . $tag . '2', $tenantB]] as [$order, $tenant]) {
+            $c->table('commerce_orders')->insert([
                 'uuid' => $order, 'tenant_uuid' => $tenant, 'order_number' => 'N-' . $order,
                 'email' => 'a@example.com', 'guest_token_hash' => str_repeat('a', 64),
                 'currency' => 'USD', 'subtotal' => 100, 'grand_total' => 100,
             ]);
-            $this->connection->table('commerce_order_lines')->insert([
+            $c->table('commerce_order_lines')->insert([
                 'uuid' => 'lin' . substr($order, 3), 'order_uuid' => $order,
-                'variant_uuid' => 'var000000001', 'product_name' => 'P', 'sku' => 'S',
+                'variant_uuid' => 'var' . $tag . '1', 'product_name' => 'P', 'sku' => 'S',
                 'option_values' => '{}', 'unit_price' => 100, 'quantity' => 1, 'line_total' => 100,
             ]);
         }
@@ -68,23 +78,30 @@ final class StockLocationsMigrationTest extends CommerceTestCase
         (new CreateStockLocations())->up($schema);
     }
 
-    /** @return array<string,string> tenant => default location uuid */
-    private function defaults(): array
+    /** @return array<string,string> tenant => default location uuid (for the named tenants) */
+    private function defaults(?Connection $c = null, ?array $tenants = null): array
     {
         $out = [];
-        foreach ($this->connection->table('commerce_stock_locations')->get() as $row) {
-            $out[(string) $row['tenant_uuid']] = (string) $row['uuid'];
+        foreach (($c ?? $this->connection)->table('commerce_stock_locations')->get() as $row) {
+            if ($tenants === null || in_array((string) $row['tenant_uuid'], $tenants, true)) {
+                $out[(string) $row['tenant_uuid']] = (string) $row['uuid'];
+            }
         }
         return $out;
     }
 
-    public function testBackfillCreatesOneDefaultPerTenantWithStock(): void
+    /**
+     * Asserts the whole backfill outcome for the two seeded tenants on $c.
+     */
+    private function assertBackfilled(Connection $c, string $tenantA, string $tenantB, string $tag): void
     {
-        $this->seedPre024Install();
-
-        $rows = $this->connection->table('commerce_stock_locations')->get();
-        self::assertCount(2, $rows);
-        foreach ($rows as $row) {
+        $tenants = [$tenantA, $tenantB];
+        $locations = array_values(array_filter(
+            $c->table('commerce_stock_locations')->get(),
+            static fn (array $r): bool => in_array((string) $r['tenant_uuid'], $tenants, true)
+        ));
+        self::assertCount(2, $locations);
+        foreach ($locations as $row) {
             self::assertSame('MAIN', $row['code']);
             self::assertSame('Main', $row['name']);
             self::assertSame('store', $row['kind']);
@@ -93,46 +110,53 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             self::assertSame(0, (int) $row['revision']);
             self::assertSame(12, strlen((string) $row['uuid']));
         }
-        self::assertSame(['', 'ten00000001'], array_keys($this->defaults()));
-    }
+        $defaults = $this->defaults($c, $tenants);
+        $seen = array_keys($defaults);
+        sort($seen);
+        self::assertSame($tenants, $seen);
 
-    public function testBackfillCopiesTrackedTotalsIntoDefaultLevels(): void
-    {
-        $this->seedPre024Install();
-        $defaults = $this->defaults();
-
-        $levels = $this->connection->table('commerce_stock_levels')->get();
+        $levels = array_values(array_filter(
+            $c->table('commerce_stock_levels')->get(),
+            static fn (array $r): bool => in_array((string) $r['tenant_uuid'], $tenants, true)
+        ));
         $byKey = [];
         foreach ($levels as $level) {
             $byKey[$level['tenant_uuid'] . '|' . $level['variant_uuid'] . '|' . $level['location_uuid']]
                 = (int) $level['quantity'];
             self::assertSame(12, strlen((string) $level['uuid']));
         }
-        self::assertSame([
-            '|var000000001|' . $defaults[''] => 7,
-            'ten00000001|var000000003|' . $defaults['ten00000001'] => 4,
-        ], $byKey);
+        ksort($byKey);
+        $expected = [
+            $tenantA . '|var' . $tag . '1|' . $defaults[$tenantA] => 7,
+            $tenantB . '|var' . $tag . '3|' . $defaults[$tenantB] => 4,
+        ];
+        ksort($expected);
+        self::assertSame($expected, $byKey);
         self::assertCount(2, array_unique(array_column($levels, 'uuid')));
-    }
 
-    public function testBackfillStampsMovementsOrdersAndLinesWithTheTenantDefault(): void
-    {
-        $this->seedPre024Install();
-        $defaults = $this->defaults();
-
-        foreach ($this->connection->table('commerce_stock_movements')->get() as $row) {
+        foreach ($c->table('commerce_stock_movements')->whereIn('tenant_uuid', $tenants)->get() as $row) {
             self::assertSame($defaults[(string) $row['tenant_uuid']], $row['location_uuid']);
         }
         $orderTenant = [];
-        foreach ($this->connection->table('commerce_orders')->get() as $row) {
+        foreach ($c->table('commerce_orders')->whereIn('tenant_uuid', $tenants)->get() as $row) {
             $orderTenant[(string) $row['uuid']] = (string) $row['tenant_uuid'];
             self::assertSame($defaults[(string) $row['tenant_uuid']], $row['stock_location_uuid']);
         }
-        $lines = $this->connection->table('commerce_order_lines')->get();
+        self::assertCount(2, $orderTenant);
+        $lines = $c->table('commerce_order_lines')->whereIn('order_uuid', array_keys($orderTenant))->get();
         self::assertCount(2, $lines);
         foreach ($lines as $row) {
             self::assertSame($defaults[$orderTenant[(string) $row['order_uuid']]], $row['stock_location_uuid']);
         }
+    }
+
+    public function testBackfillCreatesDefaultsLevelsAndStampsOnSqlite(): void
+    {
+        $this->seedPre024Install();
+
+        $this->assertBackfilled($this->connection, '', 'ten00000001', '00000000');
+        // The untracked variant never gets a level row.
+        self::assertCount(2, $this->connection->table('commerce_stock_levels')->get());
     }
 
     public function testUpIsIdempotentAndDownDropsEverything(): void
@@ -192,5 +216,62 @@ final class StockLocationsMigrationTest extends CommerceTestCase
 
         (new CreateStockLocations())->down($this->connection->getSchemaBuilder());
         self::assertFalse($verifier->verify($this->connection, '024_CreateStockLocations.php'));
+    }
+
+    public function testBackfillOnPostgresql(): void
+    {
+        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+            self::markTestSkipped('Requires a PostgreSQL test lane.');
+        }
+
+        $c = new Connection([
+            'engine' => 'pgsql',
+            'pgsql' => [
+                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
+                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
+                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
+                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
+                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
+                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
+            ],
+            'pooling' => ['enabled' => false],
+        ]);
+        $schema = $c->getSchemaBuilder();
+        foreach (static::MIGRATIONS as $migration) {
+            (new $migration())->up($schema);
+        }
+
+        $tenants = ['pgloc0000001', 'pgloc0000002'];
+        $tag = 'pglane00';
+        $purge = function () use ($c, $schema, $tenants): void {
+            $orders = array_column($c->table('commerce_orders')->whereIn('tenant_uuid', $tenants)->get(), 'uuid');
+            if ($orders !== []) {
+                $c->table('commerce_order_lines')->whereIn('order_uuid', $orders)->delete();
+            }
+            foreach (
+                [
+                    'commerce_orders', 'commerce_stock_movements', 'commerce_stock',
+                    'commerce_stock_levels', 'commerce_stock_locations', 'commerce_stock_transfers',
+                ] as $table
+            ) {
+                if ($schema->hasTable($table)) {
+                    $c->table($table)->whereIn('tenant_uuid', $tenants)->delete();
+                }
+            }
+        };
+
+        $purge();
+        try {
+            $this->seedPre024On($c, $tenants[0], $tenants[1], $tag);
+            $this->assertBackfilled($c, $tenants[0], $tenants[1], $tag);
+
+            // Re-running 024 converges: no duplicate locations or levels.
+            (new CreateStockLocations())->up($schema);
+            $this->assertBackfilled($c, $tenants[0], $tenants[1], $tag);
+        } finally {
+            // Leave the shared database migrated through 024 with none of this test's rows.
+            (new CreateStockLocations())->up($schema);
+            $purge();
+        }
     }
 }
