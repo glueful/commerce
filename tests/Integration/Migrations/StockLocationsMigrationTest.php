@@ -75,6 +75,18 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             ]);
         }
 
+        // A pre-024 draft (no number) with a line: must stay unstamped (ruling R13).
+        $c->table('commerce_orders')->insert([
+            'uuid' => 'drf' . $tag . '1', 'tenant_uuid' => $tenantA, 'order_number' => null,
+            'status' => 'draft', 'email' => 'd@example.com', 'guest_token_hash' => str_repeat('d', 64),
+            'currency' => 'USD', 'subtotal' => 100, 'grand_total' => 100,
+        ]);
+        $c->table('commerce_order_lines')->insert([
+            'uuid' => 'dln' . $tag . '1', 'order_uuid' => 'drf' . $tag . '1',
+            'variant_uuid' => 'var' . $tag . '1', 'product_name' => 'P', 'sku' => 'S',
+            'option_values' => '{}', 'unit_price' => 100, 'quantity' => 1, 'line_total' => 100,
+        ]);
+
         (new CreateStockLocations())->up($schema);
     }
 
@@ -138,16 +150,81 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             self::assertSame($defaults[(string) $row['tenant_uuid']], $row['location_uuid']);
         }
         $orderTenant = [];
+        $drafts = [];
         foreach ($c->table('commerce_orders')->whereIn('tenant_uuid', $tenants)->get() as $row) {
+            if ($row['status'] === 'draft') {
+                $drafts[] = (string) $row['uuid'];
+                self::assertNull($row['stock_location_uuid'], 'a draft keeps "null = default at finalize"');
+                continue;
+            }
             $orderTenant[(string) $row['uuid']] = (string) $row['tenant_uuid'];
             self::assertSame($defaults[(string) $row['tenant_uuid']], $row['stock_location_uuid']);
         }
         self::assertCount(2, $orderTenant);
+        self::assertSame(['drf' . $tag . '1'], $drafts);
         $lines = $c->table('commerce_order_lines')->whereIn('order_uuid', array_keys($orderTenant))->get();
         self::assertCount(2, $lines);
         foreach ($lines as $row) {
             self::assertSame($defaults[$orderTenant[(string) $row['order_uuid']]], $row['stock_location_uuid']);
         }
+        $draftLines = $c->table('commerce_order_lines')->whereIn('order_uuid', $drafts)->get();
+        self::assertCount(1, $draftLines);
+        self::assertNull($draftLines[0]['stock_location_uuid'], 'a draft line stays unstamped');
+    }
+
+    /**
+     * Ruling R13 re-run guard: a variant whose only level row is at a NON-default location
+     * (its whole balance was moved off MAIN) must not get a second, total-sized level at
+     * MAIN when 024 runs again; a tracked variant with no level row at all still does.
+     */
+    private function assertRerunSkipsVariantLevelledElsewhere(Connection $c, string $tenant, string $tag): void
+    {
+        $main = $this->defaults($c, [$tenant])[$tenant];
+        $wh1 = 'wh1' . $tag . '0';
+        $c->table('commerce_stock_locations')->insert([
+            'uuid' => $wh1, 'tenant_uuid' => $tenant, 'name' => 'WH1', 'code' => 'WH1',
+            'kind' => 'warehouse', 'status' => 'active', 'default_marker' => null, 'revision' => 0,
+        ]);
+        // var..1 now lives only at WH1 (7 units, the whole total).
+        $c->table('commerce_stock_levels')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('variant_uuid', '=', 'var' . $tag . '1')
+            ->delete();
+        $c->table('commerce_stock_levels')->insert([
+            'uuid' => 'lvl' . $tag . '9', 'tenant_uuid' => $tenant, 'variant_uuid' => 'var' . $tag . '1',
+            'location_uuid' => $wh1, 'quantity' => 7,
+        ]);
+        // A tracked variant that has never been levelled (written by pre-1.15 code).
+        $stock = $c->getPDO()->prepare(
+            'INSERT INTO commerce_stock (uuid, tenant_uuid, variant_uuid, quantity, tracked) VALUES (?, ?, ?, ?, ?)'
+        );
+        $stock->bindValue(1, 'stk' . $tag . '4');
+        $stock->bindValue(2, $tenant);
+        $stock->bindValue(3, 'var' . $tag . '4');
+        $stock->bindValue(4, 3, \PDO::PARAM_INT);
+        $stock->bindValue(5, true, \PDO::PARAM_BOOL);
+        $stock->execute();
+
+        (new CreateStockLocations())->up($c->getSchemaBuilder());
+
+        $levels = [];
+        foreach ($c->table('commerce_stock_levels')->where('tenant_uuid', '=', $tenant)->get() as $row) {
+            $levels[$row['variant_uuid'] . '|' . $row['location_uuid']] = (int) $row['quantity'];
+        }
+        ksort($levels);
+        $expected = [
+            'var' . $tag . '1|' . $wh1 => 7,
+            'var' . $tag . '4|' . $main => 3,
+        ];
+        ksort($expected);
+        self::assertSame($expected, $levels);
+    }
+
+    public function testRerunDoesNotAddAMainLevelForAVariantLevelledOnlyElsewhere(): void
+    {
+        $this->seedPre024Install();
+
+        $this->assertRerunSkipsVariantLevelledElsewhere($this->connection, '', '00000000');
     }
 
     public function testBackfillCreatesDefaultsLevelsAndStampsOnSqlite(): void
@@ -268,6 +345,8 @@ final class StockLocationsMigrationTest extends CommerceTestCase
             // Re-running 024 converges: no duplicate locations or levels.
             (new CreateStockLocations())->up($schema);
             $this->assertBackfilled($c, $tenants[0], $tenants[1], $tag);
+
+            $this->assertRerunSkipsVariantLevelledElsewhere($c, $tenants[0], $tag);
         } finally {
             // Leave the shared database migrated through 024 with none of this test's rows.
             (new CreateStockLocations())->up($schema);

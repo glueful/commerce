@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Database\Migrations;
 
 use Glueful\Database\Migrations\MigrationInterface;
 use Glueful\Database\Schema\Interfaces\SchemaBuilderInterface;
+use Glueful\Extensions\Commerce\Orders\OrderScope;
 use Glueful\Helpers\Utils;
 
 /**
@@ -21,11 +22,17 @@ use Glueful\Helpers\Utils;
  *
  * BACKFILL: every tenant that has a `commerce_stock` row (the sentinel `''` included) gets a
  * default location (`MAIN`/`Main`/`store`), then tracked stock totals are copied into default
- * levels, and existing movements/orders/lines are stamped with their tenant's default. Exact,
- * not approximate: before this migration there was only one place. Location uuids are minted
- * in PHP per tenant (the tenant count is small); everything else is set-based. Every step is
- * guarded (missing default / missing level / NULL stamp only) so a re-run converges and never
- * duplicates or overwrites.
+ * levels, and existing movements and finalized orders/their lines are stamped with their
+ * tenant's default. Exact, not approximate: before this migration there was only one place.
+ * Draft orders and their lines are NOT stamped: an unstamped draft keeps meaning "claim from
+ * whatever is the default at finalize" (ruling R13). Location uuids are minted in PHP per
+ * tenant (the tenant count is small); everything else is set-based. Every step is guarded
+ * (missing default / variant with no level row at ANY location / NULL stamp only) so a re-run
+ * converges and never duplicates, overwrites or re-adds a balance a variant already holds
+ * elsewhere.
+ *
+ * MySQL: the level backfill uses `RAND()` inside `INSERT ... SELECT`, which is unsafe for
+ * statement-based replication; replicated setups need `binlog_format=ROW` (the MySQL 8 default).
  *
  * No foreign keys, matching the rest of the commerce schema.
  */
@@ -166,17 +173,20 @@ final class CreateStockLocations implements MigrationInterface
             . "SELECT {$levelUuid}, s.tenant_uuid, s.variant_uuid, ?, s.quantity FROM commerce_stock s "
             . "WHERE s.tenant_uuid = ? AND s.tracked = ? AND NOT EXISTS ("
             . "SELECT 1 FROM commerce_stock_levels l WHERE l.tenant_uuid = s.tenant_uuid "
-            . "AND l.variant_uuid = s.variant_uuid AND l.location_uuid = ?)"
+            . "AND l.variant_uuid = s.variant_uuid)"
         );
         $movements = $pdo->prepare(
             'UPDATE commerce_stock_movements SET location_uuid = ? WHERE tenant_uuid = ? AND location_uuid IS NULL'
         );
+        // Drafts stay unstamped (ruling R13): the same predicate every finalized-order reader uses.
+        $notDraft = OrderScope::excludeDraftsSql();
         $orders = $pdo->prepare(
-            'UPDATE commerce_orders SET stock_location_uuid = ? WHERE tenant_uuid = ? AND stock_location_uuid IS NULL'
+            'UPDATE commerce_orders SET stock_location_uuid = ? WHERE tenant_uuid = ? AND stock_location_uuid IS NULL '
+            . "AND {$notDraft}"
         );
         $lines = $pdo->prepare(
             'UPDATE commerce_order_lines SET stock_location_uuid = ? WHERE stock_location_uuid IS NULL '
-            . 'AND order_uuid IN (SELECT uuid FROM commerce_orders WHERE tenant_uuid = ?)'
+            . "AND order_uuid IN (SELECT uuid FROM commerce_orders WHERE tenant_uuid = ? AND {$notDraft})"
         );
 
         foreach ($tenants as $tenant) {
@@ -193,7 +203,6 @@ final class CreateStockLocations implements MigrationInterface
             $levels->bindValue(1, $location);
             $levels->bindValue(2, $tenant);
             $levels->bindValue(3, true, \PDO::PARAM_BOOL);
-            $levels->bindValue(4, $location);
             $levels->execute();
 
             $movements->execute([$location, $tenant]);
