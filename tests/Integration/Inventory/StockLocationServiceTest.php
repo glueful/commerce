@@ -179,6 +179,73 @@ final class StockLocationServiceTest extends CommerceTestCase
         self::assertSame('archived', $this->service->archive($this->context, $empty['uuid'])['status']);
     }
 
+    /**
+     * A20: create/update map a constraint violation to "Code is already in
+     * use." only when a re-read finds ANOTHER location holding the code. A
+     * different failure (here NOT NULL, which SQLite reports as the same parent
+     * class) propagates unchanged; a real collision is still the 422.
+     */
+    public function testCreateAndUpdateReportOnlyAConfirmedCodeCollision(): void
+    {
+        $this->resolver->defaultFor($this->context, '');
+        $hub = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
+
+        $failing = new class extends StockLocationRepository {
+            public function insert(\Glueful\Bootstrap\ApplicationContext $context, array $row): void
+            {
+                throw new NotNullConstraintViolationException(
+                    'NOT NULL constraint failed: commerce_stock_locations.name'
+                );
+            }
+
+            public function updateGuarded(
+                \Glueful\Bootstrap\ApplicationContext $context,
+                string $tenant,
+                string $uuid,
+                int $revision,
+                array $changes,
+            ): bool {
+                throw new NotNullConstraintViolationException(
+                    'NOT NULL constraint failed: commerce_stock_locations.name'
+                );
+            }
+        };
+        $service = new StockLocationService($failing, $this->resolver, new SentinelTenantResolver());
+
+        foreach (
+            [
+                'create' => fn () => $service->create($this->context, ['name' => 'New', 'code' => 'NEWC']),
+                'update' => fn () => $service->update($this->context, $hub['uuid'], 0, ['code' => 'NEWC']),
+            ] as $call => $attempt
+        ) {
+            try {
+                $attempt();
+                self::fail("{$call}: expected the constraint failure.");
+            } catch (ValidationException) {
+                self::fail("{$call}: a non-code constraint failure must not be reported as a code collision.");
+            } catch (NotNullConstraintViolationException $e) {
+                self::assertStringContainsString('NOT NULL', $e->getMessage());
+            }
+        }
+
+        // A real collision is still the field error, on create and on update.
+        $depot = $this->service->create($this->context, ['name' => 'Depot', 'code' => 'DEPOT']);
+        foreach (
+            [
+                fn () => $this->service->create($this->context, ['name' => 'Again', 'code' => 'HUB']),
+                fn () => $this->service->update($this->context, $depot['uuid'], 0, ['code' => 'HUB']),
+            ] as $collide
+        ) {
+            try {
+                $collide();
+                self::fail('Expected the code collision.');
+            } catch (ValidationException $e) {
+                self::assertSame(['code' => ['Code is already in use.']], $e->errors());
+            }
+        }
+        self::assertSame('DEPOT', $this->locations->find($this->context, '', $depot['uuid'])['code']);
+    }
+
     public function testCreateRejectsBadKindAndNonStringFields(): void
     {
         foreach (

@@ -238,7 +238,15 @@ final class StockLocationServerLaneTest extends CommerceTestCase
                 match ($receipt) {
                     'increment' => $this->stock->increment($this->serverContext, $tenant, self::A, 2),
                     'adjust' => $inventory->adjustAt($this->serverContext, self::A, 2),
-                    'restock' => $this->stock->restock($this->serverContext, $tenant, self::A, 2, $wh2, 'cancel', 'ref'),
+                    'restock' => $this->stock->restock(
+                        $this->serverContext,
+                        $tenant,
+                        self::A,
+                        2,
+                        $wh2,
+                        'cancel',
+                        'ref'
+                    ),
                 };
             });
 
@@ -290,6 +298,44 @@ final class StockLocationServerLaneTest extends CommerceTestCase
                 self::assertFalse($sold, 'READ COMMITTED reads the new default, which holds nothing');
                 self::assertSame([$main => 3], $this->levelsOf($tenant, self::A));
             }
+        } finally {
+            $this->purgeStockTenant($this->server, $tenant);
+        }
+    }
+
+    /**
+     * A20 on the server engines: a real code collision (the unique index fires,
+     * the insert/update is undone at its inner savepoint, a share-locked re-read
+     * finds the holder) is still "Code is already in use.", and the transaction
+     * stays usable (PostgreSQL aborts a transaction on a failed statement).
+     */
+    public function testCodeCollisionIsConfirmedAndRefusedOnTheServer(): void
+    {
+        $tenant = 'slsvcodecoll';
+        $this->bootLane($tenant);
+
+        try {
+            $this->resolver->defaultFor($this->serverContext, $tenant);
+            $this->createLocation('HUB');
+            $depot = $this->createLocation('DEPOT');
+
+            foreach (
+                [
+                    fn () => $this->locationService->create($this->serverContext, ['name' => 'X', 'code' => 'HUB']),
+                    fn () => $this->locationService->update($this->serverContext, $depot, 0, ['code' => 'HUB']),
+                ] as $collide
+            ) {
+                try {
+                    $collide();
+                    self::fail('Expected the code collision.');
+                } catch (\Glueful\Validation\ValidationException $e) {
+                    self::assertSame(['code' => ['Code is already in use.']], $e->errors());
+                }
+            }
+            self::assertSame(
+                3,
+                $this->server->table('commerce_stock_locations')->where('tenant_uuid', '=', $tenant)->count()
+            );
         } finally {
             $this->purgeStockTenant($this->server, $tenant);
         }

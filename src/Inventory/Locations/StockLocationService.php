@@ -46,19 +46,21 @@ final class StockLocationService
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
             try {
-                $this->locations->insert($context, $fields + [
-                    'uuid' => $uuid,
-                    'tenant_uuid' => $tenant,
-                    'status' => 'active',
-                    'default_marker' => null,
-                    'revision' => 0,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
-            } catch (ConstraintViolationException) {
-                // No statement runs before refuse() rolls the savepoint back, so this is
-                // safe inside an aborted PostgreSQL transaction too.
-                StockWriteScope::refuse(ValidationException::forField('code', 'Code is already in use.'));
+                // Inner scope: a constraint failure is undone at its savepoint, so the
+                // confirming re-read below runs in a usable transaction (PostgreSQL too).
+                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
+                    $this->locations->insert($context, $fields + [
+                        'uuid' => $uuid,
+                        'tenant_uuid' => $tenant,
+                        'status' => 'active',
+                        'default_marker' => null,
+                        'revision' => 0,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                });
+            } catch (ConstraintViolationException $violation) {
+                $this->refuseIfCodeTaken($context, $tenant, $uuid, (string) $fields['code'], $violation);
             }
         });
 
@@ -77,9 +79,16 @@ final class StockLocationService
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $revision, $changes): void {
             try {
-                $claimed = $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes);
-            } catch (ConstraintViolationException) {
-                StockWriteScope::refuse(ValidationException::forField('code', 'Code is already in use.'));
+                /** @var bool $claimed */
+                $claimed = StockWriteScope::run(
+                    $context,
+                    fn (): bool => $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes)
+                );
+            } catch (ConstraintViolationException $violation) {
+                if (!isset($changes['code'])) {
+                    throw $violation;
+                }
+                $this->refuseIfCodeTaken($context, $tenant, $uuid, (string) $changes['code'], $violation);
             }
             if (!$claimed) {
                 StockWriteScope::refuse(
@@ -273,6 +282,30 @@ final class StockLocationService
         });
 
         return $this->require($context, $tenant, $uuid);
+    }
+
+    /**
+     * A11-style confirmation for create/update (A20): a constraint violation is
+     * "Code is already in use." (422) only when ANOTHER location of the tenant
+     * now holds `$code` (a shared locking read, so it is current on MySQL
+     * REPEATABLE READ too). Anything else (a NOT NULL failure, say: SQLite
+     * reports every constraint failure as the parent class) propagates
+     * unchanged. Runs inside the work's `run()`, after the failed write was
+     * undone at its inner savepoint.
+     */
+    private function refuseIfCodeTaken(
+        ApplicationContext $context,
+        string $tenant,
+        string $uuid,
+        string $code,
+        ConstraintViolationException $violation,
+    ): never {
+        $holder = $this->locations->findByCodeForShare($context, $tenant, $code);
+        if ($holder === null || (string) $holder['uuid'] === $uuid) {
+            throw $violation;
+        }
+
+        StockWriteScope::refuse(ValidationException::forField('code', 'Code is already in use.'));
     }
 
     /**

@@ -54,6 +54,18 @@ class StockLocationRepository
     }
 
     /**
+     * The tenant's location holding `$code`, by a SHARED locking read (a current
+     * read, so MySQL REPEATABLE READ cannot answer from an older snapshot): used
+     * to confirm that a unique violation really was a code collision.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function findByCodeForShare(ApplicationContext $context, string $tenant, string $code): ?array
+    {
+        return $this->read($context, 'tenant_uuid = ? AND code = ?', [$tenant, $code], self::LOCK_SHARE);
+    }
+
+    /**
      * Shared locking read of the tenant default ({@see self::LOCK_SHARE}). A
      * current read that holds the row against a concurrent `FOR UPDATE`
      * (makeDefault) until commit, while other shared readers proceed. SQLite
