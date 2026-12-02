@@ -135,6 +135,11 @@ final class AdminStockLocationController
     #[ApiResponse(422, description: 'Validation failed')]
     public function update(Request $request, string $uuid): Response
     {
+        // The path lookup comes first (R12): an unknown or foreign location is a 404
+        // whatever the body holds, never a 422 for a missing revision.
+        $this->locations->find($this->context, $this->tenants->tenantUuid($this->context), $uuid)
+            ?? throw new NotFoundException('Stock location not found.');
+
         $input = $this->input($request);
 
         try {

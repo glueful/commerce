@@ -133,6 +133,12 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
 
         self::assertSame(404, $this->call($router, 'GET', '/locations/nosuchlocat1')->getStatusCode());
         self::assertSame(404, $this->call($router, 'POST', '/locations/nosuchlocat1/archive')->getStatusCode());
+        // A7: an unknown path location is a 404 even when the body has no revision.
+        self::assertSame(404, $this->call($router, 'PATCH', '/locations/nosuchlocat1', ['name' => 'X'])->getStatusCode());
+        self::assertSame(
+            404,
+            $this->call($router, 'PATCH', '/locations/nosuchlocat1', ['revision' => 0, 'name' => 'X'])->getStatusCode()
+        );
         self::assertSame(422, $this->call($router, 'POST', '/locations', ['name' => 'No code'])->getStatusCode());
         self::assertSame(
             422,
