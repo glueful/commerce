@@ -1,0 +1,222 @@
+<?php
+
+/**
+ * Standalone subprocess for StockLocationRaceTest's real-pgsql race lane
+ * (stock locations Task 10, spec §11): runs one stock-location write in a
+ * genuinely separate OS process, database connection and session. The hold_*
+ * actions and change_default keep their transaction OPEN for `args.sleepMs`
+ * after the write, so the parent's concurrent write really contends with the
+ * uncommitted rows and locks instead of merely running afterwards.
+ *
+ * Same argv contract and stdout JSON shape as
+ * `Orders/fixtures/draft_finalization_race_child.php`.
+ *
+ * argv: 1=pgConfig JSON (with the framework `retry` config), 2=action, 3=args JSON
+ *
+ * Every args object carries `tenant`. Holding actions (begin, do the action,
+ * sleep `args.sleepMs` milliseconds, commit) run inside
+ * `Connection::transaction()`, the outermost frame that owns retry:
+ *  - hold_decrement: StockRepository::decrement(variant, quantity, location).
+ *    result: {"decremented": bool}
+ *  - hold_transfer: InventoryService::transfer(from, to, lines, key, reference).
+ *    result: {"transferUuid": "...", "replayed": bool}
+ *  - hold_increment: StockRepository::increment(variant, quantity, location|null).
+ *  - hold_adopt: hold_increment at the default location (location forced null);
+ *    on an un-levelled variant this is the lazy adoption (spec §7.3).
+ *  - hold_default: StockLocationResolver::defaultFor(). result: {"defaultUuid": "..."}
+ *  - change_default: StockLocationService::makeDefault(location).
+ *
+ * Non-holding action:
+ *  - transfer: InventoryService::transfer() called STANDALONE, so its own
+ *    `db()->transaction()` is the outermost frame and a deadlock replays the
+ *    whole transfer (spec §7.0, §7.6). Waits `args.startDelayMs` first.
+ *    result: {"transferUuid": "...", "replayed": bool}
+ *
+ * Every action reports `attempts` (how many times the outermost frame ran the
+ * work; > 1 means a retryable failure was replayed) and microtime(true)
+ * timestamps on the shared host clock: `startedAt` (before the work),
+ * `heldAt` (work done, transaction still open), `releasedAt` (just before the
+ * commit) and `committedAt`.
+ *
+ * stdout: {"ok":true, ...result, attempts, timestamps} or
+ * {"ok":false,"exceptionClass":"...","message":"..."}.
+ */
+
+declare(strict_types=1);
+
+require __DIR__ . '/../../../../vendor/autoload.php';
+
+use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Connection;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
+use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
+use Psr\Container\ContainerInterface;
+
+[, $pgConfigJson, $action, $argsJson] = $argv;
+/** @var array<string,mixed> $pgConfig */
+$pgConfig = json_decode($pgConfigJson, true, 512, JSON_THROW_ON_ERROR);
+/** @var array<string,mixed> $args */
+$args = json_decode($argsJson, true, 512, JSON_THROW_ON_ERROR);
+
+$connection = new Connection($pgConfig);
+$container = new class ($connection) implements ContainerInterface {
+    public function __construct(private Connection $connection)
+    {
+    }
+
+    public function get(string $id): mixed
+    {
+        if ($id === 'database' || $id === Connection::class) {
+            return $this->connection;
+        }
+
+        throw new \RuntimeException("Unknown service: {$id}");
+    }
+
+    public function has(string $id): bool
+    {
+        return $id === 'database' || $id === Connection::class;
+    }
+};
+$context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
+$context->setContainer($container);
+$context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../../config/commerce.php');
+
+$tenant = (string) $args['tenant'];
+$tenants = new class ($tenant) implements CurrentTenantResolver {
+    public function __construct(private string $tenant)
+    {
+    }
+
+    public function tenantUuid(ApplicationContext $context): string
+    {
+        return $this->tenant;
+    }
+};
+
+/**
+ * Counts how often InventoryService::transfer()'s transaction body runs: it
+ * looks the source location up through this repository exactly once per run.
+ */
+$attemptCounter = new class extends StockLocationRepository {
+    public int $finds = 0;
+
+    public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
+    {
+        $this->finds++;
+
+        return parent::find($context, $tenant, $uuid);
+    }
+};
+
+$locationRepository = new StockLocationRepository();
+$resolver = new StockLocationResolver($locationRepository);
+$stock = new StockRepository(null, $resolver);
+$inventory = new InventoryService(
+    $stock,
+    $tenants,
+    locations: $resolver,
+    transfers: new StockTransferRepository(),
+    locationRepository: $attemptCounter,
+);
+$locations = new StockLocationService($locationRepository, $resolver, $tenants);
+
+$nullableLocation = static fn (mixed $value): ?string => $value === null ? null : (string) $value;
+
+$transfer = static fn (): array => $inventory->transfer(
+    $context,
+    (string) $args['from'],
+    (string) $args['to'],
+    $args['lines'],
+    (string) $args['key'],
+    isset($args['reference']) ? (string) $args['reference'] : null
+);
+
+$work = match ($action) {
+    'hold_decrement' => static fn (): array => [
+        'decremented' => $stock->decrement(
+            $context,
+            $tenant,
+            (string) $args['variant'],
+            (int) $args['quantity'],
+            $nullableLocation($args['location'] ?? null)
+        ),
+    ],
+    'hold_transfer' => static function () use ($transfer): array {
+        $result = $transfer();
+
+        return ['transferUuid' => (string) $result['transfer']['uuid'], 'replayed' => $result['replayed']];
+    },
+    'hold_increment', 'hold_adopt' => static function () use (
+        $stock,
+        $context,
+        $tenant,
+        $args,
+        $action,
+        $nullableLocation
+    ): array {
+        $stock->increment(
+            $context,
+            $tenant,
+            (string) $args['variant'],
+            (int) $args['quantity'],
+            $action === 'hold_adopt' ? null : $nullableLocation($args['location'] ?? null)
+        );
+
+        return [];
+    },
+    'hold_default' => static fn (): array => ['defaultUuid' => $resolver->defaultFor($context, $tenant)],
+    'change_default' => static fn (): array => [
+        'defaultUuid' => (string) $locations->makeDefault($context, (string) $args['location'])['uuid'],
+    ],
+    'transfer' => null,
+    default => throw new \RuntimeException("Unknown action: {$action}"),
+};
+
+$out = [];
+
+try {
+    if ($action === 'transfer') {
+        usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
+        $startedAt = microtime(true);
+        $result = $transfer();
+        $committedAt = microtime(true);
+        $out = [
+            'ok' => true,
+            'transferUuid' => (string) $result['transfer']['uuid'],
+            'replayed' => $result['replayed'],
+            'attempts' => $attemptCounter->finds,
+            'startedAt' => $startedAt,
+            'committedAt' => $committedAt,
+        ];
+    } else {
+        $attempts = 0;
+        $timings = [];
+        $startedAt = microtime(true);
+        $result = $connection->transaction(static function () use ($work, $args, &$attempts, &$timings): array {
+            $attempts++;
+            $result = $work();
+            $timings['heldAt'] = microtime(true);
+            usleep((int) $args['sleepMs'] * 1000);
+            $timings['releasedAt'] = microtime(true);
+
+            return $result;
+        });
+        $out = ['ok' => true] + $result + [
+            'attempts' => $attempts,
+            'startedAt' => $startedAt,
+            'heldAt' => $timings['heldAt'],
+            'releasedAt' => $timings['releasedAt'],
+            'committedAt' => microtime(true),
+        ];
+    }
+} catch (\Throwable $e) {
+    $out = ['ok' => false, 'exceptionClass' => $e::class, 'message' => $e->getMessage()];
+}
+
+echo json_encode($out, JSON_THROW_ON_ERROR);
