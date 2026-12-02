@@ -30,7 +30,6 @@ final class StockLocationServiceTest extends CommerceTestCase
     public function testDefaultIsCreatedLazilyOnce(): void
     {
         $first = $this->resolver->defaultFor($this->context, '');
-        $this->resolver->forget('');
         $second = $this->resolver->defaultFor($this->context, '');
 
         self::assertSame($first, $second);
@@ -45,11 +44,115 @@ final class StockLocationServiceTest extends CommerceTestCase
     public function testDefaultRecoversWhenAnotherWriterWonTheInsert(): void
     {
         $winner = $this->resolver->freshDefaultFor($this->context, '');
-        // A second resolver (another request) has an empty memo and must adopt the existing row.
-        $other = new StockLocationResolver($this->locations);
 
-        self::assertSame($winner, $other->defaultFor($this->context, ''));
+        // The first (unlocked) read misses the winner, so the insert hits the unique
+        // index and the catch branch re-reads with a lock.
+        $blind = new class extends StockLocationRepository {
+            public int $lockedReads = 0;
+            private bool $missed = false;
+
+            public function findDefault(
+                \Glueful\Bootstrap\ApplicationContext $context,
+                string $tenant,
+                bool $forUpdate = false
+            ): ?array {
+                if (!$forUpdate && !$this->missed) {
+                    $this->missed = true;
+
+                    return null;
+                }
+                $this->lockedReads += $forUpdate ? 1 : 0;
+
+                return parent::findDefault($context, $tenant, $forUpdate);
+            }
+        };
+
+        $resolved = (new StockLocationResolver($blind))->defaultFor($this->context, '');
+
+        self::assertSame($winner, $resolved);
+        self::assertSame(1, $blind->lockedReads);
         self::assertCount(1, $this->connection->table('commerce_stock_locations')->get());
+    }
+
+    public function testMakeDefaultConflictsWhenARacingWriterHoldsTheDefault(): void
+    {
+        $this->resolver->defaultFor($this->context, '');
+        $target = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
+
+        // Sees no current default, so it skips the clear and the marker write hits the unique.
+        $blind = new class extends StockLocationRepository {
+            public function findDefault(
+                \Glueful\Bootstrap\ApplicationContext $context,
+                string $tenant,
+                bool $forUpdate = false
+            ): ?array {
+                return null;
+            }
+        };
+        $service = new StockLocationService($blind, $this->resolver, new SentinelTenantResolver());
+
+        try {
+            $service->makeDefault($this->context, $target['uuid']);
+            self::fail('Expected conflict.');
+        } catch (StockLocationConflictException) {
+            self::assertNull($this->locations->find($this->context, '', $target['uuid'])['default_marker']);
+        }
+    }
+
+    public function testCreateRejectsBadKindAndNonStringFields(): void
+    {
+        foreach (
+            [
+                ['name' => 'X', 'code' => 'OKK', 'kind' => 'depot'],
+                ['name' => 'X', 'code' => 'OKK', 'kind' => ['store']],
+                ['name' => ['x'], 'code' => 'OKK'],
+                ['name' => 'X', 'code' => ['OKK']],
+            ] as $input
+        ) {
+            try {
+                $this->service->create($this->context, $input);
+                self::fail('Invalid input accepted.');
+            } catch (ValidationException) {
+                self::assertTrue(true);
+            }
+        }
+    }
+
+    public function testMakeDefaultRejectsArchivedAndUnknownTargets(): void
+    {
+        $archived = $this->service->create($this->context, ['name' => 'Old', 'code' => 'OLD']);
+        $this->service->archive($this->context, $archived['uuid']);
+
+        try {
+            $this->service->makeDefault($this->context, $archived['uuid']);
+            self::fail('Archived made default.');
+        } catch (ValidationException) {
+            self::assertNull($this->locations->find($this->context, '', $archived['uuid'])['default_marker']);
+        }
+
+        $this->expectException(NotFoundException::class);
+        $this->service->makeDefault($this->context, 'unknown00000');
+    }
+
+    public function testServiceTreatsAnotherTenantsLocationAsNotFound(): void
+    {
+        $foreign = $this->resolver->freshDefaultFor($this->context, 'tenantother1');
+
+        foreach (
+            [
+                fn () => $this->service->update($this->context, $foreign, 0, ['name' => 'X']),
+                fn () => $this->service->archive($this->context, $foreign),
+                fn () => $this->service->unarchive($this->context, $foreign),
+                fn () => $this->service->makeDefault($this->context, $foreign),
+            ] as $call
+        ) {
+            try {
+                $call();
+                self::fail('Foreign location reachable.');
+            } catch (NotFoundException) {
+                self::assertTrue(true);
+            }
+        }
     }
 
     public function testCreateNormalisesCodeAndRejectsCaseDuplicate(): void
@@ -111,6 +214,7 @@ final class StockLocationServiceTest extends CommerceTestCase
     {
         $old = $this->resolver->defaultFor($this->context, '');
         $new = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
+        self::assertSame($old, $this->resolver->defaultFor($this->context, ''));
 
         $result = $this->service->makeDefault($this->context, $new['uuid']);
 

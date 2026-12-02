@@ -98,6 +98,18 @@ final class StockLocationService
     {
         $tenant = $this->tenants->tenantUuid($context);
 
+        try {
+            $this->moveDefaultMarker($context, $tenant, $uuid);
+        } catch (ConstraintViolationException) {
+            // A racing writer installed a default between our read and the marker write.
+            throw new StockLocationConflictException('Stock location was modified by another request.');
+        }
+
+        return $this->require($context, $tenant, $uuid);
+    }
+
+    private function moveDefaultMarker(ApplicationContext $context, string $tenant, string $uuid): void
+    {
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid): void {
             $target = $this->locations->findForUpdate($context, $tenant, $uuid)
                 ?? throw new NotFoundException('Stock location not found.');
@@ -133,10 +145,6 @@ final class StockLocationService
                 throw new StockLocationConflictException('Stock location was modified by another request.');
             }
         });
-
-        $this->resolver->forget($tenant);
-
-        return $this->require($context, $tenant, $uuid);
     }
 
     /** @return array<string,mixed> */
@@ -208,7 +216,7 @@ final class StockLocationService
         $fields = [];
 
         if ($requireAll || array_key_exists('name', $input)) {
-            $name = trim((string) ($input['name'] ?? ''));
+            $name = is_string($input['name'] ?? null) ? trim($input['name']) : '';
             if ($name === '' || mb_strlen($name) > 120) {
                 throw ValidationException::forField('name', 'Name is required (max 120 characters).');
             }
@@ -216,7 +224,7 @@ final class StockLocationService
         }
 
         if ($requireAll || array_key_exists('code', $input)) {
-            $code = strtoupper(trim((string) ($input['code'] ?? '')));
+            $code = is_string($input['code'] ?? null) ? strtoupper(trim($input['code'])) : '';
             if (preg_match('/^[A-Z0-9_-]{1,32}$/', $code) !== 1) {
                 throw ValidationException::forField('code', 'Code must be 1-32 characters of A-Z, 0-9, _ or -.');
             }
@@ -224,8 +232,8 @@ final class StockLocationService
         }
 
         if (array_key_exists('kind', $input) || $requireAll) {
-            $kind = (string) ($input['kind'] ?? 'store');
-            if (!in_array($kind, self::KINDS, true)) {
+            $kind = $input['kind'] ?? 'store';
+            if (!is_string($kind) || !in_array($kind, self::KINDS, true)) {
                 throw ValidationException::forField('kind', 'Kind must be store, warehouse or other.');
             }
             $fields['kind'] = $kind;

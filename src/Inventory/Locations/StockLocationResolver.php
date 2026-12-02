@@ -15,29 +15,27 @@ use Glueful\Validation\ValidationException;
  * Default-location resolution (stock locations spec §7.2). The default is
  * created lazily (name "Main", code `MAIN`, kind `store`) with a
  * savepoint-guarded insert relying on the `(tenant_uuid, default_marker)`
- * unique; on a duplicate the winner is re-read with a locking read. The memo
- * is per instance (per request): the default can change between requests.
+ * unique; on a duplicate the winner is re-read with a locking read. Nothing is
+ * memoised: the resolver is a shared singleton and the default can change
+ * (makeDefault) while a long-lived process keeps running.
  */
 final class StockLocationResolver
 {
-    /** @var array<string,string> */
-    private array $memo = [];
-
     public function __construct(private StockLocationRepository $locations)
     {
     }
 
     public function defaultFor(ApplicationContext $context, string $tenant): string
     {
-        return $this->memo[$tenant] ??= $this->freshDefaultFor($context, $tenant);
+        return $this->freshDefaultFor($context, $tenant);
     }
 
-    /** Same as {@see defaultFor()} but bypasses (and refreshes) the memo. */
+    /** Always reads the database; kept as a distinct name for adoption callers. */
     public function freshDefaultFor(ApplicationContext $context, string $tenant): string
     {
         $existing = $this->locations->findDefault($context, $tenant);
         if ($existing !== null) {
-            return $this->memo[$tenant] = (string) $existing['uuid'];
+            return (string) $existing['uuid'];
         }
 
         $uuid = Utils::generateNanoID();
@@ -59,7 +57,7 @@ final class StockLocationResolver
                 ]);
             });
 
-            return $this->memo[$tenant] = $uuid;
+            return $uuid;
         } catch (ConstraintViolationException $violation) {
             // Parent class on purpose: SQLite reports a duplicate as the bare
             // constraint code (see DraftAttemptRepository). The savepoint is
@@ -69,13 +67,8 @@ final class StockLocationResolver
                 throw $violation;
             }
 
-            return $this->memo[$tenant] = (string) $winner['uuid'];
+            return (string) $winner['uuid'];
         }
-    }
-
-    public function forget(string $tenant): void
-    {
-        unset($this->memo[$tenant]);
     }
 
     /**

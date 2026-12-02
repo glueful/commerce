@@ -11,7 +11,7 @@ use Glueful\Bootstrap\ApplicationContext;
  * Every method is tenant-scoped; `default_marker` is `1` on the tenant's
  * default location and NULL otherwise.
  */
-final class StockLocationRepository
+class StockLocationRepository
 {
     /**
      * @return array<string,mixed>|null
