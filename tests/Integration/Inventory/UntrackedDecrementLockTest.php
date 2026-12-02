@@ -50,9 +50,12 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
      * transaction is still open a second session can lock the stock row at
      * once (`FOR UPDATE NOWAIT` on PostgreSQL and MySQL 8.0; MySQL 5.7 has no
      * NOWAIT, so there the probe runs with `innodb_lock_wait_timeout = 1`).
-     * The second half is the MySQL-specific proof: InnoDB keeps a row lock
-     * taken inside a savepoint after `ROLLBACK TO SAVEPOINT`, so a locking read
-     * inside the decrement's scope would still be held here.
+     * The query log is what guards A5 (no locking read for an untracked
+     * variant). The lock probe is only a regression guard: `ROLLBACK TO
+     * SAVEPOINT` releases the row locks taken after the savepoint on
+     * PostgreSQL and on InnoDB (measured on MySQL 5.7 and 8.0), so a locking
+     * read undone inside the decrement's own scope would not be seen here; it
+     * catches a lock still held by the open transaction.
      */
     public function testUntrackedDecrementHoldsNoRowLock(): void
     {
