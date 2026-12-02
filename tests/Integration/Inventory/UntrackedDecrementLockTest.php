@@ -8,6 +8,7 @@ use Glueful\Database\Connection;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
@@ -15,9 +16,16 @@ use Glueful\Extensions\Commerce\Tests\Support\ServerRaceLane;
 
 /**
  * A5: a decrement of an untracked variant decides "not claimable" from a
- * plain read and takes no row lock. On MySQL a `FOR UPDATE` taken inside the
- * decrement's savepoint would outlive the savepoint rollback and stay held
- * until the caller's transaction ends.
+ * plain read and takes no row lock at all (no locking read is issued).
+ *
+ * The MySQL motivation for A5 was that InnoDB keeps a row lock taken after a
+ * savepoint once the savepoint is rolled back (as the MySQL manual's SAVEPOINT
+ * page says). Measured on MySQL 5.7.44 and 8.0.44 it does not: ROLLBACK TO
+ * SAVEPOINT releases the record, gap and duplicate-key locks taken after the
+ * savepoint, exactly as PostgreSQL does. {@see self::testAnUndoneScopeReleasesTheRowLockItsWorkTook()}
+ * pins that on every server lane, so the old code's lock (taken inside the
+ * decrement's own scope) was released by its undo on both engines; the
+ * query-log assertion is what guards A5.
  */
 final class UntrackedDecrementLockTest extends CommerceTestCase
 {
@@ -82,6 +90,51 @@ final class UntrackedDecrementLockTest extends CommerceTestCase
             }
         } finally {
             $server->getPDO()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [\PDOStatement::class]);
+            $this->purgeStockTenant($server, $tenant);
+        }
+    }
+
+    /**
+     * Engine fact the stock write scope relies on for concurrency (and the
+     * reason A5 is not RED on a server lane): a locking read made by work that
+     * {@see StockWriteScope::run()} then undoes (abort, refusal) is released by
+     * the savepoint rollback, while the caller's transaction stays open. So a
+     * refused claim inside a checkout does not keep its rows locked until the
+     * checkout commits. Measured on PostgreSQL, MySQL 5.7.44 and 8.0.44.
+     */
+    public function testAnUndoneScopeReleasesTheRowLockItsWorkTook(): void
+    {
+        $tenant = 'untrkdectn02';
+        $server = $this->migratedConnection($this->laneConfig());
+        $context = $this->laneContext($server);
+        $other = new Connection($this->laneConfig());
+        $this->purgeStockTenant($server, $tenant);
+
+        try {
+            $stock = new StockRepository(null, new StockLocationResolver(new StockLocationRepository()));
+            $stock->ensureRow($context, $tenant, self::UNTRACKED, false);
+
+            $manager = $server->getTransactionManager();
+            $manager->begin();
+            try {
+                $undone = StockWriteScope::run($context, static function () use ($server, $tenant): bool {
+                    $server->getPDO()->prepare(
+                        'SELECT quantity FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ? FOR UPDATE'
+                    )->execute([$tenant, self::UNTRACKED]);
+
+                    StockWriteScope::abort(true);
+                });
+                self::assertTrue($undone);
+                self::assertSame(1, $manager->getLevel(), 'the caller\'s transaction is still open');
+
+                self::assertTrue(
+                    $this->lockRowWithoutWaiting($other, $tenant, self::UNTRACKED),
+                    'the undone scope released the row lock its work took'
+                );
+            } finally {
+                $manager->rollback();
+            }
+        } finally {
             $this->purgeStockTenant($server, $tenant);
         }
     }

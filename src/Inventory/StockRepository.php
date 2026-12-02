@@ -128,8 +128,9 @@ final class StockRepository
 
         // An untracked (or missing) row can never be claimed. Decided by a plain read,
         // before any scope or locking read: adoption's `FOR UPDATE` on the stock row
-        // would otherwise run first, and MySQL keeps a row lock taken after a
-        // savepoint even when the savepoint is rolled back.
+        // would otherwise run first and block other writers of the row for nothing.
+        // (The scope's undo would release it: PostgreSQL and MySQL 5.7/8.0 both drop
+        // row locks taken after a savepoint on ROLLBACK TO SAVEPOINT, measured.)
         if ($this->trackedState($context, $tenant, $variantUuid) !== true) {
             return false;
         }
