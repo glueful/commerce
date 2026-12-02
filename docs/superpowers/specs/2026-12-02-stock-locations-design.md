@@ -318,7 +318,13 @@ production assertions must not change.
   be the snapshot's previous default, a legitimate serialization of the sale before the default
   change, and claims at an archived location are allowed (R6).
 - Lock order: a receipt's location row (shared) before any level row, level row(s) before the
-  total row (adoption excepted, §7.3). Location lifecycle operations (`archive`, `unarchive`,
+  total row. Adoption (§7.3) inverts both: it locks the total row `FOR UPDATE` first, then reads
+  the variant's (empty) level range with a locking read, then share-locks the default row. A
+  `null`-location receipt or adjustment has already share-locked the default before any stock row
+  (R20), and its adoption reuses that lock and never resolves the default a second time; an
+  explicit-location write or a claim that adopts takes the default's shared lock after the total
+  row. So a transaction that waits for the default row can hold a stock row (the cycle cases
+  below). Location lifecycle operations (`archive`, `unarchive`,
   `update`) lock one location row and never wait on a stock or level row afterwards; `makeDefault`
   locks the target and then the current default. A multi-statement transaction that already
   holds stock rows and then makes a receipt at another location (e.g. a multi-line refund
