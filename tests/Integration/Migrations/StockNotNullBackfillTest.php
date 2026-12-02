@@ -14,7 +14,7 @@ use Glueful\Extensions\Commerce\Inventory\StockIntegrityException;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Psr\Container\ContainerInterface;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 
 /**
  * Rider 2 (admin-order-creation cycle 2, Task 2): `commerce_stock.quantity`/`tracked`
@@ -470,9 +470,15 @@ final class StockNotNullBackfillTest extends CommerceTestCase
     // Helpers
     // =====================================================================
 
+    /**
+     * PostgreSQL only: these pin convergence on the engine the rider was written
+     * for, and {@see self::preMigrationConnection()} drops and recreates the lane's
+     * shared `commerce_stock` table. The lane config and connections come from
+     * {@see ServerLane} (C9/C14).
+     */
     private function skipUnlessPgsql(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+        if (ServerLane::driver() !== 'pgsql') {
             self::markTestSkipped('Requires a PostgreSQL test lane to prove migration convergence is portable.');
         }
     }
@@ -480,18 +486,7 @@ final class StockNotNullBackfillTest extends CommerceTestCase
     /** @return array<string,mixed> */
     private function pgConfig(): array
     {
-        return [
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-        ];
+        return ServerLane::config(false);
     }
 
     /**
@@ -526,41 +521,11 @@ final class StockNotNullBackfillTest extends CommerceTestCase
 
     private function migratedPgConnection(): Connection
     {
-        $connection = new Connection($this->pgConfig());
-        $schema = $connection->getSchemaBuilder();
-        foreach (self::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
-
-        return $connection;
+        return ServerLane::migratedConnection(false);
     }
 
     private function contextFor(Connection $connection): ApplicationContext
     {
-        $container = new class ($connection) implements ContainerInterface {
-            public function __construct(private Connection $connection)
-            {
-            }
-
-            public function get(string $id): mixed
-            {
-                if ($id === 'database' || $id === Connection::class) {
-                    return $this->connection;
-                }
-
-                throw new \RuntimeException("Unknown service: {$id}");
-            }
-
-            public function has(string $id): bool
-            {
-                return $id === 'database' || $id === Connection::class;
-            }
-        };
-
-        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
-        $context->setContainer($container);
-        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../config/commerce.php');
-
-        return $context;
+        return ServerLane::context($connection);
     }
 }
