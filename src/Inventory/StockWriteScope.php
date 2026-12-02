@@ -31,6 +31,18 @@ use PDO;
  *   (retryable ones included) propagate unchanged to the outermost frame,
  *   which replays the whole operation.
  *
+ * Never nest a `Connection::transaction()` around a stock write (or inside
+ * one): the framework retries a retryable failure at EVERY transaction frame,
+ * nested ones included, and a nested frame retries at the savepoint level, in
+ * the same transaction and the same (possibly stale) MySQL snapshot. An
+ * app-raised retryable failure leaves that savepoint in place, so the nested
+ * frame replays deterministically into the same failure, burns the retry
+ * budget it shares with the outermost frame (with the production backoff
+ * sleeps, while holding locks), and the outermost frame can no longer replay
+ * the operation from a fresh transaction. Open the outermost transaction with
+ * `run()` (or one `db()->transaction()` at the request boundary) and let
+ * everything inside it use `run()`.
+ *
  * Rules for `$work`:
  * - it takes no arguments;
  * - it must not call `db()->transaction()`: inner savepoints in stock code

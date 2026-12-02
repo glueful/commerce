@@ -160,6 +160,14 @@ retry from). Therefore every multi-statement stock write follows one rule:
 - **Never catch retryable failures** (deadlock, lock timeout, serialization failure) inside
   stock code. They propagate unchanged to the outermost transaction, which replays the entire
   operation (whole checkout / finalize / transfer), not just the stock step.
+- **Never nest `Connection::transaction()` around a stock write.** The framework retries a
+  retryable failure at every transaction frame, nested ones included, and a nested frame retries
+  at the savepoint level: in the same transaction and the same (possibly stale) MySQL snapshot.
+  For an app-raised retryable failure the savepoint survives, so the nested frame replays into
+  the same failure, burns the retry budget it shares with the outermost frame (with production
+  backoff sleeps, while holding locks), and the outermost frame can no longer replay the
+  operation from a fresh transaction. Nested stock work goes through `StockWriteScope::run()`,
+  whose savepoints never retry.
 - Duplicate-key handling (level rows, default location, transfer ledger) = savepoint-guarded
   insert, on unique violation roll back to the savepoint and re-read with a locking read. Never
   `ensureRow`'s catch-and-re-read without a savepoint (unsafe inside a PostgreSQL transaction).
