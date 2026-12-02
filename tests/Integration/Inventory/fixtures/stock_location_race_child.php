@@ -31,7 +31,7 @@
  *  - change_default: StockLocationService::makeDefault(location).
  *  - hold_archive: StockLocationService::archive(location), run STANDALONE (it
  *    refuses an open transaction) and held from inside its own transaction
- *    (see $archiveHold below). result: {"status": "..."}
+ *    (see the hold_archive hook below). result: {"status": "..."}
  *  - hold_steps: runs `args.steps` in order inside ONE transaction, then holds.
  *    Each step is {op, ...}: `increment` / `decrement` (variant, quantity,
  *    location|null), `lock_stock` (variant: `SELECT ... FOR UPDATE` on its
@@ -83,6 +83,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
+use Glueful\Extensions\Commerce\Tests\Support\HookedStatement;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Psr\Container\ContainerInterface;
@@ -265,35 +266,28 @@ $work = match ($action) {
 
 /**
  * hold_archive: archive() refuses to run inside an open transaction (A17), so it
- * runs standalone and holds from INSIDE its own transaction: this repository
- * sleeps `sleepMs` right after the archived status is written, before commit.
+ * runs standalone and holds from INSIDE its own transaction: a statement hook
+ * on this connection ({@see HookedStatement}, so the real, final repository
+ * runs) sleeps `sleepMs` right after the archived status is written (the
+ * guarded UPDATE matched a row), before commit.
  */
-$archiveHold = new class ((int) ($args['sleepMs'] ?? 0), $signal) extends StockLocationRepository {
-    /** @var array<string,float> */
-    public array $timings = [];
-
-    public function __construct(private int $sleepMs, private \Closure $signal)
-    {
-    }
-
-    public function updateGuarded(
-        ApplicationContext $context,
-        string $tenant,
-        string $uuid,
-        int $revision,
-        array $changes,
-    ): bool {
-        $claimed = parent::updateGuarded($context, $tenant, $uuid, $revision, $changes);
-        if ($claimed && ($changes['status'] ?? null) === 'archived') {
-            $this->timings['heldAt'] = microtime(true);
-            ($this->signal)('held');
-            usleep($this->sleepMs * 1000);
-            $this->timings['releasedAt'] = microtime(true);
+$archiveTimings = [];
+if ($action === 'hold_archive') {
+    $sleepMs = (int) ($args['sleepMs'] ?? 0);
+    HookedStatement::install($connection->getPDO());
+    HookedStatement::afterExecute(
+        '/^UPDATE commerce_stock_locations SET status = \?/',
+        static function (PDOStatement $statement, array $params) use ($sleepMs, $signal, &$archiveTimings): void {
+            if (($params[0] ?? null) !== 'archived' || $statement->rowCount() === 0) {
+                return;
+            }
+            $archiveTimings['heldAt'] = microtime(true);
+            $signal('held');
+            usleep($sleepMs * 1000);
+            $archiveTimings['releasedAt'] = microtime(true);
         }
-
-        return $claimed;
-    }
-};
+    );
+}
 
 $out = [];
 
@@ -301,14 +295,13 @@ try {
     if ($action === 'hold_archive') {
         usleep((int) ($args['startDelayMs'] ?? 0) * 1000);
         $startedAt = microtime(true);
-        $archived = (new StockLocationService($archiveHold, $resolver, $tenants))
-            ->archive($context, (string) $args['location']);
+        $archived = $locations->archive($context, (string) $args['location']);
         $out = [
             'ok' => true,
             'status' => (string) $archived['status'],
             'startedAt' => $startedAt,
-            'heldAt' => $archiveHold->timings['heldAt'] ?? null,
-            'releasedAt' => $archiveHold->timings['releasedAt'] ?? null,
+            'heldAt' => $archiveTimings['heldAt'] ?? null,
+            'releasedAt' => $archiveTimings['releasedAt'] ?? null,
             'committedAt' => microtime(true),
         ];
     } elseif ($action === 'transfer') {

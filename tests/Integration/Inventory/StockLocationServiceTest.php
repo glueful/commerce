@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
 use Glueful\Database\Exceptions\NotNullConstraintViolationException;
+use Glueful\Database\Execution\QueryExecutor;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\LocationStatements;
 use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
 
@@ -42,71 +44,55 @@ final class StockLocationServiceTest extends CommerceTestCase
         self::assertSame(1, (int) $rows[0]['default_marker']);
     }
 
+    /**
+     * The duplicate branch of lazy default creation, with a real row: a
+     * concurrent writer's default (code HQ) is committed, but this caller's
+     * plain read answers as if it ran just before that commit (the statement
+     * hook drops its row). The insert then hits the default-marker unique, and
+     * the catch branch re-reads the default once and returns the winner.
+     * Server-side the same branch is raced for real by StockLocationRaceTest.
+     */
     public function testDefaultRecoversWhenAnotherWriterWonTheInsert(): void
     {
-        $winner = $this->resolver->freshDefaultFor($this->context, '');
+        $this->connection->table('commerce_stock_locations')->insert([
+            'uuid' => 'winnerhq0001',
+            'tenant_uuid' => '',
+            'name' => 'HQ',
+            'code' => 'HQ',
+            'kind' => 'store',
+            'status' => 'active',
+            'default_marker' => 1,
+            'revision' => 0,
+        ]);
+        $reads = LocationStatements::missFirstDefaultRead($this->connection->getPDO());
 
-        // The first (unlocked) read misses the winner, so the insert hits the unique
-        // index and the catch branch re-reads with a lock.
-        $blind = new class extends StockLocationRepository {
-            public int $lockedReads = 0;
-            private bool $missed = false;
+        $resolved = $this->resolver->defaultFor($this->context, '');
 
-            public function findDefault(
-                \Glueful\Bootstrap\ApplicationContext $context,
-                string $tenant,
-                bool $forUpdate = false
-            ): ?array {
-                if (!$forUpdate && !$this->missed) {
-                    $this->missed = true;
-
-                    return null;
-                }
-                $this->lockedReads += $forUpdate ? 1 : 0;
-
-                return parent::findDefault($context, $tenant, $forUpdate);
-            }
-        };
-
-        $resolved = (new StockLocationResolver($blind))->defaultFor($this->context, '');
-
-        self::assertSame($winner, $resolved);
-        self::assertSame(1, $blind->lockedReads);
-        self::assertCount(1, $this->connection->table('commerce_stock_locations')->get());
+        self::assertSame('winnerhq0001', $resolved);
+        self::assertSame([null, 'winnerhq0001'], $reads->getArrayCopy(), 'one missed read, then one re-read');
+        self::assertSame(['HQ'], array_column($this->connection->table('commerce_stock_locations')->get(), 'code'));
     }
 
+    /**
+     * makeDefault's locked read of the default answers as if the racing
+     * default committed just after it (the statement hook drops its row), so
+     * it skips the clear and the marker write hits the unique; the confirming
+     * re-read then sees the racing default: a conflict, and the target keeps
+     * no marker.
+     */
     public function testMakeDefaultConflictsWhenARacingWriterHoldsTheDefault(): void
     {
-        $this->resolver->defaultFor($this->context, '');
+        $main = $this->resolver->defaultFor($this->context, '');
         $target = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
-
-        // Its locked read of the default misses it (as if the racing default committed
-        // just after that read), so it skips the clear and the marker write hits the
-        // unique; the confirming re-read then sees the racing default.
-        $blind = new class extends StockLocationRepository {
-            private bool $missed = false;
-
-            public function findDefault(
-                \Glueful\Bootstrap\ApplicationContext $context,
-                string $tenant,
-                bool $forUpdate = false
-            ): ?array {
-                if (!$this->missed) {
-                    $this->missed = true;
-
-                    return null;
-                }
-
-                return parent::findDefault($context, $tenant, $forUpdate);
-            }
-        };
-        $service = new StockLocationService($blind, $this->resolver, new SentinelTenantResolver());
+        $reads = LocationStatements::missFirstDefaultRead($this->connection->getPDO());
 
         try {
-            $service->makeDefault($this->context, $target['uuid']);
+            $this->service->makeDefault($this->context, $target['uuid']);
             self::fail('Expected conflict.');
         } catch (StockLocationConflictException) {
+            self::assertSame([null, $main], $reads->getArrayCopy());
             self::assertNull($this->locations->find($this->context, '', $target['uuid'])['default_marker']);
+            self::assertSame(1, (int) $this->locations->find($this->context, '', $main)['default_marker']);
         }
     }
 
@@ -120,27 +106,16 @@ final class StockLocationServiceTest extends CommerceTestCase
         $main = $this->resolver->defaultFor($this->context, '');
         $target = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
 
-        $failing = new class extends StockLocationRepository {
-            public function updateGuarded(
-                \Glueful\Bootstrap\ApplicationContext $context,
-                string $tenant,
-                string $uuid,
-                int $revision,
-                array $changes,
-            ): bool {
-                if (($changes['default_marker'] ?? null) === 1) {
-                    throw new NotNullConstraintViolationException(
-                        'NOT NULL constraint failed: commerce_stock_locations.updated_at'
-                    );
-                }
-
-                return parent::updateGuarded($context, $tenant, $uuid, $revision, $changes);
+        $hub = (string) $target['uuid'];
+        LocationStatements::beforeUpdate(static function (string $sql, array $bindings) use ($hub): void {
+            if (str_contains($sql, 'default_marker') && in_array($hub, $bindings, true)) {
+                throw new NotNullConstraintViolationException(
+                    'NOT NULL constraint failed: commerce_stock_locations.updated_at'
+                );
             }
-        };
-        $service = new StockLocationService($failing, $this->resolver, new SentinelTenantResolver());
-
+        });
         try {
-            $service->makeDefault($this->context, $target['uuid']);
+            $this->service->makeDefault($this->context, $target['uuid']);
             self::fail('Expected the constraint failure.');
         } catch (StockLocationConflictException) {
             self::fail('A non-default constraint failure must not be reported as a 409 conflict.');
@@ -190,27 +165,12 @@ final class StockLocationServiceTest extends CommerceTestCase
         $this->resolver->defaultFor($this->context, '');
         $hub = $this->service->create($this->context, ['name' => 'Hub', 'code' => 'HUB']);
 
-        $failing = new class extends StockLocationRepository {
-            public function insert(\Glueful\Bootstrap\ApplicationContext $context, array $row): void
-            {
-                throw new NotNullConstraintViolationException(
-                    'NOT NULL constraint failed: commerce_stock_locations.name'
-                );
-            }
-
-            public function updateGuarded(
-                \Glueful\Bootstrap\ApplicationContext $context,
-                string $tenant,
-                string $uuid,
-                int $revision,
-                array $changes,
-            ): bool {
-                throw new NotNullConstraintViolationException(
-                    'NOT NULL constraint failed: commerce_stock_locations.name'
-                );
-            }
+        $failure = static function (): void {
+            throw new NotNullConstraintViolationException('NOT NULL constraint failed: commerce_stock_locations.name');
         };
-        $service = new StockLocationService($failing, $this->resolver, new SentinelTenantResolver());
+        LocationStatements::beforeInsert($failure);
+        LocationStatements::beforeUpdate($failure);
+        $service = $this->service;
 
         foreach (
             [
@@ -229,6 +189,7 @@ final class StockLocationServiceTest extends CommerceTestCase
         }
 
         // A real collision is still the field error, on create and on update.
+        QueryExecutor::clearQueryInterceptors();
         $depot = $this->service->create($this->context, ['name' => 'Depot', 'code' => 'DEPOT']);
         foreach (
             [

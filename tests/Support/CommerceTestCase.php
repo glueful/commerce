@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Tests\Support;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Database\Execution\QueryExecutor;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -95,6 +96,15 @@ abstract class CommerceTestCase extends TestCase
         $this->context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
         $this->context->setContainer($container);
         $this->context->mergeConfigDefaults('commerce', require __DIR__ . '/../../config/commerce.php');
+    }
+
+    protected function tearDown(): void
+    {
+        // Process-wide statement hooks (LocationStatements, HookedStatement, interceptors)
+        // must never leak into the next test.
+        QueryExecutor::clearQueryInterceptors();
+        HookedStatement::reset();
+        parent::tearDown();
     }
 
     /**

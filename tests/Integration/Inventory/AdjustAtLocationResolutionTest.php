@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
-use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
@@ -12,6 +11,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\LocationStatements;
 
 /**
  * A6: adjustAt() resolves its location once and passes it down; the
@@ -35,26 +35,10 @@ final class AdjustAtLocationResolutionTest extends CommerceTestCase
         parent::setUp();
 
         $lookups = &$this->lookups;
-        $repository = new class ($lookups) extends StockLocationRepository {
-            /** @param list<string> $lookups */
-            public function __construct(private array &$lookups)
-            {
-            }
-
-            public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
-            {
-                $this->lookups[] = $uuid;
-
-                return parent::find($context, $tenant, $uuid);
-            }
-
-            public function findForShare(ApplicationContext $context, string $tenant, string $uuid): ?array
-            {
-                $this->lookups[] = $uuid;
-
-                return parent::findForShare($context, $tenant, $uuid);
-            }
-        };
+        LocationStatements::onUuidRead(static function (string $uuid) use (&$lookups): void {
+            $lookups[] = $uuid;
+        });
+        $repository = new StockLocationRepository();
         $this->resolver = new StockLocationResolver($repository);
         $this->locations = new StockLocationService($repository, $this->resolver, new SentinelTenantResolver());
         $this->stock = new StockRepository(null, $this->resolver);

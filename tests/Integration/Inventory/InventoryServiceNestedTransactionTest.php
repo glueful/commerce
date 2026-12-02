@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
-use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
@@ -14,6 +13,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\LocationStatements;
 use Glueful\Validation\ValidationException;
 
 /**
@@ -40,20 +40,12 @@ final class InventoryServiceNestedTransactionTest extends CommerceTestCase
     {
         parent::setUp();
 
+        $context = $this->context;
         $levels = &$this->levelsInside;
-        $repository = new class ($levels) extends StockLocationRepository {
-            /** @param list<int> $levels */
-            public function __construct(private array &$levels)
-            {
-            }
-
-            public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
-            {
-                $this->levels[] = db($context)->getTransactionManager()->getLevel();
-
-                return parent::find($context, $tenant, $uuid);
-            }
-        };
+        LocationStatements::onUuidRead(static function () use ($context, &$levels): void {
+            $levels[] = db($context)->getTransactionManager()->getLevel();
+        });
+        $repository = new StockLocationRepository();
 
         $this->resolver = new StockLocationResolver($repository);
         $this->locations = new StockLocationService($repository, $this->resolver, new SentinelTenantResolver());

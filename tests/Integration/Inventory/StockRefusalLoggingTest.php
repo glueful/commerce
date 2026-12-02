@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
-use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
@@ -16,6 +15,7 @@ use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferShortageException;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\LocationStatements;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Validation\ValidationException;
@@ -247,23 +247,11 @@ final class StockRefusalLoggingTest extends CommerceTestCase
     public function testStandaloneDuplicateDefaultCreationIsNotLogged(): void
     {
         $winner = $this->main();
-        $blind = new class extends StockLocationRepository {
-            private bool $missed = false;
-
-            public function findDefault(ApplicationContext $context, string $tenant, bool $forUpdate = false): ?array
-            {
-                if (!$forUpdate && !$this->missed) {
-                    $this->missed = true;
-
-                    return null;
-                }
-
-                return parent::findDefault($context, $tenant, $forUpdate);
-            }
-        };
+        $reads = LocationStatements::missFirstDefaultRead($this->connection->getPDO());
         $this->log->records = [];
 
-        self::assertSame($winner, (new StockLocationResolver($blind))->defaultFor($this->context, ''));
+        self::assertSame($winner, $this->resolver->defaultFor($this->context, ''));
+        self::assertSame([null, $winner], $reads->getArrayCopy(), 'the insert lost the race and re-read the winner');
 
         $this->assertNothingLogged();
         self::assertSame(1, $this->connection->table('commerce_stock_locations')->count());

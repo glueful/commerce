@@ -33,6 +33,7 @@ use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\LocationStatements;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
 use Glueful\Http\Response;
 use Glueful\Routing\Middleware\RequireScopeMiddleware;
@@ -287,28 +288,9 @@ final class DraftLocationClaimTest extends CommerceRouterTestCase
         $this->addLine($uuid, $variant, 2);
 
         $lookups = [];
-        $counting = new class ($lookups) extends StockLocationRepository {
-            /** @param list<string> $lookups */
-            public function __construct(private array &$lookups)
-            {
-            }
-
-            public function find(ApplicationContext $context, string $tenant, string $uuid): ?array
-            {
-                $this->lookups[] = $uuid;
-
-                return parent::find($context, $tenant, $uuid);
-            }
-
-            public function findForShare(ApplicationContext $context, string $tenant, string $uuid): ?array
-            {
-                $this->lookups[] = $uuid;
-
-                return parent::findForShare($context, $tenant, $uuid);
-            }
-        };
-        $this->resolver = new StockLocationResolver($counting);
-        $this->stock = new StockRepository(null, $this->resolver);
+        LocationStatements::onUuidRead(static function (string $location) use (&$lookups): void {
+            $lookups[] = $location;
+        });
 
         self::assertSame(200, $this->finalize($uuid)->getStatusCode());
 

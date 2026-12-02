@@ -11,7 +11,7 @@ use Glueful\Bootstrap\ApplicationContext;
  * Every method is tenant-scoped; `default_marker` is `1` on the tenant's
  * default location and NULL otherwise.
  */
-class StockLocationRepository
+final class StockLocationRepository
 {
     /** Exclusive locking read: ` FOR UPDATE` on pgsql and mysql. */
     public const LOCK_UPDATE = 'update';

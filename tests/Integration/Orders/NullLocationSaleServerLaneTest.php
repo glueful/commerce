@@ -69,7 +69,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
     private StockRepository $stock;
     private StockLocationService $locationService;
     private StockLocationResolver $resolver;
-    private DefaultReadHook $repository;
+    private DefaultReadHook $defaultReads;
 
     public function testCheckoutOfALegacyVariantReplaysWhenTheDefaultMovesAfterItsPlainRead(): void
     {
@@ -86,7 +86,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
             ['cart' => $cart, 'token' => $token] = $carts->create($this->serverContext);
             $carts->addLine($this->serverContext, $cart, $variant, 2);
 
-            $this->repository->afterNextPlainRead(fn () => $this->makeDefaultElsewhere($tenant, $wh1));
+            $this->defaultReads->afterNextPlainRead(fn () => $this->makeDefaultElsewhere($tenant, $wh1));
             $placed = $this->checkout($tenant)->placeOrder(
                 $this->serverContext,
                 (string) $token,
@@ -97,7 +97,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
 
             self::assertSame(
                 [$main, $wh1],
-                $this->repository->plainReads,
+                $this->defaultReads->plainReads,
                 'the first attempt read the old default, the replay the new one'
             );
             self::assertSame([$wh1 => 3], $this->levelsOf($tenant, $variant), 'sold from the new default');
@@ -121,7 +121,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
             $wh1 = $this->createLocation('WH1');
             $this->seedDraft($tenant, 'r1finord0001', 'r1finlin0001', $variant, 2);
 
-            $this->repository->afterNextPlainRead(fn () => $this->makeDefaultElsewhere($tenant, $wh1));
+            $this->defaultReads->afterNextPlainRead(fn () => $this->makeDefaultElsewhere($tenant, $wh1));
             $result = $this->finalization($tenant)->finalize(
                 $this->serverContext,
                 'r1finord0001',
@@ -132,7 +132,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
             self::assertSame('pending_payment', (string) $result['order']['status']);
             self::assertSame(
                 [$main, $wh1],
-                $this->repository->plainReads,
+                $this->defaultReads->plainReads,
                 'the first attempt read the old default, the replay the new one'
             );
             self::assertSame([$wh1 => 3], $this->levelsOf($tenant, $variant), 'sold from the new default');
@@ -181,7 +181,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
                     $this->receiveElsewhere($tenant, $variant, 1);
                 }
             );
-            $this->repository->afterNextPlainRead(static function (): void {
+            $this->defaultReads->afterNextPlainRead(static function (): void {
             });
             $placed = $this->checkout($tenant)->placeOrder(
                 $this->serverContext,
@@ -194,7 +194,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
             self::assertTrue($fired, 'the other session must have adopted inside the window');
             self::assertSame(
                 [$main, $wh1],
-                $this->repository->plainReads,
+                $this->defaultReads->plainReads,
                 'the first attempt read the old default, the replay the new one'
             );
             self::assertSame([$wh1 => 4], $this->levelsOf($tenant, $variant), 'adopted at wh1 (5 + 1), sold 2 there');
@@ -225,7 +225,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
             $wh1 = $this->createLocation('WH1');
             $this->seedDraft($tenant, 'r1budord0001', 'r1budlin0001', $variant, 2);
 
-            $this->repository->afterEveryPlainRead(
+            $this->defaultReads->afterEveryPlainRead(
                 fn (string $read) => $this->makeDefaultElsewhere($tenant, $read === $main ? $wh1 : $main)
             );
             try {
@@ -235,7 +235,7 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
                 // the last attempt's failure, once the budget is spent
             }
 
-            self::assertSame([$main, $wh1, $main], $this->repository->plainReads, 'three attempts, then it stops');
+            self::assertSame([$main, $wh1, $main], $this->defaultReads->plainReads, 'three attempts, then it stops');
             self::assertSame([], $this->levelsOf($tenant, $variant), 'nothing adopted');
             self::assertSame(5, $this->stock->quantity($this->serverContext, $tenant, $variant));
             $order = $this->server->table('commerce_orders')->where('uuid', '=', 'r1budord0001')->first();
@@ -253,10 +253,11 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
         $this->server = ServerLane::migratedConnection();
         $this->serverContext = $this->laneContext($this->server);
 
-        $this->repository = new DefaultReadHook();
-        $this->resolver = new StockLocationResolver($this->repository);
+        $this->defaultReads = new DefaultReadHook($this->server->getPDO());
+        $locations = new StockLocationRepository();
+        $this->resolver = new StockLocationResolver($locations);
         $this->locationService = new StockLocationService(
-            $this->repository,
+            $locations,
             $this->resolver,
             $this->tenantResolver($tenant)
         );
