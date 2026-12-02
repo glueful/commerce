@@ -48,7 +48,12 @@ final class CreateCommerceDiscountTables implements MigrationInterface
                 $table->timestamp('created_at')->default('CURRENT_TIMESTAMP');
 
                 $table->unique('uuid');
-                $table->unique(['tenant_uuid', 'discount_uuid', 'buyer_key']);
+                // Named explicitly: the generated name is 72 characters, over MySQL's 64-character
+                // identifier limit (PostgreSQL silently truncates it to 63, SQLite has no limit).
+                $table->unique(
+                    ['tenant_uuid', 'discount_uuid', 'buyer_key'],
+                    'commerce_discount_redemptions_buyer_unique'
+                );
             });
         }
     }
