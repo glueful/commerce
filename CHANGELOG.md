@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-03 — Framework row locks
+
+**Theme: locking reads come from the framework.** Commerce takes its row locks through the
+framework's query builder and `RowLock`, and needs `glueful/framework` ^1.95.0.
+
 ### Changed
 - **Locking reads use the framework's row locks.** Requires `glueful/framework` ^1.95.0. The
   idempotency-key lookups in `DraftAttemptRepository` and `RefundRepository` (and the refund-lines
