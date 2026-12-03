@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Marketplace;
 
+use Glueful\Extensions\Commerce\Http\Seller\SellerCatalogProjection;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase;
 use Symfony\Component\HttpFoundation\Request;
 
@@ -85,6 +86,23 @@ final class SellerMiddlewareTest extends CommerceRouterTestCase
 
             self::assertSame($status, $response->getStatusCode(), "catalog.write for {$userUuid}");
         }
+    }
+
+    public function testSellerProductCreateReturnsTheSellerShape(): void
+    {
+        $seller = $this->seedSeller('shape-create', 'ownerUser09');
+
+        $response = $this->dispatch($this->freshRouter(), $this->requestAs(
+            'ownerUser09',
+            'POST',
+            "/commerce/seller/{$seller['uuid']}/products",
+            $this->productPayload('shape-create-p')
+        ));
+
+        self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
+        $data = $this->json($response)['data'];
+        self::assertSame([...SellerCatalogProjection::PRODUCT_FIELDS, 'variants'], array_keys($data));
+        self::assertSame(SellerCatalogProjection::VARIANT_FIELDS, array_keys($data['variants'][0]));
     }
 
     public function testInventoryReadCapabilityAllowsAllFourRoles(): void

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Http\Storefront;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Extensions\Commerce\Cart\AddonSnapshot;
 use Glueful\Extensions\Commerce\Cart\CartService;
 use Glueful\Extensions\Commerce\Http\DTOs\AddCartLineData;
 use Glueful\Extensions\Commerce\Http\DTOs\ApplyDiscountData;
@@ -35,7 +34,7 @@ final class CartController
         $created = $this->carts->create($this->context);
 
         return Response::created([
-            'cart' => $this->publicCart($created['cart']),
+            'cart' => StorefrontCartProjection::cart($created['cart']),
             'token' => $created['token'],
         ], 'Cart created');
     }
@@ -145,31 +144,18 @@ final class CartController
         return $cart;
     }
 
-    /** @param array<string,mixed> $cart @return array<string,mixed> */
-    private function publicCart(array $cart): array
-    {
-        unset($cart['token_hash']);
-
-        return $cart;
-    }
 
     /**
-     * Sanitizes every line's `addons` echo to the whitelisted projection (design
-     * spec §4) -- `CartService::pricedLines()` returns the FULL internal snapshot
-     * (including `addon_uuid`/`choice_key`) because checkout needs it verbatim for
-     * persistence; the storefront cart view is not that surface.
+     * `CartService::view()` carries the raw cart row and the full internal priced-line snapshot
+     * (checkout persists it verbatim); the storefront sees only {@see StorefrontCartProjection}.
      *
      * @param array<string,mixed> $view
      * @return array<string,mixed>
      */
     private function sanitizedView(array $view): array
     {
-        $lines = is_array($view['lines'] ?? null) ? $view['lines'] : [];
-        $view['lines'] = array_map(static function (array $line): array {
-            $line['addons'] = AddonSnapshot::sanitize(is_array($line['addons'] ?? null) ? $line['addons'] : []);
-
-            return $line;
-        }, $lines);
+        $view['cart'] = StorefrontCartProjection::cart(is_array($view['cart'] ?? null) ? $view['cart'] : []);
+        $view['lines'] = StorefrontCartProjection::lines(is_array($view['lines'] ?? null) ? $view['lines'] : []);
 
         return $view;
     }

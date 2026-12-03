@@ -63,7 +63,14 @@ final class SellerCatalogController
             $perPage
         );
 
-        return Response::paginated($result['items'], $result['total'], $page, $perPage, null, 'Products retrieved');
+        return Response::paginated(
+            SellerCatalogProjection::products($result['items']),
+            $result['total'],
+            $page,
+            $perPage,
+            null,
+            'Products retrieved'
+        );
     }
 
     #[ApiOperation(summary: 'Get a product owned by this seller', tags: ['Commerce Seller'])]
@@ -73,7 +80,7 @@ final class SellerCatalogController
     {
         $product = $this->catalog->sellerProduct($this->context, $sellerUuid, $uuid);
 
-        return Response::success($product, 'Product retrieved');
+        return Response::success(SellerCatalogProjection::product($product), 'Product retrieved');
     }
 
     #[ApiOperation(summary: 'Create a product for this seller', tags: ['Commerce Seller'])]
@@ -92,7 +99,7 @@ final class SellerCatalogController
             $payload = $this->createProductPayload($input);
             $product = $this->catalog->createProduct($this->context, $payload, $sellerUuid);
 
-            return Response::created($product, 'Product created');
+            return Response::created(SellerCatalogProjection::product($product), 'Product created');
         } catch (ValidationException $e) {
             return Response::validation($e->firstErrors());
         }
@@ -116,7 +123,7 @@ final class SellerCatalogController
             $this->catalog->updateSellerProduct($this->context, $sellerUuid, $uuid, $changes);
             $product = $this->catalog->sellerProduct($this->context, $sellerUuid, $uuid);
 
-            return Response::success($product, 'Product updated');
+            return Response::success(SellerCatalogProjection::product($product), 'Product updated');
         } catch (ValidationException $e) {
             return Response::validation($e->firstErrors());
         }
@@ -136,7 +143,7 @@ final class SellerCatalogController
                 $this->variantPayload($input)
             );
 
-            return Response::created($variant, 'Variant created');
+            return Response::created(SellerCatalogProjection::variant($variant), 'Variant created');
         } catch (ValidationException $e) {
             return Response::validation($e->firstErrors());
         }

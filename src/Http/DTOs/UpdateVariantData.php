@@ -15,6 +15,10 @@ use Glueful\Validation\Contracts\RequestData;
  * express, only the raw-body path
  * {@see \Glueful\Extensions\Commerce\Catalog\CatalogService::updateVariant()}
  * actually implements.
+ *
+ * These properties are the complete set of writable keys: any other key in the
+ * body (identity columns such as `tenant_uuid` / `product_uuid`, or an unknown
+ * key) is ignored.
  */
 final class UpdateVariantData implements RequestData
 {

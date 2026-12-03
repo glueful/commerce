@@ -58,12 +58,16 @@ final class CheckoutController
         try {
             $cart = $this->cart($request);
 
-            return Response::success($this->checkout->quote(
+            $quote = $this->checkout->quote(
                 $this->context,
                 $cart,
                 $input->shipping_address,
                 $input->shipping_method
-            ), 'Checkout quoted');
+            );
+            // quote() returns the internal priced lines; the storefront sees the cart's line shape.
+            $quote['lines'] = StorefrontCartProjection::lines($quote['lines']);
+
+            return Response::success($quote, 'Checkout quoted');
         } catch (ValidationException $e) {
             return Response::validation($e->firstErrors());
         }

@@ -47,6 +47,26 @@ use Glueful\Validation\ValidationException;
  */
 final class DiscountService
 {
+    /**
+     * The columns `PATCH /discounts/{uuid}` may write -- exactly
+     * {@see \Glueful\Extensions\Commerce\Http\DTOs\UpdateDiscountData}'s fields.
+     * Everything else in the raw body is dropped: identity (`id`, `uuid`,
+     * `tenant_uuid`), bookkeeping (`usage_count`, `revision`, `created_at`,
+     * `updated_at`), `product_scope` (not part of the admin write contract), and
+     * unknown keys (which would otherwise reach the database as a 500).
+     */
+    private const DISCOUNT_PATCH_FIELDS = [
+        'code',
+        'type',
+        'value',
+        'min_subtotal',
+        'usage_limit',
+        'once_per_buyer',
+        'status',
+        'starts_at',
+        'ends_at',
+    ];
+
     public function __construct(
         private DiscountRepository $discounts,
         private CurrentTenantResolver $tenants,
@@ -84,6 +104,7 @@ final class DiscountService
     public function update(ApplicationContext $c, string $uuid, array $changes): array
     {
         $tenant = $this->tenants->tenantUuid($c);
+        $changes = array_intersect_key($changes, array_flip(self::DISCOUNT_PATCH_FIELDS));
 
         return db($c)->transaction(function () use ($c, $tenant, $uuid, $changes): array {
             if (!$this->discounts->claimRevision($c, $tenant, $uuid)) {

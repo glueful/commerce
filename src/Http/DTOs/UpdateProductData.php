@@ -26,6 +26,11 @@ use Glueful\Validation\Contracts\RequestData;
  * {@see \Glueful\Extensions\Commerce\Marketplace\SellerService::update()}'s
  * `slug`-immutability guard. Ordinary update never touches catalog
  * attribution.
+ *
+ * Apart from `seller_uuid` and the operator-only commission fields, these
+ * properties are the complete set of writable keys: any other key in the body
+ * (identity columns such as `tenant_uuid`, bookkeeping columns, or an unknown
+ * key) is ignored.
  */
 final class UpdateProductData implements RequestData
 {

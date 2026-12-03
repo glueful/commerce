@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+### Security
+- **Product and variant updates can no longer rewrite identity columns.** `PATCH` on a product
+  (admin `/commerce/admin/products/{uuid}` and seller `/seller/{sellerUuid}/products/{uuid}`) and
+  on a variant (`/commerce/admin/variants/{uuid}`) wrote the request body to the row unfiltered.
+  A body carrying `tenant_uuid` moved the row to another tenant — **including a marketplace seller
+  moving their own product out of the tenant** — and `product_uuid` re-parented a variant; `id`,
+  `uuid`, `deleted_at`, `catalog_revision`, the rating counters and timestamps were writable too.
+  Both updates now write only their documented fields: products `slug`, `name`, `description`,
+  `type`, `status`, `options`, `metadata` and `tax_class` (plus the existing `seller_uuid` and
+  commission handling); variants `sku`, `option_values`, `price`, `compare_at_price`, `currency`,
+  `status` and `shipping_class_uuid`. Any other key is ignored, so an unknown key or an echoed
+  identity column is no longer a database error (500) or a write.
+- **Discount updates write only their documented fields.** `PATCH /commerce/admin/discounts/{uuid}`
+  checked the fields it knew, then wrote the whole body: `id`, `usage_count` and `revision` were
+  rewritable (resetting a discount's usage count bypassed its `usage_limit`), and `product_scope`
+  could be set to any product list, including another tenant's products. An identity change
+  (`uuid`, `tenant_uuid`) rolled back as a 500. The update now writes `code`, `type`, `value`,
+  `min_subtotal`, `usage_limit`, `once_per_buyer`, `status`, `starts_at` and `ends_at`; other keys
+  are ignored. `product_scope` is no longer settable through the API (it was never documented or
+  validated).
+- **Seller catalog responses no longer expose row internals or the operator's commission
+  override.** Every `/commerce/seller/{sellerUuid}/products` response (list, show, create, update)
+  and seller variant create returned raw rows: `id`, `tenant_uuid`, `catalog_revision`,
+  `deleted_at`, the `rating_sum` / `rating_count` rollup and the product's operator-set
+  `commission_kind` / `commission_bps` / `commission_fixed` (which the seller commission endpoint
+  deliberately never shows). They now go through one closed allowlist (`SellerCatalogProjection`):
+  products show `uuid`, `seller_uuid`, `slug`, `name`, `description`, `type`, `status`, `options`,
+  `metadata`, `tax_class`, `created_at`, `updated_at` and `variants`; variants show `uuid`,
+  `product_uuid`, `sku`, `option_values`, `price`, `compare_at_price`, `currency`, `position`,
+  `status`, `shipping_class_uuid`, `shipping_class`, `created_at` and `updated_at`. A side effect:
+  sending a seller's own product GET back as a PATCH no longer fails with a commission-field 422.
+- Every other admin, seller and account update endpoint was checked and already builds its row
+  from named fields; a new security suite (`tests/Integration/Security/RawBodyIdentityColumnsTest`)
+  pins that, including that supported relationship edits such as a category's `parent_uuid` still
+  work and are still validated.
+
+### Fixed
+- **Storefront cart and checkout-quote responses no longer expose internal data.** Each cart
+  line returned the product's marketplace commission override (`commission_kind`,
+  `commission_bps`, `commission_fixed`). Every cart response except create returned the raw cart
+  row, including `id`, `tenant_uuid` and `token_hash` (the cart token's lookup hash). Checkout quote
+  lines also returned the raw add-on snapshot (`addon_uuid`, `choice_key`). Both responses now go
+  through one closed allowlist (`StorefrontCartProjection`): the cart shows `uuid`, `user_uuid`,
+  `discount_code`, `status`, `expires_at`, `created_at` and `updated_at`; a line keeps every other
+  field it had, with `addons` cleaned the way the cart already cleaned them. Cart create also stops
+  returning `id` and `tenant_uuid`.
+
 ## [1.16.0] - 2026-12-03 — Framework row locks
 
 **Theme: locking reads come from the framework.** Commerce takes its row locks through the
