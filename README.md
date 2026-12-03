@@ -393,6 +393,11 @@ Admin draft orders apply the same rule everywhere: an archived product, or a
 variant whose status is not `active`, is `unavailable` on the admin product
 list, in the lookup, when adding or updating a draft line (422), and at
 finalize (a 409 per-line conflict). Draft-status products stay eligible.
+The storefront cart and checkout apply it too: adding such a variant, or
+changing its quantity, is a 422 on `variant_uuid`, and a line whose product was
+archived (or whose variant was deactivated) after it was added is a 422 on
+`lines.{n}` at cart view, quote and checkout — the same "no longer available"
+answer a deleted product gets.
 
 ## Digital Delivery
 
