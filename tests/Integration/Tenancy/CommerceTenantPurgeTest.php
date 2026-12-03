@@ -147,8 +147,10 @@ final class CommerceTenantPurgeTest extends CommerceTestCase
         }
 
         // The parents themselves are gone for A, intact for B.
-        foreach (['commerce_orders', 'commerce_carts', 'commerce_products', 'commerce_attributes',
-                  'commerce_shipping_zones', 'commerce_refunds'] as $parentTable) {
+        foreach (
+            ['commerce_orders', 'commerce_carts', 'commerce_products', 'commerce_attributes',
+                  'commerce_shipping_zones', 'commerce_refunds'] as $parentTable
+        ) {
             self::assertSame(
                 0,
                 $this->connection->table($parentTable)->where('uuid', '=', $a[$parentTable])->count()
@@ -216,6 +218,33 @@ final class CommerceTenantPurgeTest extends CommerceTestCase
                 ->where('tenant_uuid', '=', self::TENANT_B)
                 ->count()
         );
+    }
+
+    public function testPurgeRemovesLocationLevelAndTransferRows(): void
+    {
+        foreach ([self::TENANT_A, self::TENANT_B] as $i => $tenant) {
+            $this->connection->table('commerce_stock_locations')->insert([
+                'uuid' => 'purgeloc' . $i . 'xxx', 'tenant_uuid' => $tenant, 'name' => 'Main', 'code' => 'MAIN',
+                'kind' => 'store', 'status' => 'active', 'default_marker' => 1, 'revision' => 0,
+            ]);
+            $this->connection->table('commerce_stock_levels')->insert([
+                'uuid' => 'purgelev' . $i . 'xxx', 'tenant_uuid' => $tenant, 'variant_uuid' => 'purgevarian' . $i,
+                'location_uuid' => 'purgeloc' . $i . 'xxx', 'quantity' => 3,
+            ]);
+            $this->connection->table('commerce_stock_transfers')->insert([
+                'uuid' => 'purgetrf' . $i . 'xxx', 'tenant_uuid' => $tenant, 'idempotency_key' => 'k' . $i,
+                'request_hash' => str_repeat('a', 64), 'from_location_uuid' => 'purgeloc' . $i . 'xxx',
+                'to_location_uuid' => 'purgeloc' . $i . 'yyy', 'lines' => '[]',
+            ]);
+        }
+
+        $result = (new CommerceTenantPurge())->purgeTenant($this->context, self::TENANT_A);
+
+        foreach (['commerce_stock_locations', 'commerce_stock_levels', 'commerce_stock_transfers'] as $table) {
+            self::assertSame(1, $result[$table], "{$table} rows for the purged tenant must be deleted");
+            self::assertSame(0, $this->connection->table($table)->where('tenant_uuid', '=', self::TENANT_A)->count());
+            self::assertSame(1, $this->connection->table($table)->where('tenant_uuid', '=', self::TENANT_B)->count());
+        }
     }
 
     public function testPurgeRefusesTheSentinelTenant(): void

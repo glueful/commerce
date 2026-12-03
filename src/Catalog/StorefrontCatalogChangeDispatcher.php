@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Catalog;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 
 /**
  * Shared after-commit dispatch primitive for {@see StorefrontCatalogChanged}
@@ -17,10 +18,14 @@ use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
  * -- safe to share, safe to construct directly in tests that don't go
  * through {@see \Glueful\Extensions\Commerce\CommerceServiceProvider}.
  *
- * Registers via `db($context)->afterCommit()` from INSIDE the caller's own
- * transaction, mirroring {@see CatalogService}'s `dispatch()` idiom for
- * {@see \Glueful\Extensions\Commerce\Events\ProductDeleted}: a rolled-back
- * transaction discards the callback entirely (never fires). Every
+ * Registers via {@see StockWriteScope::afterCommit()} from INSIDE the
+ * caller's own transaction, mirroring {@see CatalogService}'s `dispatch()`
+ * idiom for {@see \Glueful\Extensions\Commerce\Events\ProductDeleted}: a
+ * rolled-back transaction discards the callback entirely (never fires).
+ * Outside a stock write scope that is exactly `db($context)->afterCommit()`;
+ * inside one (every stock write) the scope holds the callback, so a stock
+ * write undone by an abort or refusal, nested or standalone, never fires its
+ * `stock.changed` (A26). Every
  * inventoried write path in this codebase calls this method from inside an
  * already-open `db($context)->transaction()`, but a hypothetical txn-less
  * caller stays safe too -- `TransactionManager::afterCommit()` already runs
@@ -41,7 +46,7 @@ final class StorefrontCatalogChangeDispatcher
         ?string $productUuid,
         string $reason
     ): void {
-        db($context)->afterCommit(function () use ($context, $tenantUuid, $productUuid, $reason): void {
+        StockWriteScope::afterCommit($context, function () use ($context, $tenantUuid, $productUuid, $reason): void {
             $this->fire($context, new StorefrontCatalogChanged($tenantUuid, $reason, $productUuid));
         });
     }

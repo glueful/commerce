@@ -24,5 +24,4 @@ final class ConfigSellerIdentityProvider implements SellerIdentityProvider
             'tax_id' => CommerceSettings::sellerTaxId($context),
         ];
     }
-
 }

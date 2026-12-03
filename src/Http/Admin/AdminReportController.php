@@ -255,7 +255,15 @@ final class AdminReportController
         $page = max(1, $query->page ?? 1);
         $perPage = max(1, min(100, $query->per_page ?? 24));
 
-        $result = $this->stock->paginate($this->context, $tenant, $threshold, $query->status, $page, $perPage);
+        $result = $this->stock->paginate(
+            $this->context,
+            $tenant,
+            $threshold,
+            $query->status,
+            $page,
+            $perPage,
+            $query->location_uuid
+        );
 
         $items = array_map(
             static fn (array $item): array => [...$item, 'threshold' => $threshold],

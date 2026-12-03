@@ -73,6 +73,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminReviewController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingClassController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminShippingZoneController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Extensions\Commerce\Http\Admin\MarketplaceAdminController;
@@ -97,7 +98,13 @@ use Glueful\Extensions\Commerce\Http\Storefront\ReviewController;
 use Glueful\Extensions\Commerce\Invoices\ConfigSellerIdentityProvider;
 use Glueful\Extensions\Commerce\Invoices\SellerIdentityProvider;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
+use Glueful\Extensions\Commerce\Inventory\StockLevelStore;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Mail\CommerceMailer;
 use Glueful\Extensions\Commerce\Mail\NotificationCommerceMailer;
 use Glueful\Extensions\Commerce\Mail\OrderMailListener;
@@ -317,6 +324,26 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             StorefrontCatalogChangeDispatcher::class => [
                 'class' => StorefrontCatalogChangeDispatcher::class,
+                'shared' => true,
+            ],
+            StockLocationRepository::class => [
+                'class' => StockLocationRepository::class,
+                'shared' => true,
+            ],
+            StockTransferRepository::class => [
+                'class' => StockTransferRepository::class,
+                'shared' => true,
+            ],
+            StockLocationResolver::class => [
+                'factory' => [self::class, 'makeStockLocationResolver'],
+                'shared' => true,
+            ],
+            StockLocationService::class => [
+                'factory' => [self::class, 'makeStockLocationService'],
+                'shared' => true,
+            ],
+            StockLevelStore::class => [
+                'class' => StockLevelStore::class,
                 'shared' => true,
             ],
             StockRepository::class => [
@@ -788,6 +815,14 @@ final class CommerceServiceProvider extends ServiceProvider
                 'factory' => [self::class, 'makeAdminStockController'],
                 'shared' => true,
             ],
+            AdminStockLocationController::class => [
+                'factory' => [self::class, 'makeAdminStockLocationController'],
+                'shared' => true,
+            ],
+            StockMovementRepository::class => [
+                'class' => StockMovementRepository::class,
+                'shared' => true,
+            ],
             AdminDiscountController::class => [
                 'factory' => [self::class, 'makeAdminDiscountController'],
                 'shared' => true,
@@ -1109,6 +1144,20 @@ final class CommerceServiceProvider extends ServiceProvider
         );
     }
 
+    public static function makeStockLocationResolver(ContainerInterface $container): StockLocationResolver
+    {
+        return new StockLocationResolver($container->get(StockLocationRepository::class));
+    }
+
+    public static function makeStockLocationService(ContainerInterface $container): StockLocationService
+    {
+        return new StockLocationService(
+            $container->get(StockLocationRepository::class),
+            $container->get(StockLocationResolver::class),
+            self::tenantResolver($container)
+        );
+    }
+
     /**
      * Slice-2 Task 1 (design spec §9): the sole `StorefrontCatalogChanged(reason:
      * stock.changed)` insertion point (see {@see StockRepository}'s own
@@ -1120,7 +1169,10 @@ final class CommerceServiceProvider extends ServiceProvider
     public static function makeStockRepository(ContainerInterface $container): StockRepository
     {
         return new StockRepository(
-            $container->get(StorefrontCatalogChangeDispatcher::class)
+            $container->get(StorefrontCatalogChangeDispatcher::class),
+            $container->get(StockLocationResolver::class),
+            self::makeOptionalLogger($container),
+            $container->get(StockLevelStore::class)
         );
     }
 
@@ -1133,7 +1185,10 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(ProductRepository::class),
             $container->get(SellerRepository::class),
             $container->get(SellerWebhookOutboxPublisher::class),
-            $container->get(MarketplaceMode::class)
+            $container->get(MarketplaceMode::class),
+            $container->get(StockLocationResolver::class),
+            $container->get(StockTransferRepository::class),
+            $container->get(StockLocationRepository::class)
         );
     }
 
@@ -1240,7 +1295,8 @@ final class CommerceServiceProvider extends ServiceProvider
             webhooks: $container->get(SellerWebhookOutboxPublisher::class),
             attemptAuthority: self::makeCheckoutAttemptAuthority($container),
             returnUrls: self::makeOrderPaymentReturnUrlProvider($container),
-            logger: self::makeOptionalLogger($container)
+            logger: self::makeOptionalLogger($container),
+            locations: $container->get(StockLocationResolver::class)
         );
     }
 
@@ -1533,7 +1589,8 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(DraftCleanupService::class),
             self::tenantResolver($container),
             $container->get(MarketplaceMode::class),
-            self::makeUserProvider($container)
+            self::makeUserProvider($container),
+            $container->get(StockLocationResolver::class)
         );
     }
 
@@ -1563,7 +1620,8 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(StockRepository::class),
             $container->get(OrderNumberGenerator::class),
             self::tenantResolver($container),
-            $container->get(MarketplaceMode::class)
+            $container->get(MarketplaceMode::class),
+            $container->get(StockLocationResolver::class)
         );
     }
 
@@ -1702,7 +1760,21 @@ final class CommerceServiceProvider extends ServiceProvider
     {
         return new AdminStockController(
             $container->get(ApplicationContext::class),
-            $container->get(InventoryService::class)
+            $container->get(InventoryService::class),
+            $container->get(StockTransferRepository::class),
+            $container->get(StockMovementRepository::class),
+            self::tenantResolver($container)
+        );
+    }
+
+    public static function makeAdminStockLocationController(
+        ContainerInterface $container
+    ): AdminStockLocationController {
+        return new AdminStockLocationController(
+            $container->get(ApplicationContext::class),
+            $container->get(StockLocationService::class),
+            $container->get(StockLocationRepository::class),
+            self::tenantResolver($container)
         );
     }
 

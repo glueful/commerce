@@ -11,7 +11,9 @@ use Glueful\Extensions\Schema\StructuralVerifierInterface;
  * Structural verifier for glueful/commerce (schema policy spec B7): create migrations prove
  * every table they create; 021 proves the NOT NULL constraints it enforces on
  * commerce_stock.quantity/tracked (nullability is read from the live catalog — column existence
- * cannot certify it); 022 proves the walk-in order columns AND the draft-attempt ledger table.
+ * cannot certify it); 022 proves the walk-in order columns AND the draft-attempt ledger table; 024 proves the
+ * stock-location tables and the three location-stamp columns; 004_PrecreateDiscountRedemptionsOnMysql
+ * proves the redemptions table on MySQL and has nothing to prove elsewhere (it does nothing there).
  * Unknown basenames are never adoptable.
  */
 final class CommerceSchemaVerifier implements StructuralVerifierInterface
@@ -73,8 +75,10 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
     public function migrationBasenames(): array
     {
         $names = array_keys(self::CREATED_TABLES);
+        $names[] = '004_PrecreateDiscountRedemptionsOnMysql.php';
         $names[] = '021_EnforceStockQuantityTrackedNotNull.php';
         $names[] = '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php';
+        $names[] = '024_CreateStockLocations.php';
         sort($names);
         return $names;
     }
@@ -91,10 +95,19 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             return true;
         }
         return match ($migrationBasename) {
+            '004_PrecreateDiscountRedemptionsOnMysql.php' => $this->mysqlRedemptionsPresent($db),
             '021_EnforceStockQuantityTrackedNotNull.php' => $this->stockColumnsAreNotNull($db),
             '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php' => $this->walkInOrderShapePresent($db),
+            '024_CreateStockLocations.php' => $this->stockLocationShapePresent($db),
             default => false,
         };
+    }
+
+    /** MySQL: the table exists. Elsewhere the migration is a no-op, so there is nothing to prove. */
+    private function mysqlRedemptionsPresent(Connection $db): bool
+    {
+        return $db->getDriverName() !== 'mysql'
+            || $db->getSchemaBuilder()->hasTable('commerce_discount_redemptions');
     }
 
     private function stockColumnsAreNotNull(Connection $db): bool
@@ -119,6 +132,19 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             }
         }
         return true;
+    }
+
+    private function stockLocationShapePresent(Connection $db): bool
+    {
+        $schema = $db->getSchemaBuilder();
+        foreach (['commerce_stock_locations', 'commerce_stock_levels', 'commerce_stock_transfers'] as $table) {
+            if (!$schema->hasTable($table)) {
+                return false;
+            }
+        }
+        return $schema->hasColumn('commerce_stock_movements', 'location_uuid')
+            && $schema->hasColumn('commerce_orders', 'stock_location_uuid')
+            && $schema->hasColumn('commerce_order_lines', 'stock_location_uuid');
     }
 
     /** Nullability is a catalog fact — column existence cannot prove the 021 constraint. */

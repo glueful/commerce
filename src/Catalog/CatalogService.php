@@ -1097,7 +1097,21 @@ final class CatalogService
      * -- same guard/ordering discipline as {@see self::childrenForProduct()}
      * and every other product-attached read in this plan.
      *
-     * @return array{revision: int, items: list<array{variant_uuid: string, tracked: bool, quantity: int}>}
+     * Stock locations (spec §8): each item also carries the additive
+     * `locations: [{location_uuid, quantity}]` breakdown, read for ALL variants
+     * in one batched {@see StockRepository::levelsForVariants()} call (ordered by
+     * location code). An untracked variant always has `locations: []`, even if
+     * a level row was left from when it tracked stock (spec §6.2).
+     *
+     * @return array{
+     *     revision: int,
+     *     items: list<array{
+     *         variant_uuid: string,
+     *         tracked: bool,
+     *         quantity: int,
+     *         locations: list<array{location_uuid: string, quantity: int}>
+     *     }>
+     * }
      */
     public function stockForProduct(ApplicationContext $context, string $productUuid): array
     {
@@ -1108,15 +1122,28 @@ final class CatalogService
             throw new NotFoundException('Resource not found.');
         }
 
-        $items = [];
-        foreach ($this->stock->stockProjectionsForProduct($context, $tenant, $productUuid) as $row) {
+        $rows = $this->stock->stockProjectionsForProduct($context, $tenant, $productUuid);
+        foreach ($rows as $row) {
             if ($row['tracked'] === null || $row['quantity'] === null) {
                 throw new StockIntegrityException('Stock data is incomplete for this product.');
             }
+        }
+
+        $levels = $this->stock->levelsForVariants(
+            $context,
+            $tenant,
+            array_values(array_map(static fn (array $row): string => (string) $row['variant_uuid'], $rows))
+        );
+
+        $items = [];
+        foreach ($rows as $row) {
             $items[] = [
                 'variant_uuid' => $row['variant_uuid'],
                 'tracked' => $row['tracked'],
                 'quantity' => $row['quantity'],
+                // Spec §6.2: levels exist only for tracked variants. A level row left over
+                // from a variant that no longer tracks stock is not part of its stock.
+                'locations' => $row['tracked'] === true ? ($levels[(string) $row['variant_uuid']] ?? []) : [],
             ];
         }
 

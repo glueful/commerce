@@ -6,6 +6,12 @@ Short answer: **migration is possible only for a simple store today, not a serio
 
 - Products with variants/SKUs/prices.
 - Basic inventory tracking and stock ledger.
+- Multi-location inventory — stock locations (default, archive), per-location levels,
+  idempotent transfers between locations, a movement history endpoint, and per-location
+  stock reports and admin draft-order claims. Caveat: the storefront does not allocate
+  across locations — checkout claims from the default location and cart availability reads
+  the tenant total — and there are no location-based fulfillment rules or Woo
+  multi-location plugin data imports.
 - Cart + checkout.
 - Fixed/percentage discounts with usage limits.
 - Data-driven shipping zones, geographic matching (country/state/postcode, including

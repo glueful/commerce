@@ -37,18 +37,23 @@ use Glueful\Extensions\Commerce\Invoices\ConfigSellerIdentityProvider;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
+use Glueful\Extensions\Commerce\Orders\InsufficientStockException;
 use Glueful\Extensions\Commerce\Orders\OrderNumberGenerator;
 use Glueful\Extensions\Commerce\Orders\OrderPaymentService;
 use Glueful\Extensions\Commerce\Orders\OrderRepository;
+use Glueful\Extensions\Commerce\Orders\Refunds\ConcurrentRefundException;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundInput;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundRepository;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundService;
+use Glueful\Extensions\Commerce\Orders\Refunds\RefundValidationException;
 use Glueful\Extensions\Commerce\Payments\ManualPaymentCollector;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
+use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
+use Glueful\Extensions\Contracts\Payments\PaymentCollector;
 use Glueful\Repository\BlobRepository;
 use Symfony\Component\HttpFoundation\Request;
 
@@ -228,7 +233,8 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
     {
         [$token, , $productUuid] = $this->seedCartWithLine('SFCC-REFUND', 5, 2, 1000);
         $placed = $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
-        (new OrderPaymentService(new OrderRepository()))->markPaid($this->context, '', (string) $placed['order']['uuid']);
+        (new OrderPaymentService(new OrderRepository()))
+            ->markPaid($this->context, '', (string) $placed['order']['uuid']);
         $order = (new OrderRepository())->findByUuid($this->context, '', (string) $placed['order']['uuid']);
         self::assertNotNull($order);
         $line = $this->connection->table('commerce_order_lines')
@@ -250,6 +256,135 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
         $events = $this->eventsWithReason($captured, StorefrontCatalogChanged::REASON_STOCK_CHANGED);
         self::assertNotEmpty($events, 'refund restock must dispatch stock.changed');
         self::assertNull($events[0]->productUuid);
+    }
+
+    /**
+     * A21: a checkout refused after it already claimed an earlier line (the second
+     * line is short) is a business outcome. It reaches the caller as the same
+     * exception, but the claim and the stock.changed callback it registered are undone
+     * and the TransactionManager logs nothing at error level.
+     */
+    public function testCheckoutRefusedAfterAClaimFiresNothingAndLogsNothing(): void
+    {
+        [$token, $first, , $cart] = $this->seedCartWithLine('SFCC-REFUSE-1', 5, 2, 1000);
+        $second = $this->seedVariantForAdmin('SFCC-REFUSE-2', 1, 1000);
+        $this->cart()->addLine($this->context, $cart, $second, 1);
+        $this->connection->table('commerce_stock')->where('variant_uuid', '=', $second)->update(['quantity' => 0]);
+        $this->connection->table('commerce_stock_levels')
+            ->where('variant_uuid', '=', $second)
+            ->update(['quantity' => 0]);
+        $captured = $this->bindCatalogChangeCapture();
+        $log = TransactionLogSpy::attach($this->connection);
+
+        $caught = null;
+        try {
+            $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+        } catch (InsufficientStockException $refusal) {
+            $caught = $refusal;
+        }
+
+        self::assertNotNull($caught, 'the short second line must refuse the checkout');
+        self::assertSame([], $log->errors());
+        self::assertCount(0, $this->eventsWithReason($captured, StorefrontCatalogChanged::REASON_STOCK_CHANGED));
+        self::assertSame(5, $this->wiredStock()->quantity($this->context, '', $first), 'the first claim is undone');
+        self::assertSame(0, $this->connection->table('commerce_orders')->count());
+        self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
+    }
+
+    /**
+     * A26: the same refused checkout, NESTED in a caller's open transaction. The
+     * first line's claim registered its stock.changed callback (scope-held) before
+     * the second line refused; the refusal, not the scope guard's LogicException,
+     * reaches the caller, the claim is undone, and when the caller commits nothing
+     * fires.
+     */
+    public function testCheckoutRefusedInsideACallersTransactionDropsTheClaimsCallback(): void
+    {
+        [$token, $first, , $cart] = $this->seedCartWithLine('SFCC-NESTED-1', 5, 2, 1000);
+        $second = $this->seedVariantForAdmin('SFCC-NESTED-2', 1, 1000);
+        $this->cart()->addLine($this->context, $cart, $second, 1);
+        $this->connection->table('commerce_stock')->where('variant_uuid', '=', $second)->update(['quantity' => 0]);
+        $this->connection->table('commerce_stock_levels')
+            ->where('variant_uuid', '=', $second)
+            ->update(['quantity' => 0]);
+        $captured = $this->bindCatalogChangeCapture();
+        $manager = $this->connection->getTransactionManager();
+
+        $caught = null;
+        $manager->begin();
+        try {
+            $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+        } catch (InsufficientStockException $refusal) {
+            $caught = $refusal;
+        } finally {
+            $manager->commit();
+        }
+
+        self::assertNotNull($caught, 'the refusal reaches the caller, not the scope guard');
+        self::assertCount(0, $this->eventsWithReason($captured, StorefrontCatalogChanged::REASON_STOCK_CHANGED));
+        self::assertSame(5, $this->wiredStock()->quantity($this->context, '', $first), 'the first claim is undone');
+        self::assertSame(0, $this->connection->table('commerce_orders')->count());
+    }
+
+    /**
+     * A21: refund refusals are not transaction failures. A validation refusal, and a
+     * restock refused on its second line after the first was restocked (and registered
+     * its stock.changed callback), reach the caller unchanged with nothing written,
+     * nothing fired and nothing logged at error level.
+     */
+    public function testRefusedRefundsFireNothingAndLogNothing(): void
+    {
+        [$token, $first, , $cart] = $this->seedCartWithLine('SFCC-RFREFUSE-1', 5, 1, 1000);
+        $second = $this->seedVariantForAdmin('SFCC-RFREFUSE-2', 5, 1000);
+        $this->cart()->addLine($this->context, $cart, $second, 1);
+        $placed = $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+        $orderUuid = (string) $placed['order']['uuid'];
+        (new OrderPaymentService(new OrderRepository()))->markPaid($this->context, '', $orderUuid);
+        $lineFor = fn (string $variant): string => (string) $this->connection->table('commerce_order_lines')
+            ->where('order_uuid', '=', $orderUuid)
+            ->where('variant_uuid', '=', $variant)
+            ->first()['uuid'];
+        $captured = $this->bindCatalogChangeCapture();
+        $log = TransactionLogSpy::attach($this->connection);
+
+        $invalid = null;
+        try {
+            $this->refundService()->issue(
+                $this->context,
+                $orderUuid,
+                new RefundInput(999_999, 'too much', [], false),
+                'sfcc-refund-refused-1'
+            );
+        } catch (RefundValidationException $refusal) {
+            $invalid = $refusal;
+        }
+        self::assertNotNull($invalid);
+
+        // The second line's stock row vanishes: its restock is refused after the
+        // first line's restock already ran.
+        $this->connection->table('commerce_stock_levels')->where('variant_uuid', '=', $second)->delete();
+        $this->connection->table('commerce_stock')->where('variant_uuid', '=', $second)->delete();
+        $concurrent = null;
+        try {
+            $this->refundService()->issue(
+                $this->context,
+                $orderUuid,
+                new RefundInput(2000, 'both units', [
+                    ['order_line_uuid' => $lineFor($first), 'quantity' => 1, 'amount' => 1000],
+                    ['order_line_uuid' => $lineFor($second), 'quantity' => 1, 'amount' => 1000],
+                ], true),
+                'sfcc-refund-refused-2'
+            );
+        } catch (ConcurrentRefundException $refusal) {
+            $concurrent = $refusal;
+        }
+        self::assertNotNull($concurrent);
+
+        self::assertSame([], $log->errors());
+        self::assertCount(0, $this->eventsWithReason($captured, StorefrontCatalogChanged::REASON_STOCK_CHANGED));
+        self::assertSame(4, $this->wiredStock()->quantity($this->context, '', $first), 'the first restock is undone');
+        self::assertSame(0, $this->connection->table('commerce_refunds')->count());
+        self::assertSame(0, $this->connection->getTransactionManager()->getLevel());
     }
 
     public function testStockChangeViaAdminCancelRestockDispatchesStockChanged(): void
@@ -597,7 +732,7 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
         return new StockRepository(new StorefrontCatalogChangeDispatcher());
     }
 
-    private function checkout(?\Glueful\Extensions\Contracts\Payments\PaymentCollector $collector = null): CheckoutService
+    private function checkout(?PaymentCollector $collector = null): CheckoutService
     {
         return new CheckoutService(
             $this->cart(),
@@ -651,7 +786,7 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
         );
     }
 
-    /** @return array{0: string, 1: string, 2: string} [token, variantUuid, productUuid] */
+    /** @return array{0: string, 1: string, 2: string, 3: array<string,mixed>} [token, variantUuid, productUuid, cart] */
     private function seedCartWithLine(string $sku, int $stock, int $quantity, int $price): array
     {
         $product = $this->catalog()->createProduct($this->context, $this->productInput(
@@ -668,7 +803,7 @@ final class StorefrontCatalogChangedTest extends CommerceTestCase
         ['cart' => $cart, 'token' => $token] = $this->cart()->create($this->context);
         $this->cart()->addLine($this->context, $cart, $variantUuid, $quantity);
 
-        return [$token, $variantUuid, (string) $product['uuid']];
+        return [$token, $variantUuid, (string) $product['uuid'], $cart];
     }
 
     private function seedVariantForAdmin(string $sku, int $stock, int $price): string

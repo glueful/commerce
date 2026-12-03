@@ -6,7 +6,10 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Tenancy;
 
 use Glueful\Extensions\Commerce\Catalog\CatalogService;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
+use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tenancy\TenantAdopter;
@@ -28,6 +31,97 @@ final class TenantAdopterTest extends CommerceTestCase
 
         $this->expectException(\RuntimeException::class);
         (new TenantAdopter())->adopt($this->context, 'tenantCCCC03');
+    }
+
+    public function testAdoptionRefusedWhenBothHaveLocations(): void
+    {
+        $this->insertLocation('', 'sentlocat001', 'MAIN', 1);
+        $this->insertLocation('tenantLOC0001', 'tgtlocat0001', 'MAIN', 1);
+
+        try {
+            (new TenantAdopter())->adopt($this->context, 'tenantLOC0001');
+            self::fail('Expected adoption to be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertSame(
+                'Commerce tenancy adoption refused: both the sentinel store and the target tenant '
+                    . 'have stock locations.',
+                $e->getMessage()
+            );
+        }
+
+        // Nothing moved.
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', '')->count());
+    }
+
+    public function testAdoptionRefusedWhenTheTargetsLocationsAreAllArchived(): void
+    {
+        $this->insertLocation('', 'sentlocat002', 'MAIN', 1);
+        $this->insertLocation('tenantLOC0003', 'tgtlocat0002', 'OLD', null);
+        $this->connection->table('commerce_stock_locations')
+            ->where('uuid', '=', 'tgtlocat0002')->update(['status' => 'archived']);
+
+        try {
+            (new TenantAdopter())->adopt($this->context, 'tenantLOC0003');
+            self::fail('Expected adoption to be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertSame(
+                'Commerce tenancy adoption refused: both the sentinel store and the target tenant '
+                    . 'have stock locations.',
+                $e->getMessage()
+            );
+        }
+
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', '')->count());
+    }
+
+    public function testAdoptionMovesSentinelLocationsWhenTargetHasNone(): void
+    {
+        $repository = new StockLocationRepository();
+        $resolver = new StockLocationResolver($repository);
+        $stock = new StockRepository(new StorefrontCatalogChangeDispatcher(), $resolver);
+        $stock->ensureRow($this->context, '', 'adoptvarian1', true);
+        $stock->increment($this->context, '', 'adoptvarian1', 6);
+        $defaultBefore = $resolver->defaultFor($this->context, '');
+
+        $result = (new TenantAdopter())->adopt($this->context, 'tenantLOC0002');
+
+        self::assertSame(1, $result['tables']['commerce_stock_locations']);
+        self::assertSame(1, $result['tables']['commerce_stock_levels']);
+        self::assertSame(0, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', '')->count());
+        self::assertSame($defaultBefore, $resolver->defaultFor($this->context, 'tenantLOC0002'));
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', 'tenantLOC0002')
+            ->whereNotNull('default_marker')
+            ->count());
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', 'tenantLOC0002')->count());
+        self::assertSame(6, $stock->quantity($this->context, 'tenantLOC0002', 'adoptvarian1'));
+        self::assertSame(
+            6,
+            $stock->quantity($this->context, 'tenantLOC0002', 'adoptvarian1', $defaultBefore)
+        );
+    }
+
+    public function testAdoptionAllowedWhenOnlyTheTargetHasLocations(): void
+    {
+        $this->insertLocation('tenantLOC0003', 'tgtlocat0003', 'MAIN', 1);
+
+        $result = (new TenantAdopter())->adopt($this->context, 'tenantLOC0003');
+
+        self::assertSame(0, $result['tables']['commerce_stock_locations']);
+        self::assertSame(1, $this->connection->table('commerce_stock_locations')
+            ->where('tenant_uuid', '=', 'tenantLOC0003')->count());
+    }
+
+    private function insertLocation(string $tenant, string $uuid, string $code, ?int $marker): void
+    {
+        $this->connection->table('commerce_stock_locations')->insert([
+            'uuid' => $uuid, 'tenant_uuid' => $tenant, 'name' => $code, 'code' => $code,
+            'kind' => 'store', 'status' => 'active', 'default_marker' => $marker, 'revision' => 0,
+        ]);
     }
 
     /**

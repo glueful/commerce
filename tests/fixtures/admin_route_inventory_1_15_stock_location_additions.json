@@ -1,0 +1,112 @@
+[
+    {
+        "method": "GET",
+        "path": "/commerce/admin/locations",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "index",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    },
+    {
+        "method": "POST",
+        "path": "/commerce/admin/locations",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "store",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "GET",
+        "path": "/commerce/admin/locations/{uuid}",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "show",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    },
+    {
+        "method": "PATCH",
+        "path": "/commerce/admin/locations/{uuid}",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "update",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "POST",
+        "path": "/commerce/admin/locations/{uuid}/default",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "makeDefault",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "POST",
+        "path": "/commerce/admin/locations/{uuid}/archive",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "archive",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "POST",
+        "path": "/commerce/admin/locations/{uuid}/unarchive",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockLocationController",
+        "action": "unarchive",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "POST",
+        "path": "/commerce/admin/stock/transfers",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockController",
+        "action": "transfer",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:write"
+        ],
+        "name": null
+    },
+    {
+        "method": "GET",
+        "path": "/commerce/admin/stock/transfers/{uuid}",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockController",
+        "action": "showTransfer",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    },
+    {
+        "method": "GET",
+        "path": "/commerce/admin/stock/movements",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockController",
+        "action": "movements",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    }
+]

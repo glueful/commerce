@@ -36,6 +36,9 @@ final class CreateDraftOrderData implements RequestData
         public readonly ?string $phone = null,
         #[Rule('string')]
         public readonly ?string $user_uuid = null,
+        /** Stock location a finalize claims from; omitted = the default location. */
+        #[Rule('string')]
+        public readonly ?string $stock_location_uuid = null,
     ) {
     }
 }

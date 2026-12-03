@@ -44,6 +44,14 @@ use Glueful\Bootstrap\ApplicationContext;
 final class StockReportRepository
 {
     /**
+     * Location filter (stock locations spec §8): with `$locationUuid` set, the
+     * report INNER JOINs that location's `commerce_stock_levels` row and every
+     * quantity predicate, the status, the ordering and the returned `quantity`
+     * use the LEVEL quantity instead of the tenant total. A variant with no level
+     * row at the location is excluded (a shop that never carried an item is not
+     * "low stock"); a level of 0 is out of stock. The join is tenant-pinned to
+     * the stock row's own tenant, so a foreign location matches nothing.
+     *
      * @return array{
      *     items: list<array{
      *         variant_uuid: string,
@@ -61,22 +69,26 @@ final class StockReportRepository
         int $threshold,
         ?string $status,
         int $page,
-        int $perPage
+        int $perPage,
+        ?string $locationUuid = null
     ): array {
-        $whereSql = $this->whereSql($status);
-        $bindings = [$tenant, true, $threshold];
+        $quantity = $locationUuid === null ? 's.quantity' : 'lv.quantity';
+        $whereSql = $this->whereSql($status, $quantity);
+        $bindings = $locationUuid === null
+            ? [$tenant, true, $threshold]
+            : [$locationUuid, $tenant, true, $threshold];
 
         $totalRow = db($context)->table('commerce_stock')->executeRawFirst(
-            'SELECT COUNT(*) AS total FROM ' . $this->joinSql() . ' WHERE ' . $whereSql,
+            'SELECT COUNT(*) AS total FROM ' . $this->joinSql($locationUuid !== null) . ' WHERE ' . $whereSql,
             $bindings
         );
         $total = (int) ($totalRow['total'] ?? 0);
 
         $rows = db($context)->table('commerce_stock')->executeRaw(
-            'SELECT s.variant_uuid AS variant_uuid, v.sku AS sku, p.name AS product_name, s.quantity AS quantity '
-                . 'FROM ' . $this->joinSql() . ' '
+            "SELECT s.variant_uuid AS variant_uuid, v.sku AS sku, p.name AS product_name, {$quantity} AS quantity "
+                . 'FROM ' . $this->joinSql($locationUuid !== null) . ' '
                 . 'WHERE ' . $whereSql . ' '
-                . 'ORDER BY s.quantity ASC, s.variant_uuid ASC '
+                . "ORDER BY {$quantity} ASC, s.variant_uuid ASC "
                 . 'LIMIT ? OFFSET ?',
             [...$bindings, $perPage, max(0, $page - 1) * $perPage]
         );
@@ -87,9 +99,15 @@ final class StockReportRepository
         ];
     }
 
-    private function joinSql(): string
+    private function joinSql(bool $atLocation = false): string
     {
+        $levelJoin = $atLocation
+            ? 'JOIN commerce_stock_levels lv ON lv.tenant_uuid = s.tenant_uuid '
+                . 'AND lv.variant_uuid = s.variant_uuid AND lv.location_uuid = ? '
+            : '';
+
         return 'commerce_stock s '
+            . $levelJoin
             . 'JOIN commerce_variants v ON v.uuid = s.variant_uuid '
             . 'JOIN commerce_products p ON p.uuid = v.product_uuid';
     }
@@ -101,16 +119,18 @@ final class StockReportRepository
      * portability note for why `tracked` is bound rather than a `= 1`
      * literal); `?status=` appends one more (parameter-free, since 0 is a
      * fixed class boundary, not user input) predicate to narrow to exactly
-     * one class.
+     * one class. `$quantity` is the compared column: `s.quantity` (tenant
+     * total) or `lv.quantity` (the filtered location's level) -- a fixed
+     * internal identifier, never request input.
      */
-    private function whereSql(?string $status): string
+    private function whereSql(?string $status, string $quantity = 's.quantity'): string
     {
-        $sql = "s.tenant_uuid = ? AND s.tracked = ? AND s.quantity <= ? "
+        $sql = "s.tenant_uuid = ? AND s.tracked = ? AND {$quantity} <= ? "
             . "AND v.status = 'active' AND p.deleted_at IS NULL";
 
         return match ($status) {
-            'out_of_stock' => $sql . ' AND s.quantity <= 0',
-            'low_stock' => $sql . ' AND s.quantity > 0',
+            'out_of_stock' => $sql . " AND {$quantity} <= 0",
+            'low_stock' => $sql . " AND {$quantity} > 0",
             default => $sql,
         };
     }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Marketplace;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Support\UtcNowSql;
 use Glueful\Helpers\Utils;
 use Glueful\Queue\QueueManager;
@@ -84,7 +85,8 @@ use Glueful\Queue\QueueManager;
  * this one on the SAME revision claim, will itself see and pause when it
  * runs its own pause sweep).
  *
- * Queue publication is registered `afterCommit()` for `pending` rows ONLY,
+ * Queue publication is registered after commit (through
+ * {@see StockWriteScope::afterCommit()}, so an undone stock write scope drops it) for `pending` rows ONLY,
  * and is a pure wake-up HINT: a lost/failed enqueue is swallowed (logged,
  * never rethrown) because the durable `pending` row -- already committed --
  * is the authority; a later recovery sweep (Task 5) discovers and enqueues
@@ -224,7 +226,10 @@ final class SellerWebhookOutboxPublisher
         }
 
         if ($pendingDeliveryUuids !== []) {
-            db($c)->afterCommit(function () use ($c, $tenant, $pendingDeliveryUuids): void {
+            // Scope-aware (A26, R10): a capture inside a stock write scope (a refund
+            // captures before its restock, which can still refuse) is dropped with that
+            // scope's undone work; anywhere else this is db()->afterCommit().
+            StockWriteScope::afterCommit($c, function () use ($c, $tenant, $pendingDeliveryUuids): void {
                 $this->pushQueueHints($c, $tenant, $pendingDeliveryUuids);
             });
         }

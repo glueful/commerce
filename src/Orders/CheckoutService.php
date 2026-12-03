@@ -15,7 +15,10 @@ use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Events\OrderPlaced;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\CheckoutConflictException;
 use Glueful\Extensions\Commerce\Marketplace\CommissionCalculator;
 use Glueful\Extensions\Commerce\Marketplace\CommissionPolicyResolver;
@@ -100,8 +103,10 @@ final class CheckoutService
         /** Host-bound browser-return URLs for hosted payments; absent = no URL metadata. */
         private ?OrderPaymentReturnUrlProvider $returnUrls = null,
         private ?LoggerInterface $logger = null,
+        private ?StockLocationResolver $locations = null,
     ) {
         $this->logger ??= new NullLogger();
+        $this->locations ??= new StockLocationResolver(new StockLocationRepository());
         $this->afterOwnershipSnapshotHook = $afterOwnershipSnapshotHook ?? static function (
             ApplicationContext $context,
             string $tenant,
@@ -182,7 +187,13 @@ final class CheckoutService
         $result = null;
         for ($attemptNo = 1; $attemptNo <= $maxAttempts; $attemptNo++) {
             try {
-                $result = db($context)->transaction(function () use (
+                // StockWriteScope, not db()->transaction() (A21): a business refusal
+                // (insufficient stock, a validation error, a checkout conflict, ownership
+                // drift) is refused, so the attempt's writes and callbacks are undone and
+                // it is thrown once the transaction is over, never logged as
+                // "Transaction failed". Standalone it is the outermost transaction and
+                // owns deadlock replay, as before.
+                $result = StockWriteScope::run($context, function () use (
                     $context,
                     $tenant,
                     $rawCartToken,
@@ -194,18 +205,27 @@ final class CheckoutService
                     $marketplaceInstalled,
                     $attempt
                 ): array {
-                    return $this->placeOrderAttempt(
-                        $context,
-                        $tenant,
-                        $rawCartToken,
-                        $buyer,
-                        $guestToken,
-                        $addresses,
-                        $storeCurrency,
-                        $shippingMethodId,
-                        $marketplaceInstalled,
-                        $attempt
-                    );
+                    try {
+                        return $this->placeOrderAttempt(
+                            $context,
+                            $tenant,
+                            $rawCartToken,
+                            $buyer,
+                            $guestToken,
+                            $addresses,
+                            $storeCurrency,
+                            $shippingMethodId,
+                            $marketplaceInstalled,
+                            $attempt
+                        );
+                    } catch (
+                        InsufficientStockException
+                        | ValidationException
+                        | CheckoutConflictException
+                        | OwnershipDriftException $refusal
+                    ) {
+                        StockWriteScope::refuse($refusal);
+                    }
                 });
                 break;
             } catch (OwnershipDriftException) {
@@ -340,19 +360,27 @@ final class CheckoutService
             );
         }
 
-        foreach ($lines as $line) {
+        // Storefront checkout claims from the default location, resolved once per attempt
+        // (stock locations spec §7.5) by a plain read and stamped on the order and each
+        // tracked line. Claimed as "the plain-read default" (R24): if adopting a legacy
+        // variant finds that the default moved since this read, the claim throws a
+        // retryable failure before writing and the whole attempt is replayed.
+        $stockLocation = $this->locations->defaultFor($context, $tenant);
+        foreach ($lines as $index => $line) {
             if (!$this->stock->isTracked($context, $tenant, (string) $line['variant_uuid'])) {
                 continue;
             }
-            $decremented = $this->stock->decrement(
+            $decremented = $this->stock->decrementAtDefault(
                 $context,
                 $tenant,
                 (string) $line['variant_uuid'],
-                (int) $line['quantity']
+                (int) $line['quantity'],
+                $stockLocation
             );
             if (!$decremented) {
                 throw new InsufficientStockException((string) $line['variant_uuid'], (string) $line['sku']);
             }
+            $lines[$index]['stock_location_uuid'] = $stockLocation;
         }
 
         $orderUuid = Utils::generateNanoID();
@@ -365,7 +393,8 @@ final class CheckoutService
                     (string) $line['variant_uuid'],
                     -(int) $line['quantity'],
                     'order',
-                    $orderUuid
+                    $orderUuid,
+                    $stockLocation
                 );
             }
         }
@@ -390,6 +419,7 @@ final class CheckoutService
             'grand_total' => $totals->grandTotal,
             'discount_code' => $discount['code'] ?? null,
             'shipping_method' => $shippingQuote?->id,
+            'stock_location_uuid' => $stockLocation,
             'addresses' => $addresses,
             'placed_at' => gmdate('Y-m-d H:i:s'),
             'marketplace_partitioned' => $partitioned,

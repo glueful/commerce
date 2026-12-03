@@ -31,6 +31,10 @@ final class StockReportQuery implements RequestData
         #[FromQuery(description: 'Items per page, clamped to 100.')]
         #[Rule('numeric')]
         public readonly ?int $per_page = null,
+        #[FromQuery(description: 'Restrict to one stock location: the threshold and status apply to that '
+            . 'location\'s level quantity, and variants with no level row there are excluded.')]
+        #[Rule('string')]
+        public readonly ?string $location_uuid = null,
     ) {
     }
 }

@@ -9,6 +9,7 @@ use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Events\RefundCompleted;
 use Glueful\Extensions\Commerce\Events\RefundFailed;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\LedgerPostingService;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceRefundGuard;
 use Glueful\Extensions\Commerce\Marketplace\SellerRepository;
@@ -116,66 +117,59 @@ final class RefundService
         string $fingerprint,
         ?string $initiatedBy
     ): array {
-        try {
-            return db($c)->transaction(function () use (
+        return $this->refusing($c, function () use (
+            $c,
+            $tenant,
+            $orderUuid,
+            $input,
+            $idempotencyKey,
+            $fingerprint,
+            $initiatedBy
+        ): array {
+            if (!$this->orders->claimOrderFinancialMutation($c, $tenant, $orderUuid)) {
+                throw new NotFoundException('Resource not found.');
+            }
+
+            // Re-probe after the claim: a same-key winner may have committed while
+            // this transaction waited, including a full refund that changed order
+            // status out from under us.
+            $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
+            if ($existing !== null) {
+                return $this->replay($c, $tenant, $existing, $fingerprint);
+            }
+
+            [$order, $amount, $lines] = $this->validate($c, $tenant, $orderUuid, $input);
+
+            $refund = $this->buildRow(
                 $c,
                 $tenant,
                 $orderUuid,
+                (string) $order['currency'],
+                $amount,
                 $input,
                 $idempotencyKey,
                 $fingerprint,
+                'manual',
+                'completed',
                 $initiatedBy
-            ): array {
-                if (!$this->orders->claimOrderFinancialMutation($c, $tenant, $orderUuid)) {
-                    throw new NotFoundException('Resource not found.');
-                }
-
-                // Re-probe after the claim: a same-key winner may have committed while
-                // this transaction waited, including a full refund that changed order
-                // status out from under us.
-                $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
-                if ($existing !== null) {
-                    return $this->replay($c, $tenant, $existing, $fingerprint);
-                }
-
-                [$order, $amount, $lines] = $this->validate($c, $tenant, $orderUuid, $input);
-
-                $refund = $this->buildRow(
-                    $c,
-                    $tenant,
-                    $orderUuid,
-                    (string) $order['currency'],
-                    $amount,
-                    $input,
-                    $idempotencyKey,
-                    $fingerprint,
-                    'manual',
-                    'completed',
-                    $initiatedBy
-                );
-                $this->refunds->insert($c, $refund, $lines);
-
-                // Re-check capacity after the insert (defense-in-depth; the claim above
-                // is the real serialization primitive).
-                $this->assertCapacity($c, $tenant, $order);
-
-                $this->applyCompletion($c, $tenant, $order, $refund, $lines, $input->restock);
-
-                $refund['lines'] = $lines;
-
-                return $refund;
-            });
-        } catch (\PDOException $e) {
-            // Unique (tenant_uuid, idempotency_key) backstop: only classify this as an
-            // idempotent replay if the key is now genuinely present; otherwise the
-            // failure is unrelated and must not be swallowed.
-            $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
-            if ($existing === null) {
-                throw $e;
+            );
+            $winner = $this->insertOrFindWinner($c, $tenant, $refund, $lines, $idempotencyKey);
+            if ($winner !== null) {
+                // The winner committed after this transaction's snapshot (R9): its lines are
+                // read with the same locking (current) read that found it.
+                return $this->replay($c, $tenant, $winner, $fingerprint, true);
             }
 
-            return $this->replay($c, $tenant, $existing, $fingerprint);
-        }
+            // Re-check capacity after the insert (defense-in-depth; the claim above
+            // is the real serialization primitive).
+            $this->assertCapacity($c, $tenant, $order);
+
+            $this->applyCompletion($c, $tenant, $order, $refund, $lines, $input->restock);
+
+            $refund['lines'] = $lines;
+
+            return $refund;
+        });
     }
 
     /**
@@ -194,61 +188,55 @@ final class RefundService
         string $fingerprint,
         ?string $initiatedBy
     ): array {
-        try {
-            $refund = db($c)->transaction(function () use (
+        $refund = $this->refusing($c, function () use (
+            $c,
+            $tenant,
+            $orderUuid,
+            $input,
+            $idempotencyKey,
+            $fingerprint,
+            $initiatedBy
+        ): array {
+            if (!$this->orders->claimOrderFinancialMutation($c, $tenant, $orderUuid)) {
+                throw new NotFoundException('Resource not found.');
+            }
+
+            // Re-probe after the claim: a same-key winner may have committed while this
+            // transaction waited. Resume outside the transaction; never call the
+            // collector here.
+            $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
+            if ($existing !== null) {
+                $this->assertFingerprint($existing, $fingerprint);
+                return $existing;
+            }
+
+            [$order, $amount, $lines] = $this->validate($c, $tenant, $orderUuid, $input);
+
+            $row = $this->buildRow(
                 $c,
                 $tenant,
                 $orderUuid,
+                (string) $order['currency'],
+                $amount,
                 $input,
                 $idempotencyKey,
                 $fingerprint,
+                'gateway',
+                'pending',
                 $initiatedBy
-            ): array {
-                if (!$this->orders->claimOrderFinancialMutation($c, $tenant, $orderUuid)) {
-                    throw new NotFoundException('Resource not found.');
-                }
-
-                // Re-probe after the claim: a same-key winner may have committed while this
-                // transaction waited. Resume outside the transaction; never call the
-                // collector here.
-                $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
-                if ($existing !== null) {
-                    $this->assertFingerprint($existing, $fingerprint);
-                    return $existing;
-                }
-
-                [$order, $amount, $lines] = $this->validate($c, $tenant, $orderUuid, $input);
-
-                $row = $this->buildRow(
-                    $c,
-                    $tenant,
-                    $orderUuid,
-                    (string) $order['currency'],
-                    $amount,
-                    $input,
-                    $idempotencyKey,
-                    $fingerprint,
-                    'gateway',
-                    'pending',
-                    $initiatedBy
-                );
-                $this->refunds->insert($c, $row, $lines);
-
-                // Re-check capacity after the insert (defense-in-depth; the claim above is
-                // the real serialization primitive).
-                $this->assertCapacity($c, $tenant, $order);
-
-                return $row;
-            });
-        } catch (\PDOException $e) {
-            // Unique (tenant_uuid, idempotency_key) backstop, same as the manual path.
-            $existing = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey);
-            if ($existing === null) {
-                throw $e;
+            );
+            $winner = $this->insertOrFindWinner($c, $tenant, $row, $lines, $idempotencyKey);
+            if ($winner !== null) {
+                $this->assertFingerprint($winner, $fingerprint);
+                return $winner;
             }
-            $this->assertFingerprint($existing, $fingerprint);
-            $refund = $existing;
-        }
+
+            // Re-check capacity after the insert (defense-in-depth; the claim above is
+            // the real serialization primitive).
+            $this->assertCapacity($c, $tenant, $order);
+
+            return $row;
+        });
 
         if (($refund['status'] ?? null) !== RefundResult::PENDING) {
             return $refund + ['lines' => $this->refunds->linesFor($c, $tenant, (string) $refund['uuid'])];
@@ -347,7 +335,7 @@ final class RefundService
         $snapshot = $this->refunds->findByUuid($c, $tenant, $refundUuid)
             ?? throw new NotFoundException('Resource not found.');
 
-        return db($c)->transaction(function () use ($c, $tenant, $refundUuid, $result, $snapshot): array {
+        return $this->refusing($c, function () use ($c, $tenant, $refundUuid, $result, $snapshot): array {
             // Global refund lock order: order claim first, refund status claim second.
             if (!$this->orders->claimOrderFinancialMutation($c, $tenant, (string) $snapshot['order_uuid'])) {
                 throw new NotFoundException('Resource not found.');
@@ -410,6 +398,68 @@ final class RefundService
 
             return $refund + ['lines' => $this->refunds->linesFor($c, $tenant, $refundUuid)];
         });
+    }
+
+    /**
+     * The transaction boundary of every refund write: {@see StockWriteScope::run()}, not
+     * `db()->transaction()` (A21). A business refusal found inside (an unknown order, a
+     * validation error, a concurrent refund, an idempotency conflict) is refused, so the
+     * claim, the refund row, any restock and the callbacks they registered are undone
+     * and it is thrown, unchanged, once the transaction is over: never logged as
+     * "Transaction failed". Standalone it is the outermost transaction and owns deadlock
+     * replay, as before. A same-key duplicate insert is handled inside it
+     * ({@see self::insertOrFindWinner()}); any other database failure still propagates
+     * through the framework transaction.
+     *
+     * @param callable(): array<string,mixed> $work
+     * @return array<string,mixed>
+     */
+    private function refusing(ApplicationContext $c, callable $work): array
+    {
+        return StockWriteScope::run($c, static function () use ($work): array {
+            try {
+                return $work();
+            } catch (
+                NotFoundException
+                | RefundValidationException
+                | ConcurrentRefundException
+                | IdempotencyConflictException $refusal
+            ) {
+                StockWriteScope::refuse($refusal);
+            }
+        });
+    }
+
+    /**
+     * Inserts the refund row and its lines, or returns the same-key winner when a
+     * concurrent refund with this idempotency key committed first (two requests with one
+     * key against different orders do not serialize on the order claim).
+     *
+     * The A13 nested-scope shape (A28), inside {@see self::refusing()}'s scope: the insert
+     * runs in an inner {@see StockWriteScope::run()}, so the duplicate is undone at that
+     * raw savepoint (the transaction stays usable on PostgreSQL) and the winner is re-read
+     * with a locking (current) read. Nothing is logged as "Transaction failed"; the old
+     * backstop caught the \PDOException only after the framework transaction had failed
+     * and logged it. A violation with no same-key row behind it is rethrown.
+     *
+     * @param array<string,mixed> $row
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines
+     * @return array<string,mixed>|null null once inserted
+     */
+    private function insertOrFindWinner(
+        ApplicationContext $c,
+        string $tenant,
+        array $row,
+        array $lines,
+        string $idempotencyKey
+    ): ?array {
+        return StockWriteScope::insertOrFindWinner(
+            $c,
+            function () use ($c, $row, $lines): void {
+                $this->refunds->insert($c, $row, $lines);
+            },
+            fn (): ?array => $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey, true)
+        );
     }
 
     /**
@@ -789,27 +839,40 @@ SQL,
                 continue;
             }
 
-            if (!$this->stock->incrementChecked($c, $tenant, $variantUuid, (int) $line['quantity'])) {
+            if (
+                !$this->stock->restock(
+                    $c,
+                    $tenant,
+                    $variantUuid,
+                    (int) $line['quantity'],
+                    StockRepository::lineLocation($orderLine),
+                    'refund_restock',
+                    (string) $refund['uuid'],
+                    true
+                )
+            ) {
                 throw new ConcurrentRefundException('Stock state changed during refund; retry.');
             }
-
-            $this->stock->recordMovement(
-                $c,
-                $tenant,
-                $variantUuid,
-                (int) $line['quantity'],
-                'refund_restock',
-                (string) $refund['uuid']
-            );
         }
     }
 
     /**
+     * `$currentLines`: `$existing` was found by a locking re-read inside the open
+     * transaction after it committed (the manual insert race, R9), so its lines are read
+     * with a locking (current) read too ({@see RefundRepository::linesFor()}). Lock
+     * order: the winner's refund row (already held FOR UPDATE), then its lines, the
+     * order every same-key loser follows, and nothing is waited on afterwards.
+     *
      * @param array<string,mixed> $existing
      * @return array<string,mixed>
      */
-    private function replay(ApplicationContext $c, string $tenant, array $existing, string $fingerprint): array
-    {
+    private function replay(
+        ApplicationContext $c,
+        string $tenant,
+        array $existing,
+        string $fingerprint,
+        bool $currentLines = false
+    ): array {
         $this->assertFingerprint($existing, $fingerprint);
 
         $status = (string) $existing['status'];
@@ -820,7 +883,7 @@ SQL,
             return $this->callAndFinalize($c, $tenant, $existing);
         }
 
-        $existing['lines'] = $this->refunds->linesFor($c, $tenant, (string) $existing['uuid']);
+        $existing['lines'] = $this->refunds->linesFor($c, $tenant, (string) $existing['uuid'], $currentLines);
 
         return $existing;
     }

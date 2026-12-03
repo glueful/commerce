@@ -211,7 +211,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
     // =====================================================================
 
     /**
-     * Pinned pre-MV1 manifest (129 routes; grown additively at 1.5.0/1.6.0 and again in
+     * Pinned pre-MV1 manifest (157 routes; grown additively at 1.5.0/1.6.0 and again in
      * admin-order-creation cycle 2), captured from `routes.php` at
      * the commit immediately before the marketplace groups were added
      * (`git diff` from that commit confirms every marketplace/seller route
@@ -237,6 +237,9 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * structurally unable to touch a marketplace row (its guard refuses any
      * order that has an order number, and a marketplace-partitioned order
      * always has one).
+     * Stock locations Task 8 (1.15.0): +10 `/commerce/admin/locations...` and
+     * `/commerce/admin/stock/{transfers,movements}` endpoints, purely additive
+     * through the SAME catalog and unrelated to the marketplace flag.
      *
      * @var list<string>
      */
@@ -273,6 +276,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'GET /commerce/admin/customers/{key}',
         'GET /commerce/admin/discounts',
         'GET /commerce/admin/discounts/{uuid}',
+        'GET /commerce/admin/locations',
+        'GET /commerce/admin/locations/{uuid}',
         'GET /commerce/admin/orders',
         'GET /commerce/admin/orders/drafts',
         'GET /commerce/admin/orders/drafts/{uuid}',
@@ -305,6 +310,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'GET /commerce/admin/shipping/zones',
         'GET /commerce/admin/shipping/zones/{uuid}',
         'GET /commerce/admin/shipping/zones/{uuid}/methods',
+        'GET /commerce/admin/stock/movements',
+        'GET /commerce/admin/stock/transfers/{uuid}',
         'GET /commerce/admin/tags',
         'GET /commerce/admin/tags/{uuid}',
         'GET /commerce/admin/tax/rates',
@@ -326,6 +333,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'PATCH /commerce/admin/categories/{uuid}',
         'PATCH /commerce/admin/discounts/{uuid}',
         'PATCH /commerce/admin/downloads/{uuid}',
+        'PATCH /commerce/admin/locations/{uuid}',
         'PATCH /commerce/admin/media/{uuid}',
         'PATCH /commerce/admin/orders/drafts/{uuid}',
         'PATCH /commerce/admin/orders/drafts/{uuid}/lines/{lineUuid}',
@@ -345,6 +353,10 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'POST /commerce/admin/categories',
         'POST /commerce/admin/discounts',
         'POST /commerce/admin/grants/{uuid}/revoke',
+        'POST /commerce/admin/locations',
+        'POST /commerce/admin/locations/{uuid}/archive',
+        'POST /commerce/admin/locations/{uuid}/default',
+        'POST /commerce/admin/locations/{uuid}/unarchive',
         'POST /commerce/admin/orders/drafts',
         'POST /commerce/admin/orders/drafts/{uuid}/cancel',
         'POST /commerce/admin/orders/drafts/{uuid}/finalize',
@@ -368,6 +380,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'POST /commerce/admin/shipping/classes',
         'POST /commerce/admin/shipping/zones',
         'POST /commerce/admin/shipping/zones/{uuid}/methods',
+        'POST /commerce/admin/stock/transfers',
         'POST /commerce/admin/stock/{variantUuid}/adjust',
         'POST /commerce/admin/tags',
         'POST /commerce/admin/tax/rates',
@@ -405,7 +418,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         sort($manifest);
 
         self::assertSame(self::PRE_MV1_ROUTE_MANIFEST, $manifest);
-        self::assertCount(147, $manifest);
+        self::assertCount(157, $manifest);
 
         foreach ($manifest as $route) {
             self::assertDoesNotMatchRegularExpression('#^\S+ /commerce/admin/marketplace#', $route);
@@ -1721,7 +1734,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * The manual payout row shape (design spec §2.7's new revision-claim gate
      * sits in front of, but never alters) must stay byte-identical to its
      * pre-MV5b field set for a REAL, currently-`active` seller -- not merely
-     * the "untracked seller_uuid" case {@see testManualPayoutResponseRowStaysByteIdenticalToItsPreMv5aFieldSetWithNoDebt()}
+     * the "untracked seller_uuid" case
+     * {@see testManualPayoutResponseRowStaysByteIdenticalToItsPreMv5aFieldSetWithNoDebt()}
      * already proves.
      */
     public function testManualPayoutRecordStaysByteIdenticalWhenARealActiveSellerExists(): void
@@ -2133,7 +2147,11 @@ final class MarketplaceRegressionTest extends CommerceTestCase
             'GET',
             "/commerce/seller/{$seller['uuid']}/orders"
         ));
-        self::assertSame(404, $readResponse->getStatusCode(), 'a closed seller\'s key must reach NOTHING, not even a read');
+        self::assertSame(
+            404,
+            $readResponse->getStatusCode(),
+            'a closed seller\'s key must reach NOTHING, not even a read'
+        );
 
         $mutateResponse = $this->dispatch($router, $this->apiKeyRequestFor(
             $ownerUuid,
@@ -2388,7 +2406,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * non-partitioned baseline every other master-off checkout test in this
      * file already pins).
      */
-    public function testMasterOffCheckoutWithARealSellerWebhookPublisherWiredIssuesZeroWebhookTableQueriesAndStaysByteIdentical(): void
+    public function testMasterOffCheckoutWithARealWebhookPublisherIssuesNoWebhookQueriesAndStaysByteIdentical(): void
     {
         self::assertFalse((bool) config($this->context, 'commerce.marketplace.enabled', false));
 
@@ -2466,7 +2484,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * depth: the absence holds at the outermost boundary too, not merely
      * inside the database row).
      */
-    public function testMultiSellerOrderPlacedWebhookIsolatesEachSellersPoisonDataAtTheCheckoutBranchAndAcrossTheSellerDeliveryHistorySurface(): void
+    public function testMultiSellerOrderPlacedWebhookIsolatesPoisonDataAtCheckoutAndInDeliveryHistory(): void
     {
         $this->enableMarketplace();
         $this->activateWorkspace(self::TENANT);
@@ -2534,7 +2552,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * NEVER touched (their own longer, separate audit policy); the sweep is
      * cross-tenant, scoped per-DELETE by tenant.
      */
-    public function testPurgeSellerWebhooksCommandPurgesStaleTerminalRowsButKeepsPendingPausedDeliveringAndTombstones(): void
+    public function testPurgeSellerWebhooksPurgesStaleTerminalRowsKeepsPendingPausedDeliveringAndTombstones(): void
     {
         self::assertSame(
             90,
@@ -3363,7 +3381,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * above, extended with `interactive_session` (the JWT-interactive-only
      * gate {@see \Glueful\Extensions\Commerce\Http\Seller\SellerWebhookController}
      * runs behind) and a fully-wired REAL {@see SellerWebhookController},
-     * mirroring {@see \Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase::buildSellerWebhookController()}'s
+     * mirroring
+     * {@see \Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase::buildSellerWebhookController()}'s
      * exact collaborator graph.
      */
     private function freshSellerWebhookRouter(): Router

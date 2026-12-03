@@ -5,8 +5,17 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tests\Integration\Http;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Catalog\CatalogService;
+use Glueful\Extensions\Commerce\Catalog\ProductChildrenRepository;
+use Glueful\Extensions\Commerce\Catalog\ProductRepository;
+use Glueful\Extensions\Commerce\Catalog\VariantRepository;
 use Glueful\Extensions\Commerce\Http\Admin\AdminReportController;
 use Glueful\Extensions\Commerce\Http\DTOs\StockReportQuery;
+use Glueful\Extensions\Commerce\Inventory\InventoryService;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Reports\CustomerReportRepository;
 use Glueful\Extensions\Commerce\Reports\ProductSalesReportRepository;
 use Glueful\Extensions\Commerce\Reports\ReportConfigurationException;
@@ -159,7 +168,11 @@ final class StockReportEndpointTest extends CommerceTestCase
         $overrideBody = $this->call(threshold: 5);
         self::assertSame(1, $overrideBody['total']);
         self::assertSame(5, $overrideBody['data'][0]['quantity']);
-        self::assertSame(5, $overrideBody['data'][0]['threshold'], 'override value must be echoed, not the config default');
+        self::assertSame(
+            5,
+            $overrideBody['data'][0]['threshold'],
+            'override value must be echoed, not the config default'
+        );
     }
 
     public function testThresholdOverrideAboveMaxReturns422NotServerError(): void
@@ -256,6 +269,69 @@ final class StockReportEndpointTest extends CommerceTestCase
         self::assertFalse($body['has_previous_page']);
     }
 
+    /**
+     * Stock locations Task 8 (spec §8): `?location_uuid=` INNER JOINs the level
+     * row at that location and applies the threshold to the LEVEL quantity. A
+     * variant with no level row there is excluded (a shop that never carried an
+     * item is not "low stock"); a level of 0 is out of stock. Seeded only
+     * through the catalog/inventory/location services.
+     */
+    public function testLocationFilterAppliesThresholdToTheLevelAndExcludesNeverStockedVariants(): void
+    {
+        $tenants = $this->tenantResolver(self::TENANT);
+        $locationRepository = new StockLocationRepository();
+        $resolver = new StockLocationResolver($locationRepository);
+        $inventory = new InventoryService(
+            new StockRepository(null, $resolver),
+            $tenants,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $resolver
+        );
+        $wh1 = (new StockLocationService($locationRepository, $resolver, $tenants))
+            ->create($this->context, ['name' => 'Warehouse 1', 'code' => 'WH1'])['uuid'];
+        $catalog = new CatalogService(
+            new ProductRepository(),
+            new VariantRepository(),
+            $tenants,
+            new StockRepository(null, $resolver),
+            new ProductChildrenRepository()
+        );
+        $variant = fn (string $slug): string => (string) $catalog->createProduct($this->context, [
+            'slug' => $slug,
+            'name' => $slug,
+            'type' => 'physical',
+            'status' => 'active',
+            'variants' => [['sku' => $slug, 'option_values' => [], 'price' => 100, 'currency' => 'USD']],
+        ])['variants'][0]['uuid'];
+
+        $neverAtWh1 = $variant('loc-never');
+        $inventory->adjust($this->context, $neverAtWh1, 1);                 // total 1, MAIN only
+        $emptied = $variant('loc-emptied');
+        $inventory->adjust($this->context, $emptied, 9);
+        $inventory->adjust($this->context, $emptied, 2, 'adjustment', null, $wh1);
+        $inventory->adjust($this->context, $emptied, -2, 'adjustment', null, $wh1); // WH1 level 0
+        $plenty = $variant('loc-plenty');
+        $inventory->adjust($this->context, $plenty, 5, 'adjustment', null, $wh1); // WH1 level 5 > threshold
+
+        self::assertSame([$neverAtWh1], array_column($this->call()['data'], 'variant_uuid'));
+
+        $filtered = $this->call(locationUuid: $wh1);
+        self::assertSame(1, $filtered['total']);
+        self::assertSame($emptied, $filtered['data'][0]['variant_uuid']);
+        self::assertSame(0, $filtered['data'][0]['quantity']);
+        self::assertSame('out_of_stock', $filtered['data'][0]['status']);
+
+        self::assertSame(
+            [$emptied, $plenty],
+            array_column($this->call(threshold: 5, locationUuid: $wh1)['data'], 'variant_uuid')
+        );
+        self::assertSame(0, $this->call(locationUuid: 'nosuchlocat1')['total']);
+    }
+
     // -----------------------------------------------------------------
     // Fixtures
     // -----------------------------------------------------------------
@@ -267,9 +343,16 @@ final class StockReportEndpointTest extends CommerceTestCase
         ?int $page = null,
         ?int $perPage = null,
         string $tenant = self::TENANT,
+        ?string $locationUuid = null,
     ): array {
         $response = $this->controller($tenant)->stock(
-            new StockReportQuery(status: $status, threshold: $threshold, page: $page, per_page: $perPage),
+            new StockReportQuery(
+                status: $status,
+                threshold: $threshold,
+                page: $page,
+                per_page: $perPage,
+                location_uuid: $locationUuid
+            ),
             Request::create('/x', 'GET')
         );
 

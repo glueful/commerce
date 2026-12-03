@@ -59,6 +59,7 @@ final class OrderProjection
         'phone_display',
         'fulfillment_mode',
         'origin',
+        'stock_location_uuid',
     ];
 
     /**

@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Orders\Refunds;
 use DateTimeImmutable;
 use DateTimeZone;
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 
 final class RefundRepository
 {
@@ -20,8 +21,21 @@ final class RefundRepository
     }
 
     /** @return array<string,mixed>|null */
-    public function findByIdempotencyKey(ApplicationContext $context, string $tenant, string $key): ?array
-    {
+    public function findByIdempotencyKey(
+        ApplicationContext $context,
+        string $tenant,
+        string $key,
+        bool $forUpdate = false
+    ): ?array {
+        if ($forUpdate && RowLockSql::locksRows(db($context)->getDriverName())) {
+            // A locking (current) read: on MySQL REPEATABLE READ a plain read may not see
+            // a row committed after the transaction's snapshot.
+            return db($context)->table('commerce_refunds')->executeRawFirst(
+                'SELECT * FROM commerce_refunds WHERE tenant_uuid = ? AND idempotency_key = ? FOR UPDATE',
+                [$tenant, $key]
+            );
+        }
+
         return db($context)->table('commerce_refunds')
             ->where('tenant_uuid', '=', $tenant)
             ->where('idempotency_key', '=', $key)
@@ -252,8 +266,25 @@ final class RefundRepository
      *
      * @return list<array<string,mixed>>
      */
-    public function linesFor(ApplicationContext $context, string $tenant, string $refundUuid): array
-    {
+    public function linesFor(
+        ApplicationContext $context,
+        string $tenant,
+        string $refundUuid,
+        bool $forUpdate = false
+    ): array {
+        if ($forUpdate && RowLockSql::locksRows(db($context)->getDriverName())) {
+            // A locking (current) read, as findByIdempotencyKey(forUpdate): on MySQL
+            // REPEATABLE READ a plain read may not see lines committed after the
+            // transaction's snapshot. It also locks the refund row it joins through,
+            // which the caller already holds FOR UPDATE.
+            return db($context)->table('commerce_refund_lines')->executeRaw(
+                'SELECT commerce_refund_lines.* FROM commerce_refund_lines '
+                    . 'JOIN commerce_refunds ON commerce_refund_lines.refund_uuid = commerce_refunds.uuid '
+                    . 'WHERE commerce_refunds.tenant_uuid = ? AND commerce_refund_lines.refund_uuid = ? FOR UPDATE',
+                [$tenant, $refundUuid]
+            );
+        }
+
         return db($context)->table('commerce_refund_lines')
             ->join('commerce_refunds', 'commerce_refund_lines.refund_uuid', '=', 'commerce_refunds.uuid')
             ->select(['commerce_refund_lines.*'])

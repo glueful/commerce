@@ -5,13 +5,20 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Exceptions\SerializationFailureException;
 use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
+use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 use Glueful\Helpers\Utils;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 
 /**
- * The single write chokepoint for `commerce_stock.quantity` -- every stock
- * mutation in this codebase (direct operator/seller adjustment via
+ * The single write chokepoint for `commerce_stock.quantity` and
+ * `commerce_stock_levels.quantity` -- every stock mutation in this codebase
+ * (direct operator/seller adjustment via
  * {@see \Glueful\Extensions\Commerce\Inventory\InventoryService::adjust()},
  * checkout decrement, and refund/cancel/expiry restock) lands here, never
  * on a raw table write of its own. `$catalogEvents` (Slice-2 Task 1, design
@@ -25,14 +32,69 @@ use Glueful\Helpers\Utils;
  * {@see self::incrementChecked()}, so instrumenting them here is the one
  * chokepoint a future caller cannot bypass by construction, unlike
  * per-caller capture.
+ *
+ * Stock locations (spec §7.1-§7.3; `$locations`/`$logger` are appended
+ * optional collaborators under the same convention). A tracked variant's
+ * stock is held per location in `commerce_stock_levels`, under the tenant
+ * total in `commerce_stock`:
+ * - Every claim is bounded by BOTH the location's level and the total. The
+ *   invariant total = SUM(levels) is verified by diagnostics, not on each
+ *   write, so drift is not blanket-rejected: a decrement is refused (and
+ *   `commerce.stock.drift` logged) only when the level covers it but the
+ *   total does not.
+ * - A `null` location means the tenant's default location; `quantity()`
+ *   with `null` keeps meaning the tenant total.
+ * - Untracked variants have no level rows and keep their total-only
+ *   behaviour.
+ * - A tracked row with no level rows at all is adopted on its next write
+ *   (see {@see self::adopt()}).
+ * - Each multi-statement write runs in {@see StockWriteScope::run()}, so a
+ *   refused write undoes its own partial work and retryable failures
+ *   propagate to the outermost transaction. Lock order: a receipt first
+ *   share-locks its location row, the default's for a `null` location
+ *   (spec §7.6, R20), then, within a variant, level row(s) before the total
+ *   row (adoption is the one exception, see {@see self::adopt()}).
+ * - Claims take no location lock. A `null`-location claim of an already
+ *   levelled variant resolves the default by a plain read, which on MySQL
+ *   REPEATABLE READ may be the transaction snapshot's (previous) default: a
+ *   sale serialized before the default change, allowed even if that location
+ *   is archived since (R6). See {@see self::decrement()}. Checkout and
+ *   finalize claim at a default they read by a plain read through
+ *   {@see self::decrementAtDefault()}, which replays instead of splitting
+ *   from adoption when the default moved since that read (R24).
+ * - The level rows themselves are read and written through
+ *   {@see StockLevelStore} (`$levelStore`, an appended optional collaborator);
+ *   which location, adoption, the total, lock order and transaction
+ *   boundaries stay here.
  */
 final class StockRepository
 {
+    private const DRIFT_LOG_MESSAGE = 'commerce.stock.drift';
+
+    private StockLocationResolver $locations;
+    private LoggerInterface $logger;
+    private StockLevelStore $levelStore;
+
     public function __construct(
         private ?StorefrontCatalogChangeDispatcher $catalogEvents = null,
+        ?StockLocationResolver $locations = null,
+        ?LoggerInterface $logger = null,
+        ?StockLevelStore $levelStore = null,
     ) {
+        $this->locations = $locations ?? new StockLocationResolver(new StockLocationRepository());
+        $this->logger = $logger ?? new NullLogger();
+        $this->levelStore = $levelStore ?? new StockLevelStore();
     }
 
+    /**
+     * Creates the variant's stock row and, for a tracked variant, its
+     * default-location level row (quantity 0) so it never needs adoption. The
+     * default is resolved as for a receipt with no location (shared lock,
+     * checked active; A29).
+     * An idempotent duplicate (row already present) gets no level row here:
+     * a pre-existing unlevelled balance is left to adoption, which carries the
+     * total over; an empty level would hide it.
+     */
     public function ensureRow(ApplicationContext $context, string $tenant, string $variantUuid, bool $tracked): void
     {
         try {
@@ -54,109 +116,322 @@ final class StockRepository
             if ($existing !== $tracked) {
                 throw new \RuntimeException('Existing stock tracking mode does not match the variant.', 0, $e);
             }
+
+            return;
+        }
+
+        if ($tracked) {
+            // Like any receipt with no location (R20, A29): the default is read with the
+            // shared lock and held to commit, so a concurrent makeDefault cannot leave the
+            // new variant's level row at the default it is replacing (and on MySQL
+            // REPEATABLE READ the read is current, never an older snapshot's default).
+            StockWriteScope::run($context, function () use ($context, $tenant, $variantUuid): void {
+                $this->levelStore->createLevel(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    StockWriteScope::refuseInvalid(
+                        fn (): string => $this->locations->resolveReceipt($context, $tenant, null)
+                    ),
+                    0
+                );
+            });
         }
     }
 
-    public function decrement(ApplicationContext $context, string $tenant, string $variantUuid, int $quantity): bool
-    {
+    /**
+     * Claims `$quantity` at the location (null = default) and from the total.
+     * `false` when the location is short (no warning) or when the location
+     * covers it but the total does not (drift: `commerce.stock.drift` is
+     * logged); either way nothing is written. An untracked or missing stock
+     * row is `false` at once, with no locking read.
+     *
+     * A `null` location is a claim at the default (spec §7.6, R6, A16): when
+     * the variant needs adopting it is the default adoption share-locked and
+     * put the opening balance at; otherwise it is resolved by a PLAIN read and
+     * no location lock is taken. On MySQL REPEATABLE READ that plain read can
+     * answer from a snapshot older than a committed makeDefault, so the sale
+     * comes from the previous default: a legitimate serialization of the sale
+     * before the default change, and claims at an archived location are
+     * allowed (R6). Receipts never use the plain read
+     * ({@see StockLocationResolver::resolveReceipt()}).
+     *
+     * An explicit location is claimed there; adoption puts the opening balance
+     * at the default regardless. A caller whose explicit location is the
+     * default it read by a plain read earlier (checkout, finalize without a
+     * location) uses {@see self::decrementAtDefault()} instead, which replays
+     * rather than split when the default moved in between (R24).
+     */
+    public function decrement(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $locationUuid = null
+    ): bool {
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $locationUuid, null, false);
+    }
+
+    /**
+     * {@see self::decrement()} at the tenant default that the caller resolved
+     * EARLIER in the same transaction by a PLAIN read
+     * ({@see StockLocationResolver::defaultFor()}) and also stamps on what it
+     * writes (checkout's order lines, a draft finalized without a location).
+     *
+     * Ruling R24 (spec §7.3 step 5). A variant that needs adopting gets its
+     * opening balance at the default as adoption reads it, with the shared lock
+     * (a current read). If that is no longer `$plainDefault` (a makeDefault
+     * committed after the plain read; on MySQL REPEATABLE READ, after the
+     * transaction's snapshot), the opening balance would land at the new
+     * default and this claim at the old one, which holds nothing: a spurious
+     * out-of-stock. Instead a retryable {@see SerializationFailureException} is
+     * thrown before anything is written, and the outermost transaction replays
+     * the whole operation from a fresh transaction, whose plain read sees the
+     * new default. So does a variant another session adopted after this claim's
+     * plain "has levels?" check, when the default has moved away from
+     * `$plainDefault` (R7/R25; see {@see self::adopt()} for what that covers per
+     * engine). A variant that is already levelled claims at
+     * `$plainDefault` as any claim does (no location lock; R6).
+     */
+    public function decrementAtDefault(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $plainDefault
+    ): bool {
+        return $this->claim($context, $tenant, $variantUuid, $quantity, $plainDefault, null, true);
+    }
+
+    /**
+     * {@see self::decrement()} at a location the caller has ALREADY resolved
+     * inside the same open transaction. `$lockedDefault`: that location is the
+     * tenant default and the caller holds it with the shared lock
+     * ({@see StockLocationResolver::freshDefaultFor()}); a needed adoption then
+     * places the opening balance exactly there instead of resolving the default
+     * again. For {@see InventoryService::adjustAt()}.
+     *
+     * @internal
+     */
+    public function decrementAtResolvedLocation(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $resolvedLocationUuid,
+        ?string $lockedDefault = null
+    ): bool {
+        return $this->claim(
+            $context,
+            $tenant,
+            $variantUuid,
+            $quantity,
+            $resolvedLocationUuid,
+            $lockedDefault,
+            false
+        );
+    }
+
+    /**
+     * `$atPlainDefault`: `$locationUuid` is the default the caller read by a
+     * plain read ({@see self::decrementAtDefault()}).
+     */
+    private function claim(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $locationUuid,
+        ?string $lockedDefault,
+        bool $atPlainDefault
+    ): bool {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
         }
 
-        // Portability: `tracked` is a genuine boolean column (migrations/002) — bind it as a
-        // parameter rather than a literal `1` (see StockReportRepository's docblock for why a
-        // literal integer comparison against a boolean column fails on PostgreSQL with
-        // "operator does not exist: boolean = integer", even though it compiles fine on
-        // SQLite/MySQL's integer-affinity booleans).
-        $affected = db($context)->table('commerce_stock')->executeModification(
-            <<<'SQL'
+        // An untracked (or missing) row can never be claimed. Decided by a plain read,
+        // before any scope or locking read: adoption's `FOR UPDATE` on the stock row
+        // would otherwise run first and block other writers of the row for nothing.
+        // (The scope's undo would release it: PostgreSQL and MySQL 5.7/8.0 both drop
+        // row locks taken after a savepoint on ROLLBACK TO SAVEPOINT, measured.)
+        if ($this->trackedState($context, $tenant, $variantUuid) !== true) {
+            return false;
+        }
+
+        return (bool) StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $variantUuid,
+            $quantity,
+            $locationUuid,
+            $lockedDefault,
+            $atPlainDefault
+        ): bool {
+            // A `null` location claims where adoption (if it ran) put the opening balance.
+            $adoptedAt = $this->adopt(
+                $context,
+                $tenant,
+                $variantUuid,
+                $lockedDefault,
+                $atPlainDefault ? $locationUuid : null
+            );
+            $location = $locationUuid ?? $adoptedAt ?? $this->locations->defaultFor($context, $tenant);
+
+            if ($this->levelStore->takeFromLevel($context, $tenant, $variantUuid, $location, $quantity) === 0) {
+                StockWriteScope::abort(false);
+            }
+
+            // Portability: `tracked` is a genuine boolean column (migrations/002) — bind it as a
+            // parameter rather than a literal `1` (see StockReportRepository's docblock for why a
+            // literal integer comparison against a boolean column fails on PostgreSQL with
+            // "operator does not exist: boolean = integer", even though it compiles fine on
+            // SQLite/MySQL's integer-affinity booleans).
+            $affected = db($context)->table('commerce_stock')->executeModification(
+                <<<'SQL'
 UPDATE commerce_stock
 SET quantity = quantity - ?, updated_at = ?
 WHERE tenant_uuid = ? AND variant_uuid = ? AND tracked = ? AND quantity >= ?
 SQL,
-            [
-                $quantity,
-                $this->now($context),
-                $tenant,
-                $variantUuid,
-                true,
-                $quantity,
-            ]
-        );
+                [
+                    $quantity,
+                    $this->now($context),
+                    $tenant,
+                    $variantUuid,
+                    true,
+                    $quantity,
+                ]
+            );
 
-        $ok = $affected > 0;
-        if ($ok) {
+            if ($affected === 0) {
+                // The location had stock the total says the tenant lacks (spec §7.1).
+                $this->logger->warning(self::DRIFT_LOG_MESSAGE, [
+                    'tenant_uuid' => $tenant,
+                    'variant_uuid' => $variantUuid,
+                    'location_uuid' => $location,
+                ]);
+                StockWriteScope::abort(false);
+            }
+
             $this->captureStockChanged($context, $tenant, $variantUuid);
-        }
 
-        return $ok;
+            return true;
+        });
     }
 
-    public function increment(ApplicationContext $context, string $tenant, string $variantUuid, int $quantity): void
-    {
-        if ($quantity <= 0) {
-            throw new \InvalidArgumentException('Quantity must be greater than zero.');
-        }
+    /**
+     * Adds `$quantity` at the location (null = default; an unknown or archived
+     * location is a 422 on `location_uuid`) and to the total. A missing stock
+     * row stays a silent no-op and an untracked variant only has its total
+     * raised, exactly as before levels. An explicit location is checked under a
+     * shared lock ({@see StockLocationResolver::resolveReceipt()}).
+     */
+    public function increment(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $locationUuid = null
+    ): void {
+        $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, false, false);
+    }
 
-        $affected = db($context)->table('commerce_stock')->executeModification(
-            <<<'SQL'
-UPDATE commerce_stock
-SET quantity = quantity + ?, updated_at = ?
-WHERE tenant_uuid = ? AND variant_uuid = ?
-SQL,
-            [
-                $quantity,
-                $this->now($context),
-                $tenant,
-                $variantUuid,
-            ]
-        );
-
-        // Review F2: mirror the affected-row gating decrement()/incrementChecked()
-        // already apply — a no-op UPDATE (missing row) changed nothing storefront-
-        // visible and must not signal an invalidation.
-        if ($affected > 0) {
-            $this->captureStockChanged($context, $tenant, $variantUuid);
-        }
+    /**
+     * {@see self::increment()} at a location the caller has ALREADY resolved
+     * with {@see StockLocationResolver::resolveReceipt()} inside the same open
+     * transaction, so it is active and share-locked until commit; it is not
+     * resolved again. `$lockedDefault`: as for
+     * {@see self::decrementAtResolvedLocation()}. For
+     * {@see InventoryService::adjustAt()}, which needs the resolved location itself.
+     *
+     * @internal
+     */
+    public function incrementAtResolvedLocation(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $resolvedLocationUuid,
+        ?string $lockedDefault = null
+    ): void {
+        $this->add($context, $tenant, $variantUuid, $quantity, $resolvedLocationUuid, false, true, $lockedDefault);
     }
 
     /**
      * Affected-row-checked increment: only succeeds while the row still exists and is
      * tracked. Used by refund restocking so a stock row disappearing (or losing tracking)
      * between validation and completion aborts the refund instead of silently no-op'ing.
+     * The location is handled as in {@see self::increment()}.
      */
     public function incrementChecked(
         ApplicationContext $context,
         string $tenant,
         string $variantUuid,
-        int $quantity
+        int $quantity,
+        ?string $locationUuid = null
     ): bool {
+        return $this->add($context, $tenant, $variantUuid, $quantity, $locationUuid, true, false);
+    }
+
+    /**
+     * Level-only move between two locations of one variant (transfers): the
+     * total is untouched, so no `stock.changed` is captured. `false` when
+     * `$from` holds less than `$quantity`; nothing is written then. The caller
+     * validates both locations.
+     */
+    public function moveLevel(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $from,
+        string $to
+    ): bool {
+        return $this->moveLevelOrShortage($context, $tenant, $variantUuid, $quantity, $from, $to) === null;
+    }
+
+    /**
+     * {@see self::moveLevel()} that reports a shortage: `null` once moved,
+     * otherwise what `$from` held when the move was refused, and nothing is
+     * written. That figure is read with a locking (current) read inside this
+     * move's own savepoint, after lazy adoption (§7.3) and before the undo, so
+     * it is the value the refusal was decided on: for an unadopted variant the
+     * default holds the whole total and any other location 0, and on MySQL
+     * REPEATABLE READ it is never an older snapshot.
+     */
+    public function moveLevelOrShortage(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        string $from,
+        string $to
+    ): ?int {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Quantity must be greater than zero.');
         }
-
-        // Portability: same boolean-column-vs-literal-integer fix as decrement() above.
-        $affected = db($context)->table('commerce_stock')->executeModification(
-            <<<'SQL'
-UPDATE commerce_stock
-SET quantity = quantity + ?, updated_at = ?
-WHERE tenant_uuid = ? AND variant_uuid = ? AND tracked = ?
-SQL,
-            [
-                $quantity,
-                $this->now($context),
-                $tenant,
-                $variantUuid,
-                true,
-            ]
-        );
-
-        $ok = $affected === 1;
-        if ($ok) {
-            $this->captureStockChanged($context, $tenant, $variantUuid);
+        if ($from === $to) {
+            throw new \InvalidArgumentException('A stock move needs two different locations.');
         }
 
-        return $ok;
+        /** @var int|null */
+        return StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $variantUuid,
+            $quantity,
+            $from,
+            $to
+        ): ?int {
+            $this->adopt($context, $tenant, $variantUuid);
+
+            if ($this->levelStore->takeFromLevel($context, $tenant, $variantUuid, $from, $quantity) === 0) {
+                $held = $this->levelStore->levelRow($context, $tenant, $variantUuid, $from, true);
+                StockWriteScope::abort($held === null ? 0 : (int) $held['quantity']);
+            }
+            $this->levelStore->addToLevel($context, $tenant, $variantUuid, $to, $quantity);
+
+            return null;
+        });
     }
 
     public function isTracked(ApplicationContext $context, string $tenant, string $variantUuid): bool
@@ -188,14 +463,71 @@ SQL,
         return $row === null ? null : (int) ($row['tracked'] ?? 0) === 1;
     }
 
-    public function quantity(ApplicationContext $context, string $tenant, string $variantUuid): int
-    {
+    /**
+     * `null` = the tenant total (unchanged meaning for every existing reader);
+     * a location = that location's level, 0 when it has no row.
+     */
+    public function quantity(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        ?string $locationUuid = null
+    ): int {
+        if ($locationUuid !== null) {
+            $level = $this->levelStore->levelRow($context, $tenant, $variantUuid, $locationUuid, false);
+
+            return $level === null ? 0 : (int) $level['quantity'];
+        }
+
         $row = db($context)->table('commerce_stock')
             ->where('tenant_uuid', '=', $tenant)
             ->where('variant_uuid', '=', $variantUuid)
             ->first();
 
         return $row === null ? 0 : (int) ($row['quantity'] ?? 0);
+    }
+
+    /**
+     * What a {@see self::decrement()} at `$locationUuid` could actually take
+     * right now, for reporting "available" in a short-stock conflict.
+     *
+     * Not the raw level: a refused decrement undoes its own lazy adoption
+     * (§7.3), so an unadopted variant's level reads 0 afterwards although its
+     * legacy balance is claimable at the default; and under drift (§7.1) a claim
+     * is bounded by BOTH the level and the tenant total, so a level above the
+     * total overstates it. Therefore:
+     *  - no level rows (unadopted/untracked): the total when `$locationUuid` is
+     *    the tenant default (where adoption would place it), otherwise 0;
+     *  - otherwise `min(level at the location, total)`.
+     *
+     * A read of stock: never adopts, writes no stock or level row, takes no
+     * lock. For an unadopted variant it compares against the tenant default via
+     * {@see StockLocationResolver::defaultFor()}, which may lazily create the
+     * default location when the tenant has none. Callers that need the answer
+     * to agree with a claim run it in the claim's own transaction.
+     */
+    public function claimableAt(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        string $locationUuid
+    ): int {
+        $total = $this->quantity($context, $tenant, $variantUuid);
+
+        $levels = $this->levels($context, $tenant, $variantUuid);
+        if ($levels === []) {
+            return $locationUuid === $this->locations->defaultFor($context, $tenant) ? $total : 0;
+        }
+
+        $level = 0;
+        foreach ($levels as $row) {
+            if ($row['location_uuid'] === $locationUuid) {
+                $level = $row['quantity'];
+                break;
+            }
+        }
+
+        return min($level, $total);
     }
 
     /**
@@ -336,6 +668,93 @@ SQL,
         ], $rows);
     }
 
+    /**
+     * The location an order line claimed its stock from (`stock_location_uuid`),
+     * as {@see self::restock()} takes it: `null` for a line claimed before
+     * locations existed (or with no stored location), else the uuid as a string.
+     *
+     * @internal Commerce's own order-line restock paths only; not part of the public API.
+     *
+     * @param array<string,mixed> $line an order line row
+     */
+    public static function lineLocation(array $line): ?string
+    {
+        $location = $line['stock_location_uuid'] ?? null;
+
+        return $location === null ? null : (string) $location;
+    }
+
+    /**
+     * Returns stock to the location an order line claimed it from and records
+     * the movement at the ACTUAL destination. The destination is the line's
+     * location while it exists and is active, otherwise the tenant default
+     * (spec §7.5), so a restock never fails because a location was archived
+     * after the claim. The increment and the movement are one unit: atomic when
+     * called standalone, a savepoint inside the caller's transaction.
+     *
+     * `$checked` selects the affected-row-checked increment (refunds); the
+     * result is `false` only when that checked increment failed, in which case
+     * no movement is written.
+     */
+    public function restock(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $lineLocationUuid,
+        string $reason,
+        string $referenceUuid,
+        bool $checked = false
+    ): bool {
+        return (bool) StockWriteScope::run(
+            $context,
+            function () use (
+                $context,
+                $tenant,
+                $variantUuid,
+                $quantity,
+                $lineLocationUuid,
+                $reason,
+                $referenceUuid,
+                $checked
+            ): bool {
+                // Resolved once, here, share-locked (the line location, or the default it
+                // falls back to). When it fell back, the default is passed down so a needed
+                // adoption places the opening balance exactly there.
+                $destination = StockWriteScope::refuseInvalid(
+                    fn (): string => $this->locations->restockDestination($context, $tenant, $lineLocationUuid)
+                );
+                $lockedDefault = $destination === $lineLocationUuid ? null : $destination;
+
+                $added = $this->add(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $quantity,
+                    $destination,
+                    $checked,
+                    true,
+                    $lockedDefault
+                );
+                if (!$added && $checked) {
+                    return false;
+                }
+
+                $this->recordMovement(
+                    $context,
+                    $tenant,
+                    $variantUuid,
+                    $quantity,
+                    $reason,
+                    $referenceUuid,
+                    $destination
+                );
+
+                return true;
+            }
+        );
+    }
+
     public function recordMovement(
         ApplicationContext $context,
         string $tenant,
@@ -343,6 +762,7 @@ SQL,
         int $delta,
         string $reason,
         ?string $referenceUuid = null,
+        ?string $locationUuid = null,
     ): void {
         db($context)->table('commerce_stock_movements')->insert([
             'uuid' => Utils::generateNanoID(),
@@ -351,12 +771,250 @@ SQL,
             'delta' => $delta,
             'reason' => $reason,
             'reference_uuid' => $referenceUuid,
+            'location_uuid' => $locationUuid ?? $this->locations->defaultFor($context, $tenant),
         ]);
+    }
+
+    /**
+     * Per-location breakdown of one variant, ordered by location code.
+     *
+     * @return list<array{location_uuid: string, quantity: int}>
+     */
+    public function levels(ApplicationContext $context, string $tenant, string $variantUuid): array
+    {
+        return $this->levelStore->levels($context, $tenant, $variantUuid);
+    }
+
+    /**
+     * Batched {@see self::levels()}: see {@see StockLevelStore::levelsForVariants()}.
+     *
+     * @param list<string> $variantUuids
+     * @return array<string,list<array{location_uuid: string, quantity: int}>>
+     */
+    public function levelsForVariants(ApplicationContext $context, string $tenant, array $variantUuids): array
+    {
+        return $this->levelStore->levelsForVariants($context, $tenant, $variantUuids);
     }
 
     private function now(ApplicationContext $context): string
     {
         return db($context)->getDriver()->formatDateTime();
+    }
+
+    /** ` FOR UPDATE` on pgsql/mysql; SQLite already serializes writers. */
+    private function lockClause(ApplicationContext $context): string
+    {
+        return RowLockSql::forUpdate(db($context)->getDriverName());
+    }
+
+    /**
+     * Shared body of {@see self::increment()} / {@see self::incrementChecked()}.
+     * `$resolved`: `$locationUuid` was already resolved with a receipt check in
+     * this transaction (restock, adjustAt) and is not resolved again.
+     * `$lockedDefault`: the caller resolved the default under the shared lock
+     * and `$locationUuid` is it (see {@see self::adopt()}).
+     */
+    private function add(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        ?string $locationUuid,
+        bool $checked,
+        bool $resolved,
+        ?string $lockedDefault = null
+    ): bool {
+        if ($quantity <= 0) {
+            throw new \InvalidArgumentException('Quantity must be greater than zero.');
+        }
+
+        return (bool) StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $variantUuid,
+            $quantity,
+            $locationUuid,
+            $checked,
+            $resolved,
+            $lockedDefault
+        ): bool {
+            if ($resolved && $locationUuid !== null) {
+                $location = $locationUuid;
+            } else {
+                // A receipt: the location (the default for `null`) is share-locked until
+                // commit (§7.6, R20). A refusal is thrown by run() after the undo, never
+                // inside the transaction.
+                $location = StockWriteScope::refuseInvalid(
+                    fn (): string => $this->locations->resolveReceipt($context, $tenant, $locationUuid)
+                );
+                if ($locationUuid === null) {
+                    $lockedDefault = $location;
+                }
+            }
+
+            $tracked = $this->trackedState($context, $tenant, $variantUuid);
+            if ($tracked === null) {
+                return false;
+            }
+            if (!$tracked) {
+                // No levels for an untracked variant. increment() keeps raising its
+                // total as it always has; incrementChecked() requires tracking.
+                if ($checked) {
+                    return false;
+                }
+                $changed = $this->addToTotal($context, $tenant, $variantUuid, $quantity, false) > 0;
+                if ($changed) {
+                    $this->captureStockChanged($context, $tenant, $variantUuid);
+                }
+
+                return $changed;
+            }
+
+            $this->adopt($context, $tenant, $variantUuid, $lockedDefault);
+            $this->levelStore->addToLevel($context, $tenant, $variantUuid, $location, $quantity);
+
+            if ($this->addToTotal($context, $tenant, $variantUuid, $quantity, $checked) === 0) {
+                // The row vanished or lost tracking since it was read: undo the level.
+                StockWriteScope::abort(false);
+            }
+
+            $this->captureStockChanged($context, $tenant, $variantUuid);
+
+            return true;
+        });
+    }
+
+    private function addToTotal(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        int $quantity,
+        bool $requireTracked
+    ): int {
+        // Portability: same boolean-column-vs-literal-integer rule as decrement().
+        $trackedClause = $requireTracked ? ' AND tracked = ?' : '';
+        $bindings = [$quantity, $this->now($context), $tenant, $variantUuid];
+        if ($requireTracked) {
+            $bindings[] = true;
+        }
+
+        return db($context)->table('commerce_stock')->executeModification(
+            'UPDATE commerce_stock SET quantity = quantity + ?, updated_at = ? '
+                . "WHERE tenant_uuid = ? AND variant_uuid = ?{$trackedClause}",
+            $bindings
+        );
+    }
+
+    /**
+     * Lazy adoption of un-levelled stock (spec §7.3): a tracked stock row with
+     * no level rows at all gets one level at the default location holding the
+     * whole total. Serialized per variant:
+     * 1. cheap unlocked check: any level row → nothing to do;
+     * 2. lock the variant's `commerce_stock` row;
+     * 3. re-check levels with a locking (current) read -- on MySQL REPEATABLE
+     *    READ a plain SELECT keeps the old snapshot and could miss a level a
+     *    concurrent adopter just committed;
+     * 4. still none: insert the opening balance at the default. That is
+     *    `$lockedDefault` when the caller resolved the default itself under the
+     *    shared lock and writes there (a `null`-location receipt, a restock that
+     *    fell back to the default, a `null`-location adjustment: ruling R20), so
+     *    the opening balance and the caller's write land at the same location by
+     *    construction, on every engine; there is no second, independent
+     *    resolution. Otherwise the default is read here with the shared lock
+     *    ({@see StockLocationResolver::freshDefaultFor()}): a current read that
+     *    makeDefault must wait for, but that never blocks another variant's
+     *    adopter. A `null`-location claim resolves its location only after this
+     *    returns, from the returned default.
+     * 5. `$plainDefault` (ruling R24): the caller claims at a default it read
+     *    EARLIER by a plain read and passed down as an explicit location
+     *    (checkout; finalize of a draft without a location, see
+     *    {@see self::decrementAtDefault()}). When the default read in step 4
+     *    differs, a makeDefault committed after that plain read (on MySQL
+     *    REPEATABLE READ: after the transaction's snapshot), so the opening
+     *    balance and the claim would split. A retryable
+     *    {@see SerializationFailureException} is thrown before anything is
+     *    written; the outermost transaction replays from a fresh transaction.
+     *    Every other caller either passes `null` (its location IS the default
+     *    returned here) or an explicit location it chose, so it needs no check.
+     *    R7 (narrowed by R25): with `$plainDefault`, levels that the locking
+     *    re-check (step 3) finds although the cheap check (step 1) found none
+     *    were committed by another adopter inside the caller's window. The
+     *    default is then read with the shared lock, as in step 4, and the same
+     *    retryable failure is thrown, before any write, only when it differs
+     *    from `$plainDefault`; at an unchanged default the claim goes on. Levels
+     *    the cheap check already sees are not re-checked: on PostgreSQL READ
+     *    COMMITTED that includes an adoption (and a makeDefault) committed
+     *    between the caller's plain read and step 1 (spec §7.3 step 5).
+     * Returns the location the opening balance was placed at, or null when
+     * nothing was adopted.
+     *
+     * Locks, in order: the total row (X), the variant's level range (a locking
+     * read; on InnoDB a next-key/gap lock on an empty range), then the default
+     * row (S) unless the caller already holds it. Taking the total row before
+     * a level row is the one exception to the level-then-total order, and the
+     * default row lock comes after a stock row here (an adopting claim or an
+     * explicit-location receipt): spec §7.6 lists the deadlock windows this
+     * opens. They are detected by the database, propagate unchanged (never
+     * caught here) and are replayed by the outermost transaction frame; on
+     * replay the adopter sees the level and returns at step 1.
+     * Callers run it inside their own {@see StockWriteScope::run()}.
+     */
+    private function adopt(
+        ApplicationContext $context,
+        string $tenant,
+        string $variantUuid,
+        ?string $lockedDefault = null,
+        ?string $plainDefault = null
+    ): ?string {
+        if ($this->levelStore->hasLevels($context, $tenant, $variantUuid, false)) {
+            return null;
+        }
+
+        $lock = $this->lockClause($context);
+        $stock = db($context)->table('commerce_stock')->executeRawFirst(
+            "SELECT quantity, tracked FROM commerce_stock WHERE tenant_uuid = ? AND variant_uuid = ?{$lock}",
+            [$tenant, $variantUuid]
+        );
+        if ($stock === null || (int) ($stock['tracked'] ?? 0) !== 1) {
+            return null;
+        }
+
+        if ($this->levelStore->hasLevels($context, $tenant, $variantUuid, true)) {
+            // R7, narrowed by R25: another adopter levelled the variant after this
+            // transaction's plain check (step 1) said it had none, so it committed inside
+            // this caller's window. It adopted at the default it read under the shared
+            // lock; only if that has moved away from the caller's plain-read default could
+            // the claim find nothing there. So read the default here under the same shared
+            // lock step 4 takes on this path (after the total row and the level range), and
+            // throw step 5's retryable failure only when it differs, before any write; the
+            // replay sees the levels at step 1 and claims at a freshly read default. A claim
+            // that merely waited behind a concurrent first adoption at an unchanged default
+            // goes on and claims from the level that adoption created.
+            if (
+                $plainDefault !== null
+                && ($lockedDefault ?? $this->locations->freshDefaultFor($context, $tenant)) !== $plainDefault
+            ) {
+                throw new SerializationFailureException(
+                    'Stock adoption: the variant was adopted after the caller read the default, '
+                        . 'and the default has changed since.'
+                );
+            }
+
+            return null;
+        }
+
+        $default = $lockedDefault ?? $this->locations->freshDefaultFor($context, $tenant);
+        if ($plainDefault !== null && $default !== $plainDefault) {
+            // Step 5 (R24): the caller claims at the default it read by a plain read,
+            // and a makeDefault committed since. Nothing is written yet; the outermost
+            // transaction replays the operation from a fresh transaction (spec §7.0).
+            throw new SerializationFailureException(
+                'Stock adoption: the default location changed after the caller read it.'
+            );
+        }
+        $this->levelStore->createLevel($context, $tenant, $variantUuid, $default, (int) $stock['quantity']);
+
+        return $default;
     }
 
     /**

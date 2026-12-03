@@ -40,6 +40,10 @@ use Glueful\Routing\Router;
  * in `admin_route_inventory_1_12_artifact_additions.json`, every earlier fixture stays
  * byte-frozen, and the new total (119) is pinned on top. It mounts in `manage` mode -- it is
  * the only endpoint in this catalog that destroys a `commerce_orders` row.
+ *
+ * Stock locations Task 8 (1.15.0) does it again: the ten location/transfer/movement endpoints
+ * live in `admin_route_inventory_1_15_stock_location_additions.json`, every earlier fixture
+ * stays byte-frozen, and the new total (129) is pinned on top.
  */
 final class AdminRouteMountParityTest extends CommerceRouterTestCase
 {
@@ -52,12 +56,15 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
     private const ADDITIONS_PAYMENT_LINK_COUNT = 3;
     /** Cleanup-train Task 5: the guarded draft-artifact hard delete. */
     private const ADDITIONS_ARTIFACT_COUNT = 1;
+    /** Stock locations Task 8 (spec §8): locations CRUD/lifecycle, transfers, movements. */
+    private const ADDITIONS_STOCK_LOCATION_COUNT = 10;
     private const TOTAL_COUNT = self::LEGACY_COUNT
         + self::ADDITIONS_COUNT
         + self::ADDITIONS_1_6_COUNT
         + self::ADDITIONS_DRAFT_COUNT
         + self::ADDITIONS_PAYMENT_LINK_COUNT
-        + self::ADDITIONS_ARTIFACT_COUNT;
+        + self::ADDITIONS_ARTIFACT_COUNT
+        + self::ADDITIONS_STOCK_LOCATION_COUNT;
 
     public function testNativeMountEqualsLegacyInventoryPlusTaskA6Additions(): void
     {
@@ -103,6 +110,13 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             'cleanup-train Task 5 adds exactly 1 draft-artifact deletion endpoint',
         );
 
+        $stockLocationAdditions = $this->loadFixture('admin_route_inventory_1_15_stock_location_additions.json');
+        self::assertCount(
+            self::ADDITIONS_STOCK_LOCATION_COUNT,
+            $stockLocationAdditions,
+            'stock locations Task 8 adds exactly 10 inventory endpoints',
+        );
+
         $expected = array_merge(
             $legacy,
             $additions,
@@ -110,6 +124,7 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             $draftAdditions,
             $paymentLinkAdditions,
             $artifactAdditions,
+            $stockLocationAdditions,
         );
         usort($expected, self::routeSortComparator());
         self::assertCount(self::TOTAL_COUNT, $expected);
@@ -120,7 +135,8 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             self::TOTAL_COUNT,
             $actual,
             'mounted non-marketplace admin route count drifted '
-            . '(expected 98 legacy + 6 Task A6 + 1 1.6.0 + 10 draft + 3 payment-link + 1 artifact additions)',
+            . '(expected 98 legacy + 6 Task A6 + 1 1.6.0 + 10 draft + 3 payment-link + 1 artifact'
+            . ' + 10 stock-location additions)',
         );
         foreach ($expected as $i => $record) {
             self::assertSame(
@@ -174,6 +190,12 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
         foreach ($this->loadFixture('admin_route_inventory_1_12_artifact_additions.json') as $record) {
             $routeKey = $record['method'] . ' ' . $record['path'];
             self::assertArrayHasKey($routeKey, $actualByRoute, "expected artifact endpoint missing: {$routeKey}");
+            self::assertSame($record, $actualByRoute[$routeKey]);
+        }
+
+        foreach ($this->loadFixture('admin_route_inventory_1_15_stock_location_additions.json') as $record) {
+            $routeKey = $record['method'] . ' ' . $record['path'];
+            self::assertArrayHasKey($routeKey, $actualByRoute, "expected stock-location endpoint missing: {$routeKey}");
             self::assertSame($record, $actualByRoute[$routeKey]);
         }
     }

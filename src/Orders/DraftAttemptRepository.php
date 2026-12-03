@@ -6,6 +6,8 @@ namespace Glueful\Extensions\Commerce\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 
 /**
  * Owns ALL access to `commerce_order_draft_attempts` (admin-order-creation
@@ -18,8 +20,8 @@ use Glueful\Database\Exceptions\ConstraintViolationException;
  * `claimOrReplay()` is called INSIDE the caller's transaction (Task 10's
  * finalize flow: after the tenant-scoped order is locked `FOR UPDATE`,
  * before any stock or business mutation). The fresh-insert attempt runs in
- * its OWN savepoint -- {@see \Glueful\Database\Connection::transaction()}
- * nests as a savepoint when a transaction is already open, exactly like
+ * its OWN savepoint -- an inner {@see StockWriteScope::run()} (a raw
+ * savepoint, never a nested `Connection::transaction()`, A27), exactly like
  * {@see OrderNumberGenerator::next()}'s savepoint-isolated sequence
  * allocation (admin-order-creation cycle 2, Task 4). Without that isolation,
  * a caught unique-violation on PostgreSQL leaves the CALLER's already-open
@@ -69,34 +71,42 @@ final class DraftAttemptRepository
             return $this->resolve($existing, $fingerprint);
         }
 
-        try {
-            db($context)->transaction(function () use (
+        // The A13 nested-scope shape (A27, L3: no nested Connection::transaction()):
+        // the insert runs in an inner StockWriteScope::run(), so a duplicate is undone
+        // at that raw savepoint and caught inside the outer run(), where the winner is
+        // re-read with a locking (current) read. Nothing is logged as "Transaction
+        // failed", standalone or nested.
+        /** @var array{state: 'replay'|'fingerprint_mismatch', attempt: array<string,mixed>}|null $raced */
+        $raced = StockWriteScope::run($context, function () use (
+            $context,
+            $tenant,
+            $idempotencyKey,
+            $fingerprint,
+            $orderUuid
+        ): ?array {
+            // A concurrent claim for this (tenant, idempotency_key) can win the race
+            // between our lookup above and our own insert. The winner is then re-read and
+            // verified with a locking read (on MySQL REPEATABLE READ a plain read may not
+            // see a row committed after the snapshot); if it is genuinely not there, the
+            // violation is rethrown rather than a result silently fabricated.
+            $winner = StockWriteScope::insertOrFindWinner(
                 $context,
-                $tenant,
-                $idempotencyKey,
-                $fingerprint,
-                $orderUuid
-            ): void {
-                db($context)->table(self::TABLE)->insert([
-                    'tenant_uuid' => $tenant,
-                    'idempotency_key' => $idempotencyKey,
-                    'request_fingerprint' => $fingerprint,
-                    'order_uuid' => $orderUuid,
-                    'status' => 'pending',
-                ]);
-            });
-        } catch (ConstraintViolationException $e) {
-            // A concurrent claim for this (tenant, idempotency_key) won the race
-            // between our lookup above and our own insert. Re-read and verify the
-            // winner -- if it is genuinely not there (should be unreachable, since
-            // the constraint violation proves a row now exists), rethrow rather
-            // than silently fabricate a result.
-            $winner = $this->findByKey($context, $tenant, $idempotencyKey);
-            if ($winner === null) {
-                throw $e;
-            }
+                function () use ($context, $tenant, $idempotencyKey, $fingerprint, $orderUuid): void {
+                    db($context)->table(self::TABLE)->insert([
+                        'tenant_uuid' => $tenant,
+                        'idempotency_key' => $idempotencyKey,
+                        'request_fingerprint' => $fingerprint,
+                        'order_uuid' => $orderUuid,
+                        'status' => 'pending',
+                    ]);
+                },
+                fn (): ?array => $this->findByKey($context, $tenant, $idempotencyKey, true)
+            );
 
-            return $this->resolve($winner, $fingerprint);
+            return $winner === null ? null : $this->resolve($winner, $fingerprint);
+        });
+        if ($raced !== null) {
+            return $raced;
         }
 
         $fresh = $this->findByKey($context, $tenant, $idempotencyKey);
@@ -120,13 +130,29 @@ final class DraftAttemptRepository
             ]);
     }
 
-    /** @return array<string,mixed>|null */
-    private function findByKey(ApplicationContext $context, string $tenant, string $idempotencyKey): ?array
-    {
-        return db($context)->table(self::TABLE)
-            ->where('tenant_uuid', '=', $tenant)
-            ->where('idempotency_key', '=', $idempotencyKey)
-            ->first();
+    /**
+     * `$forUpdate`: a locking (current) read, ` FOR UPDATE` on pgsql/mysql
+     * (SQLite serializes writers).
+     *
+     * @return array<string,mixed>|null
+     */
+    private function findByKey(
+        ApplicationContext $context,
+        string $tenant,
+        string $idempotencyKey,
+        bool $forUpdate = false
+    ): ?array {
+        if (!$forUpdate || !RowLockSql::locksRows(db($context)->getDriverName())) {
+            return db($context)->table(self::TABLE)
+                ->where('tenant_uuid', '=', $tenant)
+                ->where('idempotency_key', '=', $idempotencyKey)
+                ->first();
+        }
+
+        return db($context)->table(self::TABLE)->executeRawFirst(
+            'SELECT * FROM ' . self::TABLE . ' WHERE tenant_uuid = ? AND idempotency_key = ? FOR UPDATE',
+            [$tenant, $idempotencyKey]
+        );
     }
 
     /**

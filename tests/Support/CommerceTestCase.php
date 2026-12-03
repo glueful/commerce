@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Tests\Support;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Database\Execution\QueryExecutor;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -23,6 +24,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceInventoryTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceCartTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceOrderTables::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\PrecreateDiscountRedemptionsOnMysql::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceDiscountTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceRefundTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceCatalogBreadthTables::class,
@@ -42,6 +44,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\EnforceStockQuantityTrackedNotNull::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddWalkInOrderFieldsAndDraftAttemptLedger::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreatePaymentLinksTable::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations::class,
     ];
 
     protected function setUp(): void
@@ -94,6 +97,15 @@ abstract class CommerceTestCase extends TestCase
         $this->context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
         $this->context->setContainer($container);
         $this->context->mergeConfigDefaults('commerce', require __DIR__ . '/../../config/commerce.php');
+    }
+
+    protected function tearDown(): void
+    {
+        // Process-wide statement hooks (LocationStatements, HookedStatement, interceptors)
+        // must never leak into the next test.
+        QueryExecutor::clearQueryInterceptors();
+        HookedStatement::reset();
+        parent::tearDown();
     }
 
     /**

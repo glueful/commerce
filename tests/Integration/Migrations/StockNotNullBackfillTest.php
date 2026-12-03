@@ -14,7 +14,7 @@ use Glueful\Extensions\Commerce\Inventory\StockIntegrityException;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
-use Psr\Container\ContainerInterface;
+use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 
 /**
  * Rider 2 (admin-order-creation cycle 2, Task 2): `commerce_stock.quantity`/`tracked`
@@ -290,10 +290,14 @@ final class StockNotNullBackfillTest extends CommerceTestCase
         (new EnforceStockQuantityTrackedNotNull())->up($connection->getSchemaBuilder());
 
         $result = $catalog->stockForProduct($context, $product['uuid']);
-        self::assertSame(
-            ['variant_uuid' => $variantUuid, 'tracked' => false, 'quantity' => 0],
-            $result['items'][0]
-        );
+        // Stock locations Task 8: `locations` is an additive key; the existing three are unchanged.
+        // The variant was created tracked (so it got a default-location level row at 0) before the
+        // backfill flipped it to untracked. Spec §6.2 (A4): an untracked variant has no levels, so
+        // that leftover row is not reported: `locations` is empty.
+        $item = $result['items'][0];
+        unset($item['locations']);
+        self::assertSame(['variant_uuid' => $variantUuid, 'tracked' => false, 'quantity' => 0], $item);
+        self::assertSame([], $result['items'][0]['locations']);
     }
 
     /**
@@ -466,9 +470,15 @@ final class StockNotNullBackfillTest extends CommerceTestCase
     // Helpers
     // =====================================================================
 
+    /**
+     * PostgreSQL only: these pin convergence on the engine the rider was written
+     * for, and {@see self::preMigrationConnection()} drops and recreates the lane's
+     * shared `commerce_stock` table. The lane config and connections come from
+     * {@see ServerLane} (C9/C14).
+     */
     private function skipUnlessPgsql(): void
     {
-        if (getenv('COMMERCE_TEST_DB_DRIVER') !== 'pgsql') {
+        if (ServerLane::driver() !== 'pgsql') {
             self::markTestSkipped('Requires a PostgreSQL test lane to prove migration convergence is portable.');
         }
     }
@@ -476,18 +486,7 @@ final class StockNotNullBackfillTest extends CommerceTestCase
     /** @return array<string,mixed> */
     private function pgConfig(): array
     {
-        return [
-            'engine' => 'pgsql',
-            'pgsql' => [
-                'host' => getenv('DB_PGSQL_HOST') ?: '127.0.0.1',
-                'port' => (int) (getenv('DB_PGSQL_PORT') ?: 5432),
-                'db' => getenv('DB_PGSQL_DATABASE') ?: 'glueful_test',
-                'user' => getenv('DB_PGSQL_USERNAME') ?: 'postgres',
-                'pass' => getenv('DB_PGSQL_PASSWORD') ?: '',
-                'schema' => getenv('DB_PGSQL_SCHEMA') ?: 'public',
-            ],
-            'pooling' => ['enabled' => false],
-        ];
+        return ServerLane::config(false);
     }
 
     /**
@@ -522,41 +521,11 @@ final class StockNotNullBackfillTest extends CommerceTestCase
 
     private function migratedPgConnection(): Connection
     {
-        $connection = new Connection($this->pgConfig());
-        $schema = $connection->getSchemaBuilder();
-        foreach (self::MIGRATIONS as $migration) {
-            (new $migration())->up($schema);
-        }
-
-        return $connection;
+        return ServerLane::migratedConnection(false);
     }
 
     private function contextFor(Connection $connection): ApplicationContext
     {
-        $container = new class ($connection) implements ContainerInterface {
-            public function __construct(private Connection $connection)
-            {
-            }
-
-            public function get(string $id): mixed
-            {
-                if ($id === 'database' || $id === Connection::class) {
-                    return $this->connection;
-                }
-
-                throw new \RuntimeException("Unknown service: {$id}");
-            }
-
-            public function has(string $id): bool
-            {
-                return $id === 'database' || $id === Connection::class;
-            }
-        };
-
-        $context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
-        $context->setContainer($container);
-        $context->mergeConfigDefaults('commerce', require __DIR__ . '/../../../config/commerce.php');
-
-        return $context;
+        return ServerLane::context($connection);
     }
 }

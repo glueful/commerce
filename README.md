@@ -11,7 +11,8 @@ switched on.
 
 All money is integer minor units. Variant currency must match the store
 currency. Every mutable row is guarded by affected-row-checked revision claims;
-concurrency behavior is proven by two-connection PostgreSQL race tests.
+concurrency behavior is proven by two-connection race tests on PostgreSQL and
+MySQL (5.7 and 8.0); see Running the Tests.
 
 ## Install
 
@@ -85,7 +86,31 @@ literal (escaped) substring filters.
   rename/delete), attributes (+values), product media (attach/reorder/update/
   detach), add-ons
 - Reviews: list, show, create, approve, spam, delete
-- Stock: adjust a variant and write a movement ledger row
+- Stock: adjust a variant (optionally at a `location_uuid`) and write a movement
+  ledger row; `GET /stock/movements` history (variant/location/reason/date filters)
+- Stock locations: list, show, create, revision-guarded update, make default,
+  archive/unarchive; every tenant gets a lazily created default location (`MAIN`)
+  and legacy stock is adopted into it on first touch. The default, and a
+  location that still holds stock, cannot be archived. Archived locations reject
+  claims, adjustments, restocks and incoming transfers but can be drained by
+  transferring stock out. An unknown or another tenant's location in a request
+  body is a 422 on that field.
+- Stock transfers: `POST /stock/transfers` moves lines between locations
+  atomically, idempotent through `idempotency_key` (max 64 chars; 201 fresh,
+  200 replay, 409 key reused with a different body, 422 with `shortages`);
+  `GET /stock/transfers/{uuid}`
+- Where locations apply: admin adjustments and draft orders take a location,
+  and a refund, cancel or expiry restock returns stock to the location the line
+  claimed from; storefront checkout claims from the default location and cart
+  availability reads the tenant total. Restricted `AdminMountProfile` mounts do
+  not expose the location keys until the host adds them to its allowlist.
+- Upgrading to 1.15: run migration 024 with stock writers stopped (or before any
+  pre-1.15 instance serves again). The backfill freezes per-location levels at
+  the totals, and older code writes totals only: a restock by old code leaves
+  stock that no location can sell, a sale by old code leaves drift warnings.
+  `commerce:diagnose` reports any total/level drift. On replicated MySQL the
+  backfill needs `binlog_format=ROW` (the MySQL 8 default). Shared row locks use
+  `LOCK IN SHARE MODE` on MySQL (MySQL 5.7 and 8.x both accept it).
 - Discounts: list, show, create, update, guarded delete (409 while redeemed)
 - Orders: list, show, cancel, mark paid, fulfill, notes (add + list),
   invoice data
@@ -97,7 +122,7 @@ literal (escaped) substring filters.
 - Shipping: zones (+locations, +methods), classes; Tax: rate tables — full
   CRUD, consumed by the delegating shipping/tax providers
 - Reports: `GET /reports/sales`, `/reports/products`, `/reports/customers`
-  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds)
+  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds, optional `?location_uuid`)
 
 Every route action carries OpenAPI annotations; a CI test walks the full route
 manifest and fails on any unannotated action.
@@ -253,8 +278,14 @@ php glueful commerce:tenancy:adopt --tenant=<tenant-uuid>
 ```
 
 The command runs in one transaction, refuses mixed tenant data, and rekeys all
-commerce tenant-owned tables including sequences. `commerce:diagnose` reports
-contract bindings and sentinel row counts so orphaned rows are visible.
+commerce tenant-owned tables including sequences. `commerce:diagnose` does not
+print sentinel row counts; `DiagnosticsReport::build()` returns them under
+`tenancy.sentinel_rows` for hosts that want to check for orphaned rows.
+
+Stock locations are per tenant, so adoption also refuses when both the sentinel
+store and the target tenant already have stock locations, archived ones
+included: archived rows still carry movement history and uuids that cannot be
+merged. Nothing moves when it refuses.
 
 ## Maintenance Commands
 
@@ -264,7 +295,7 @@ contract bindings and sentinel row counts so orphaned rows are visible.
 - `commerce:downloads:backfill`
 - `commerce:customers:link-guests`
 - `commerce:tenancy:adopt`
-- `commerce:diagnose`
+- `commerce:diagnose [--strict]` — prints contract bindings and whether tenancy is enabled, then its findings: variants with no stock row, and stock-location integrity findings (total/level drift, levels at missing locations, stock at archived locations, tenants with stock but no default); exits 0 by default even with findings, and `--strict` exits 1 on any finding (for cron or CI gates)
 
 Marketplace (host-cron; all no-ops while the master switch is off):
 
@@ -276,6 +307,33 @@ Marketplace (host-cron; all no-ops while the master switch is off):
 - `commerce:marketplace:webhooks:sweep` — reclaim expired delivery leases, re-enqueue due rows
 - `commerce:marketplace:webhooks:purge` — retention purge of terminal delivery history
 - `commerce:marketplace:api-keys:purge-denials` — denial-audit retention
+
+## Running the Tests
+
+```bash
+vendor/bin/phpunit                                   # SQLite (in-memory)
+COMMERCE_TEST_DB_DRIVER=pgsql vendor/bin/phpunit     # PostgreSQL lane
+COMMERCE_TEST_DB_DRIVER=mysql vendor/bin/phpunit     # MySQL lane
+```
+
+The server lanes run the whole suite plus the server-only tests (the
+stock-location race tests spawn child PHP processes that hold row locks).
+They need an empty database that the tests may migrate and write to; each
+fixture lives under its own tenant. Run one suite at a time against a given
+database.
+
+| Lane | Variables (default) |
+| --- | --- |
+| `pgsql` | `DB_PGSQL_HOST` (127.0.0.1), `DB_PGSQL_PORT` (5432), `DB_PGSQL_DATABASE` (glueful_test), `DB_PGSQL_USERNAME` (postgres), `DB_PGSQL_PASSWORD` (empty), `DB_PGSQL_SCHEMA` (public) |
+| `mysql` | `DB_MYSQL_HOST` (127.0.0.1), `DB_MYSQL_PORT` (3306), `DB_MYSQL_DATABASE` (glueful_test), `DB_MYSQL_USERNAME` (root), `DB_MYSQL_PASSWORD` (empty) |
+
+The MySQL lane expects InnoDB at REPEATABLE READ (the default) and supports
+MySQL 5.7 and 8.0, for example:
+
+```bash
+COMMERCE_TEST_DB_DRIVER=mysql DB_MYSQL_PORT=3307 DB_MYSQL_PASSWORD=secret \
+  vendor/bin/phpunit tests/Integration/Inventory/StockLocationRaceTest.php
+```
 
 ## Migrating from WooCommerce
 

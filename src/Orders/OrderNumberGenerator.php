@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Orders;
 
-use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
+use Glueful\Extensions\Commerce\Support\CommerceSettings;
 
 final class OrderNumberGenerator
 {
@@ -13,28 +15,7 @@ final class OrderNumberGenerator
     {
         $updated = $this->incrementExisting($context, $tenant);
         if ($updated === 0) {
-            try {
-                // Run the allocation attempt inside its own savepoint (via the
-                // framework's transaction manager -- Connection::transaction()
-                // nests as a savepoint when a transaction is already active,
-                // or opens a plain outermost transaction otherwise). Without
-                // this, a caught unique-violation on PostgreSQL leaves an
-                // already-open enclosing transaction (e.g. an order-creation
-                // flow) aborted: every later statement -- including the
-                // fallback incrementExisting() call below -- fails with
-                // "current transaction is aborted". Rolling back to the
-                // savepoint instead discards only this failed attempt and
-                // keeps the enclosing transaction usable.
-                db($context)->transaction(function () use ($context, $tenant): void {
-                    db($context)->table('commerce_sequences')->insert([
-                        'tenant_uuid' => $tenant,
-                        'name' => 'order',
-                        'value' => 1,
-                    ]);
-                });
-            } catch (\Throwable) {
-                $this->incrementExisting($context, $tenant);
-            }
+            $this->createOrIncrement($context, $tenant);
         }
 
         $row = db($context)->table('commerce_sequences')
@@ -45,6 +26,42 @@ final class OrderNumberGenerator
         $format = CommerceSettings::orderNumberFormat($context);
 
         return str_replace('{seq}', str_pad((string) $value, 6, '0', STR_PAD_LEFT), $format);
+    }
+
+    /**
+     * The tenant has no sequence row yet: insert it at 1, or, when a concurrent
+     * allocator inserted it first, increment theirs.
+     *
+     * The A13 nested-scope shape (L3: no nested `Connection::transaction()`): the
+     * insert runs in an inner {@see StockWriteScope::run()}, so a duplicate is
+     * undone at that raw savepoint (on PostgreSQL the enclosing transaction stays
+     * usable instead of "current transaction is aborted") and is caught inside the
+     * outer `run()`, where the fallback increment runs. Nothing is logged as
+     * "Transaction failed", standalone or nested (A27), and a standalone call
+     * still runs insert and fallback in one transaction. A violation that is not
+     * that duplicate (the fallback then finds no row) is rethrown.
+     */
+    private function createOrIncrement(ApplicationContext $context, string $tenant): void
+    {
+        StockWriteScope::run($context, function () use ($context, $tenant): void {
+            StockWriteScope::runCatchingDuplicate(
+                $context,
+                function () use ($context, $tenant): void {
+                    db($context)->table('commerce_sequences')->insert([
+                        'tenant_uuid' => $tenant,
+                        'name' => 'order',
+                        'value' => 1,
+                    ]);
+                },
+                function (ConstraintViolationException $violation) use ($context, $tenant): void {
+                    // The UPDATE is a current read on every engine, so it finds the
+                    // winner's committed row.
+                    if ($this->incrementExisting($context, $tenant) === 0) {
+                        throw $violation;
+                    }
+                }
+            );
+        });
     }
 
     private function incrementExisting(ApplicationContext $context, string $tenant): int
