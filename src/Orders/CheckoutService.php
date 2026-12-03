@@ -8,7 +8,6 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Cart\CartService;
 use Glueful\Extensions\Commerce\Catalog\DownloadRepository;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
-use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\OrderPaymentReturnUrlProvider;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
@@ -40,6 +39,7 @@ use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Support\HttpsUrl;
 use Glueful\Extensions\Commerce\Support\TokenHasher;
 use Glueful\Extensions\Commerce\Tax\DiscountAllocation;
+use Glueful\Extensions\Commerce\Tax\TaxResolver;
 use Glueful\Extensions\Contracts\Payments\PayableReference;
 use Glueful\Extensions\Contracts\Payments\PaymentCollector;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
@@ -137,11 +137,12 @@ final class CheckoutService
         $discount = $this->discountForCart($context, $tenant, $cart);
         $shippingOptions = $this->shipping->quote($context, ShippingQuoteLines::forProvider($lines), $shippingAddress);
         $shippingQuote = $this->selectShipping($shippingOptions, $shippingMethodId);
-        $preTax = $this->pricing->price($lines, $discount, $shippingQuote, null);
-        $tax = $this->resolveTax($context, $lines, $discount, $preTax, $shippingAddress);
+        $inclusive = CommerceSettings::pricesIncludeTax($context);
+        $preTax = $this->pricing->price($lines, $discount, $shippingQuote, null, $inclusive);
+        $tax = TaxResolver::resolve($this->tax, $context, $lines, $discount, $preTax, $shippingAddress, $inclusive);
 
         return [
-            'totals' => $this->pricing->price($lines, $discount, $shippingQuote, $tax),
+            'totals' => $this->pricing->price($lines, $discount, $shippingQuote, $tax, $inclusive),
             'shipping_options' => $shippingOptions,
             'lines' => $lines,
         ];
@@ -208,7 +209,7 @@ final class CheckoutService
                     $attempt
                 ): array {
                     try {
-                        return $this->placeOrderAttempt(
+                        $placed = $this->placeOrderAttempt(
                             $context,
                             $tenant,
                             $rawCartToken,
@@ -228,6 +229,20 @@ final class CheckoutService
                     ) {
                         StockWriteScope::refuse($refusal);
                     }
+
+                    // Durable checkout idempotency (design spec §7): a replay resolves to an
+                    // order a PRIOR call placed and announced, so only a fresh placement
+                    // registers OrderPlaced. Registered after commit, it fires once the
+                    // OUTERMOST transaction commits (this scope's own when standalone) and is
+                    // dropped on rollback -- including an ownership-drift attempt retried below.
+                    if (!$placed['replay']) {
+                        $order = $placed['order'];
+                        StockWriteScope::afterCommit($context, function () use ($context, $order): void {
+                            $this->dispatch($context, new OrderPlaced($order));
+                        });
+                    }
+
+                    return $placed;
                 });
                 break;
             } catch (OwnershipDriftException) {
@@ -244,15 +259,10 @@ final class CheckoutService
         }
 
         /** @var array{order: array<string,mixed>, guest_token: string, replay: bool} $result */
-        // Durable checkout idempotency (design spec §7): a replay resolves to
-        // an order that was placed (and dispatched) by a PRIOR call -- this
-        // call must not dispatch OrderPlaced a second time, but the payment
+        // A replay does not announce OrderPlaced again (above), but the payment
         // collector is contractually idempotent by payable, so re-running
         // initiation for it is always safe and, on a crash-after-commit
         // retry, is exactly what repairs the missed provider call.
-        if (!$result['replay']) {
-            $this->dispatch($context, new OrderPlaced($result['order']));
-        }
         $payment = $this->initiatePayment($context, $result['order']);
 
         return ['order' => $result['order'], 'guest_token' => $result['guest_token'], 'payment' => $payment];
@@ -337,9 +347,20 @@ final class CheckoutService
 
         $shippingAddress = is_array($addresses['shipping'] ?? null) ? $addresses['shipping'] : [];
         $shippingQuote = $this->resolveShipping($context, $lines, $shippingAddress, $shippingMethodId);
-        $preTax = $this->pricing->price($lines, $discount, $shippingQuote, null);
-        $taxQuote = $this->resolveTax($context, $lines, $discount, $preTax, $shippingAddress);
-        $totals = $this->pricing->price($lines, $discount, $shippingQuote, $taxQuote);
+        // Read once (tax-inclusive prices design §5): the quote, the totals and the frozen
+        // order flag all come from the same mode.
+        $inclusive = CommerceSettings::pricesIncludeTax($context);
+        $preTax = $this->pricing->price($lines, $discount, $shippingQuote, null, $inclusive);
+        $taxQuote = TaxResolver::resolve(
+            $this->tax,
+            $context,
+            $lines,
+            $discount,
+            $preTax,
+            $shippingAddress,
+            $inclusive
+        );
+        $totals = $this->pricing->price($lines, $discount, $shippingQuote, $taxQuote, $inclusive);
         $buyerIdentity = DiscountService::buyerIdentity(
             $buyer['user_uuid'] ?? null,
             (string) $buyer['email']
@@ -358,7 +379,8 @@ final class CheckoutService
                 $lines,
                 $discount,
                 $totals,
-                $taxQuote->breakdown
+                $taxQuote->breakdown,
+                $inclusive
             );
         }
 
@@ -421,6 +443,7 @@ final class CheckoutService
             'shipping_total' => $totals->shippingTotal,
             'tax_total' => $totals->taxTotal,
             'grand_total' => $totals->grandTotal,
+            'prices_include_tax' => $inclusive,
             'discount_code' => $discount['code'] ?? null,
             'shipping_method' => $shippingQuote?->id,
             'stock_location_uuid' => $stockLocation,
@@ -502,7 +525,8 @@ final class CheckoutService
         array $lines,
         ?array $discount,
         Totals $totals,
-        ?TaxBreakdown $breakdown
+        ?TaxBreakdown $breakdown,
+        bool $inclusive
     ): array {
         ['map' => $productSellerMap, 'sellers' => $sellerRows] =
             $this->claimMarketplaceOwnership($context, $tenant, $lines);
@@ -517,7 +541,7 @@ final class CheckoutService
             $breakdown
         );
 
-        $lines = $this->attachCommissionSnapshot($context, $tenant, $lines, $sellerRows);
+        $lines = $this->attachCommissionSnapshot($context, $tenant, $lines, $sellerRows, $inclusive);
 
         $calculatorLines = array_map(
             static fn (array $line): array => [
@@ -543,7 +567,8 @@ final class CheckoutService
                 'grand_total' => $totals->grandTotal,
             ],
             $discountKind,
-            $breakdown
+            $breakdown,
+            $inclusive
         );
 
         $allocations = $this->attachCommissionTotals($lines, $allocations);
@@ -562,7 +587,9 @@ final class CheckoutService
      * config tail are each read/resolved ONCE for the whole checkout, outside
      * the loop, never once per line. `commission_basis` is computed from THIS
      * line's `line_total` and its already-attached `discount_amount` (design
-     * spec §2.1) -- shipping/tax stay outside the basis.
+     * spec §2.1) -- shipping/tax stay outside the basis: on a tax-inclusive order
+     * (`$inclusive`) the line's contained `tax_amount` comes out of it too
+     * (tax-inclusive prices design §9 D3).
      *
      * @param list<array<string,mixed>> $lines
      * @param array<string,array<string,mixed>> $sellerRows keyed by seller_uuid
@@ -572,7 +599,8 @@ final class CheckoutService
         ApplicationContext $context,
         string $tenant,
         array $lines,
-        array $sellerRows
+        array $sellerRows,
+        bool $inclusive
     ): array {
         $settingsRow = $this->marketplaceMode->settingsRowFor($context, $tenant);
         $configPolicy = (array) config($context, 'commerce.marketplace.commission', []);
@@ -594,7 +622,8 @@ final class CheckoutService
             $commission = CommissionCalculator::lineCommission(
                 $lineTotal,
                 (int) ($line['discount_amount'] ?? 0),
-                $policy
+                $policy,
+                $inclusive ? (int) ($line['tax_amount'] ?? 0) : 0
             );
 
             $lines[$index]['commission_source'] = $policy['source'];
@@ -1053,37 +1082,6 @@ final class CheckoutService
         }
 
         return $this->discounts->findByCode($context, $tenant, (string) $cart['discount_code']);
-    }
-
-    /**
-     * Optional-contract dispatch (design spec §4/§5): when the bound
-     * `TaxCalculator` ALSO implements `LineTaxCalculator`, builds the
-     * per-line detailed input (post-discount extended taxable amounts via
-     * {@see DiscountAllocation}, plus each line's resolved tax class) and
-     * calls `quoteDetailed()` with `$preTax->shippingTotal` -- the EFFECTIVE
-     * post-discount shipping amount ({@see PricingEngine::price()} already
-     * zeroes this for a `free_shipping` discount), never the originally
-     * selected shipping quote's raw amount. A legacy `TaxCalculator` gets the
-     * existing aggregate call byte-identically.
-     *
-     * @param list<array<string,mixed>> $lines
-     * @param array<string,mixed>|null $discount
-     * @param array<string,mixed> $shippingAddress
-     */
-    private function resolveTax(
-        ApplicationContext $context,
-        array $lines,
-        ?array $discount,
-        Totals $preTax,
-        array $shippingAddress
-    ): TaxQuote {
-        if (!$this->tax instanceof LineTaxCalculator) {
-            return $this->tax->quote($context, $preTax->grandTotal, $shippingAddress);
-        }
-
-        $taxableLines = DiscountAllocation::taxableLines($lines, $discount, $preTax->discountTotal);
-
-        return $this->tax->quoteDetailed($context, $taxableLines, $preTax->shippingTotal, $shippingAddress);
     }
 
     /**

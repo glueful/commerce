@@ -979,6 +979,43 @@ final class DraftFinalizationTest extends CommerceTestCase
         self::assertSame(1, $this->placedDispatches);
     }
 
+    public function testOrderPlacedWaitsForAnOuterTransactionToCommit(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-EVT-OUTER', 1000);
+        $uuid = $this->createDraft();
+        $this->addLine($uuid, $variantUuid, 1);
+
+        db($this->context)->transaction(function () use ($uuid): void {
+            $this->finalizationService()->finalize($this->context, $uuid, self::KEY, 1);
+            self::assertSame(0, $this->placedDispatches, 'OrderPlaced must not fire before the outer commit');
+        });
+
+        self::assertSame(1, $this->placedDispatches);
+    }
+
+    public function testOrderPlacedIsDroppedWhenAnOuterTransactionRollsBack(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-EVT-OUTER-RB', 1000);
+        $uuid = $this->createDraft();
+        $this->addLine($uuid, $variantUuid, 1);
+
+        try {
+            db($this->context)->transaction(function () use ($uuid): void {
+                $this->finalizationService()->finalize($this->context, $uuid, self::KEY, 1);
+                throw new \RuntimeException('caller aborts');
+            });
+            self::fail('the outer transaction should have thrown');
+        } catch (\RuntimeException $e) {
+            self::assertSame('caller aborts', $e->getMessage());
+        }
+
+        self::assertSame(0, $this->placedDispatches);
+        self::assertSame(
+            'draft',
+            (string) $this->connection->table('commerce_orders')->where('uuid', $uuid)->first()['status']
+        );
+    }
+
     public function testOrderPlacedCarriesTheFinalizedRawRowIncludingAdminOrigin(): void
     {
         $variantUuid = $this->seedPhysicalProduct('SKU-EVT-2', 1000);

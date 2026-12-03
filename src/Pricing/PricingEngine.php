@@ -7,6 +7,10 @@ namespace Glueful\Extensions\Commerce\Pricing;
 final class PricingEngine
 {
     /**
+     * `$taxIncluded` (tax-inclusive prices design §5): the line prices and shipping are gross, so
+     * `$tax` is the tax they already contain -- reported as `taxTotal` but not added to the grand
+     * total. Otherwise (the default) the tax is added on top.
+     *
      * @param list<array{product_uuid: string, unit_price: int, quantity: int}> $lines
      * @param array<string,mixed>|null $discount
      */
@@ -15,6 +19,7 @@ final class PricingEngine
         ?array $discount,
         ?ShippingQuote $shipping,
         ?TaxQuote $tax,
+        bool $taxIncluded = false,
     ): Totals {
         $subtotal = 0;
         foreach ($lines as $line) {
@@ -51,7 +56,38 @@ final class PricingEngine
             $discountTotal,
             $shippingTotal,
             $taxTotal,
-            $discountedSubtotal + $shippingTotal + $taxTotal
+            $discountedSubtotal + $shippingTotal + ($taxIncluded ? 0 : $taxTotal)
+        );
+    }
+
+    /**
+     * Totals for a draft whose discounts {@see ManualDiscounts::plan()} has already stacked
+     * (manual draft discounts design §4). With a plan holding only a code, the result equals
+     * {@see self::price()} for that code.
+     *
+     * @param list<array{unit_price: int, quantity: int}> $lines
+     */
+    public function priceWithPlan(
+        array $lines,
+        DiscountPlan $plan,
+        ?ShippingQuote $shipping,
+        ?TaxQuote $tax,
+        bool $taxIncluded = false,
+    ): Totals {
+        $subtotal = 0;
+        foreach ($lines as $line) {
+            $subtotal += $line['unit_price'] * $line['quantity'];
+        }
+
+        $shippingTotal = max(0, ($shipping?->amount ?? 0) - $plan->shippingWaiver);
+        $taxTotal = $tax?->amount ?? 0;
+
+        return new Totals(
+            $subtotal,
+            $plan->discountTotal(),
+            $shippingTotal,
+            $taxTotal,
+            max(0, $subtotal - $plan->merchandiseDiscount()) + $shippingTotal + ($taxIncluded ? 0 : $taxTotal)
         );
     }
 

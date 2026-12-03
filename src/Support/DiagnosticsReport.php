@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Support;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Contracts\InclusiveTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Inventory\StockIntegrityScanner;
@@ -55,6 +56,7 @@ final class DiagnosticsReport
                 'variants_missing_stock' => self::variantsMissingStock($context),
             ],
             'stock_locations' => self::stockLocations($context),
+            'tax' => self::taxMode($context),
             'container' => [
                 'has_payment_collector' => $container->has(PaymentCollector::class),
                 'has_current_tenant_resolver' => $container->has(CurrentTenantResolver::class),
@@ -62,6 +64,30 @@ final class DiagnosticsReport
             ],
             'email' => self::emailStatus($context),
             'blob_policy' => self::blobPolicyStatus($context),
+        ];
+    }
+
+    /**
+     * Tax-inclusive prices (design §4, §9 D4). With `prices_include_tax` on, pricing fails
+     * closed when the bound calculator cannot extract tax, so this flags the mismatch before
+     * the first sale does: `status` is `misconfigured` exactly then, else `ok`.
+     * `inclusive_supported` is reported either way, because a host can switch the mode on
+     * per business at runtime through `CommerceSettingsOverride`.
+     *
+     * @return array{prices_include_tax: bool, inclusive_supported: bool, status: string}
+     */
+    private static function taxMode(ApplicationContext $context): array
+    {
+        $container = container($context);
+        $calculator = $container->has(TaxCalculator::class) ? $container->get(TaxCalculator::class) : null;
+        // The unbound fallback is FlatRateTaxCalculator, which can extract.
+        $supported = $calculator === null || $calculator instanceof InclusiveTaxCalculator;
+        $inclusive = CommerceSettings::pricesIncludeTax($context);
+
+        return [
+            'prices_include_tax' => $inclusive,
+            'inclusive_supported' => $supported,
+            'status' => $inclusive && !$supported ? 'misconfigured' : 'ok',
         ];
     }
 

@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Console;
 
+use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Console\DiagnoseCommand;
+use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
+use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\ArrayInput;
@@ -23,6 +26,7 @@ final class DiagnoseCommandTest extends CommerceTestCase
         $out = $tester->getDisplay();
         self::assertStringContainsString('OK: no stock location integrity problems found.', $out);
         self::assertStringContainsString('OK: every variant has a stock row.', $out);
+        self::assertStringContainsString('OK: prices exclude tax; the tax calculator can extract', $out);
         self::assertStringNotContainsString('variant=', $out);
         self::assertStringNotContainsString('tenant=', $out);
     }
@@ -143,6 +147,24 @@ final class DiagnoseCommandTest extends CommerceTestCase
         self::assertStringContainsString('Variants with no stock row (reading their product fails): 1', $out);
         self::assertStringContainsString('tenant=tenantdiag01 product=diagprod0001 variant=diagvar00001', $out);
         self::assertStringContainsString('OK: no stock location integrity problems found.', $out);
+        self::assertSame(Command::SUCCESS, $tester->execute([]));
+    }
+
+    /** Tax-inclusive prices (design §9 D4): the mismatch is printed and fails --strict. */
+    public function testAnInclusiveStoreWithACalculatorThatCannotExtractFailsStrict(): void
+    {
+        $this->context->mergeConfigDefaults('commerce', ['tax' => ['prices_include_tax' => true]]);
+        $this->bind(TaxCalculator::class, new class implements TaxCalculator {
+            public function quote(ApplicationContext $context, int $taxableAmount, array $shippingAddress): TaxQuote
+            {
+                return new TaxQuote(0);
+            }
+        });
+
+        $tester = new CommandTester($this->command());
+
+        self::assertSame(Command::FAILURE, $tester->execute(['--strict' => true]));
+        self::assertStringContainsString('the bound tax calculator cannot extract it', $tester->getDisplay());
         self::assertSame(Command::SUCCESS, $tester->execute([]));
     }
 

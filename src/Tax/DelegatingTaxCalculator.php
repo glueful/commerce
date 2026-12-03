@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tax;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Contracts\InclusiveTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
@@ -31,7 +32,7 @@ use Glueful\Extensions\Commerce\Pricing\TaxQuote;
  * chain outright (its DI definition wins over
  * {@see \Glueful\Extensions\Commerce\CommerceServiceProvider}'s).
  */
-final class DelegatingTaxCalculator implements TaxCalculator, LineTaxCalculator
+final class DelegatingTaxCalculator implements TaxCalculator, LineTaxCalculator, InclusiveTaxCalculator
 {
     public function __construct(
         private DbTaxCalculator $db,
@@ -67,5 +68,23 @@ final class DelegatingTaxCalculator implements TaxCalculator, LineTaxCalculator
         }
 
         return $this->flat->quote($context, $legacyBase, $shippingAddress);
+    }
+
+    public function quoteInclusive(ApplicationContext $context, int $grossAmount, array $shippingAddress): TaxQuote
+    {
+        $calculator = $this->db->hasRatesForCurrentTenant($context) ? $this->db : $this->flat;
+
+        return $calculator->quoteInclusive($context, $grossAmount, $shippingAddress);
+    }
+
+    public function quoteDetailedInclusive(
+        ApplicationContext $context,
+        array $taxableLines,
+        int $shippingAmount,
+        array $shippingAddress
+    ): TaxQuote {
+        $calculator = $this->db->hasRatesForCurrentTenant($context) ? $this->db : $this->flat;
+
+        return $calculator->quoteDetailedInclusive($context, $taxableLines, $shippingAmount, $shippingAddress);
     }
 }

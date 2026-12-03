@@ -139,4 +139,25 @@ final class CommissionCalculatorTest extends TestCase
     {
         return ['kind' => 'fixed', 'bps' => null, 'fixed' => $fixed];
     }
+
+    // -----------------------------------------------------------------
+    // Tax-inclusive lines (tax-inclusive prices design §9 D3)
+    // -----------------------------------------------------------------
+
+    public function testContainedTaxComesOutOfTheBasis(): void
+    {
+        // 1200 gross with 100 discount; 183 of the remaining 1100 is VAT.
+        $result = CommissionCalculator::lineCommission(1200, 100, $this->percentagePolicy(1000), 183);
+
+        self::assertSame(917, $result['commission_basis']);
+        self::assertSame(92, $result['commission_amount']);
+    }
+
+    public function testContainedTaxDefaultsToZero(): void
+    {
+        self::assertSame(
+            CommissionCalculator::lineCommission(1200, 100, $this->percentagePolicy(1000)),
+            CommissionCalculator::lineCommission(1200, 100, $this->percentagePolicy(1000), 0)
+        );
+    }
 }

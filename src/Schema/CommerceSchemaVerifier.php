@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Schema;
 
 use Glueful\Database\Connection;
+use Glueful\Extensions\Commerce\Database\Migrations\AddManualDraftDiscounts;
 use Glueful\Extensions\Schema\StructuralVerifierInterface;
 
 /**
@@ -13,7 +14,8 @@ use Glueful\Extensions\Schema\StructuralVerifierInterface;
  * commerce_stock.quantity/tracked (nullability is read from the live catalog — column existence
  * cannot certify it); 022 proves the walk-in order columns AND the draft-attempt ledger table; 024 proves the
  * stock-location tables and the three location-stamp columns; 025 proves its five cost/barcode/note
- * columns; 004_PrecreateDiscountRedemptionsOnMysql
+ * columns; 026 proves commerce_orders.prices_include_tax; 027 proves the ten manual-discount columns;
+ * 004_PrecreateDiscountRedemptionsOnMysql
  * proves the redemptions table on MySQL and has nothing to prove elsewhere (it does nothing there).
  * Unknown basenames are never adoptable.
  */
@@ -81,6 +83,8 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         $names[] = '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php';
         $names[] = '024_CreateStockLocations.php';
         $names[] = '025_AddCostBarcodeAndMovementDetail.php';
+        $names[] = '026_AddOrderPricesIncludeTax.php';
+        $names[] = '027_AddManualDraftDiscounts.php';
         sort($names);
         return $names;
     }
@@ -102,6 +106,11 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php' => $this->walkInOrderShapePresent($db),
             '024_CreateStockLocations.php' => $this->stockLocationShapePresent($db),
             '025_AddCostBarcodeAndMovementDetail.php' => $this->costBarcodeShapePresent($db),
+            '026_AddOrderPricesIncludeTax.php' => $db->getSchemaBuilder()->hasColumn(
+                'commerce_orders',
+                'prices_include_tax'
+            ),
+            '027_AddManualDraftDiscounts.php' => $this->manualDiscountShapePresent($db),
             default => false,
         };
     }
@@ -160,6 +169,21 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             && $schema->hasColumn('commerce_order_lines', 'unit_cost')
             && $schema->hasColumn('commerce_stock_movements', 'unit_cost')
             && $schema->hasColumn('commerce_stock_movements', 'note');
+    }
+
+    /** 027 adds the same five manual-discount columns to orders and to order lines. */
+    private function manualDiscountShapePresent(Connection $db): bool
+    {
+        $schema = $db->getSchemaBuilder();
+        foreach (['commerce_orders', 'commerce_order_lines'] as $table) {
+            foreach (AddManualDraftDiscounts::columns() as $column) {
+                if (!$schema->hasColumn($table, $column)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /** Nullability is a catalog fact — column existence cannot prove the 021 constraint. */

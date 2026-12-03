@@ -55,6 +55,42 @@ final class OrderFulfillmentServiceTest extends CommerceTestCase
         self::assertArrayHasKey('guest_token_hash', $captured->events[0]->order);
     }
 
+    public function testOrderFulfilledWaitsForAnOuterTransactionToCommit(): void
+    {
+        $captured = $this->bindEventCapture();
+        $this->seedOrder('orderful00010', 'paid');
+
+        db($this->context)->transaction(function () use ($captured): void {
+            $this->service()->fulfill($this->context, '', 'orderful00010', null);
+            self::assertCount(0, $captured->events, 'OrderFulfilled must not fire before the outer commit');
+        });
+
+        self::assertCount(1, $captured->events);
+        self::assertSame('fulfilled', $captured->events[0]->order['status']);
+    }
+
+    public function testOrderFulfilledIsDroppedWhenAnOuterTransactionRollsBack(): void
+    {
+        $captured = $this->bindEventCapture();
+        $this->seedOrder('orderful00011', 'paid');
+
+        try {
+            db($this->context)->transaction(function (): void {
+                $this->service()->fulfill($this->context, '', 'orderful00011', null);
+                throw new \RuntimeException('caller aborts');
+            });
+            self::fail('the outer transaction should have thrown');
+        } catch (\RuntimeException $e) {
+            self::assertSame('caller aborts', $e->getMessage());
+        }
+
+        self::assertCount(0, $captured->events);
+        self::assertSame(
+            'paid',
+            (string) $this->connection->table('commerce_orders')->where('uuid', 'orderful00011')->first()['status']
+        );
+    }
+
     public function testFulfillFromPaidRecordsAProvidedTrackingRefOnBothTheReturnAndTheEvent(): void
     {
         $captured = $this->bindEventCapture();
@@ -131,7 +167,10 @@ final class OrderFulfillmentServiceTest extends CommerceTestCase
         self::assertSame(200, $response->getStatusCode());
         self::assertSame('fulfilled', $body['data']['status']);
         self::assertSame('TRK-CTRL', $body['data']['tracking_ref']);
-        self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($body['data']));
+        self::assertEqualsCanonicalizing(
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+            array_keys($body['data'])
+        );
         self::assertArrayNotHasKey('guest_token_hash', $body['data']);
         self::assertArrayNotHasKey('marketplace_partitioned', $body['data']);
     }

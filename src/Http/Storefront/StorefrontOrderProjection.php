@@ -38,6 +38,9 @@ final class StorefrontOrderProjection
         'shipping_total',
         'tax_total',
         'grand_total',
+        // Tax-inclusive prices design §6: which formula produced the totals above. When true,
+        // tax_total is contained in grand_total rather than added to it.
+        'prices_include_tax',
         'refunded_total',
         'discount_code',
         'shipping_method',
@@ -60,6 +63,12 @@ final class StorefrontOrderProjection
      */
     public static function forStorefront(array $row): array
     {
-        return array_intersect_key($row, array_flip(self::FIELDS));
+        $projected = array_intersect_key($row, array_flip(self::FIELDS));
+        if (array_key_exists('prices_include_tax', $projected)) {
+            // Drivers return a boolean column as 0/1, '0'/'1' or true/false; publish a bool.
+            $projected['prices_include_tax'] = in_array($projected['prices_include_tax'], [true, 1, '1', 't'], true);
+        }
+
+        return $projected;
     }
 }

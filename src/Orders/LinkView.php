@@ -70,6 +70,7 @@ final readonly class LinkView
         public string $expiresAt,
         public bool $providerSessionIssued,
         public bool $contentRedacted = false,
+        public bool $pricesIncludeTax = false,
     ) {
     }
 
@@ -151,6 +152,7 @@ final readonly class LinkView
                 'shipping_total' => $this->shippingTotal,
                 'tax_total' => $this->taxTotal,
                 'grand_total' => $this->grandTotal,
+                'prices_include_tax' => $this->pricesIncludeTax,
             ],
         ] + $state;
     }

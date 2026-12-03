@@ -213,6 +213,37 @@ final class ReserveHoldTest extends CommerceTestCase
         $this->reserveService()->holdForSettlement($this->context, self::TENANT, $sellerOrder);
     }
 
+    /**
+     * Tax-inclusive prices (design §7): an inclusive order's attributed_total does not add the
+     * contained tax, so the guardrail reads the parent order's mode (merged in by postSale()).
+     */
+    public function testAnInclusiveSellerOrderPassesTheGuardrailOnlyWhenReadAsInclusive(): void
+    {
+        $this->seedWorkspace(250, 7);
+        $this->seedSeller('sellerRSV001', null, null);
+
+        // Same order priced tax-inclusive: 300 of tax sits inside merchandise and shipping.
+        $inclusive = self::BASE_SELLER_ORDER;
+        $inclusive['attributed_total'] = 9500;
+
+        $this->ledgerPostingService()->postSale(
+            $this->context,
+            self::TENANT,
+            ['uuid' => 'orderRSV0001', 'prices_include_tax' => 1],
+            [$inclusive]
+        );
+        $rows = $this->connection->table('commerce_seller_reserves')->get();
+        self::assertCount(1, $rows);
+        self::assertSame(202, (int) $rows[0]['amount'], 'same reserve base: 9000 merchandise - 900 commission');
+
+        $this->expectException(LedgerException::class);
+        $this->reserveService()->holdForSettlement(
+            $this->context,
+            self::TENANT,
+            array_merge($inclusive, ['uuid' => 'selordRSV002', 'prices_include_tax' => false])
+        );
+    }
+
     public function testMissingConfirmedAtThrowsBeforeAnyHoldIsPosted(): void
     {
         $this->seedWorkspace(250, 7);

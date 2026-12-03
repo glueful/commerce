@@ -11,8 +11,11 @@ namespace Glueful\Extensions\Commerce\Marketplace;
  * discipline as {@see SellerAllocationCalculator}. Pure -- no DB/context,
  * no side effects.
  *
- * **Per line.** `commission_basis = max(0, line_total - discount_amount)`
- * (shipping, shipping-discount, and tax are outside the basis).
+ * **Per line.** `commission_basis = max(0, line_total - discount_amount - contained_tax)`
+ * (shipping, shipping-discount, and tax are outside the basis). `contained_tax` is 0 on a
+ * tax-exclusive order, where tax is added on top of the line; on a tax-inclusive order it is
+ * the line's `tax_amount`, the tax inside its price (tax-inclusive prices design §9 D3), so
+ * the platform never takes commission on tax the seller must remit.
  * `percentage`: `commission_amount = intdiv(basis * bps + 5000, 10000)`
  * (half-up, the house rounding idiom shared with `DiscountAllocation`/
  * `DbTaxCalculator`). `fixed`: `commission_amount = min(commission_fixed,
@@ -33,11 +36,16 @@ final class CommissionCalculator
      * @param array{kind:string,bps:?int,fixed:?int} $policy a resolved
      *   policy ({@see CommissionPolicyResolver::resolve()}'s return, minus
      *   `source`)
+     * @param int $containedTax the tax inside the line's price (inclusive orders only; else 0)
      * @return array{commission_basis:int,commission_amount:int}
      */
-    public static function lineCommission(int $lineTotal, int $discountAmount, array $policy): array
-    {
-        $basis = max(0, $lineTotal - $discountAmount);
+    public static function lineCommission(
+        int $lineTotal,
+        int $discountAmount,
+        array $policy,
+        int $containedTax = 0
+    ): array {
+        $basis = max(0, $lineTotal - $discountAmount - $containedTax);
 
         $amount = match ($policy['kind']) {
             'percentage' => intdiv($basis * (int) $policy['bps'] + 5000, 10000),

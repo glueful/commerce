@@ -89,20 +89,28 @@ final class InvoiceDataTest extends CommerceTestCase
 
         // order
         self::assertSame(
-            ['number', 'dates', 'currency', 'currency_exponent', 'status'],
+            ['number', 'dates', 'currency', 'currency_exponent', 'status', 'prices_include_tax'],
             array_keys($data['order'])
         );
         self::assertSame($order['order_number'], $data['order']['number']);
         self::assertSame('USD', $data['order']['currency']);
         self::assertSame(2, $data['order']['currency_exponent']);
         self::assertSame('paid', $data['order']['status']);
+        self::assertFalse(
+            $data['order']['prices_include_tax'],
+            'an order priced before the setting reads as exclusive'
+        );
         self::assertSame(['placed_at', 'created_at', 'updated_at'], array_keys($data['order']['dates']));
         self::assertNotEmpty($data['order']['dates']['created_at']);
 
         // lines
         self::assertCount(1, $data['lines']);
         $line = $data['lines'][0];
-        self::assertSame(['name', 'sku', 'quantity', 'unit_minor', 'subtotal_minor', 'addons'], array_keys($line));
+        self::assertSame(
+            ['name', 'sku', 'quantity', 'unit_minor', 'subtotal_minor', 'discount_minor', 'addons'],
+            array_keys($line)
+        );
+        self::assertSame(0, $line['discount_minor']);
         self::assertSame('SKU-INV-HAPPY', $line['sku']);
         self::assertIsInt($line['quantity']);
         self::assertIsInt($line['unit_minor']);

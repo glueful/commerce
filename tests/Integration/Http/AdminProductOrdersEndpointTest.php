@@ -59,7 +59,7 @@ final class AdminProductOrdersEndpointTest extends CommerceTestCase
 
         self::assertCount(1, $body['data']['recent']);
         self::assertEqualsCanonicalizing(
-            OrderProjection::FIELDS,
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
             array_keys($body['data']['recent'][0]),
         );
     }

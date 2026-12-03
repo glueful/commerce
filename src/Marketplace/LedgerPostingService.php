@@ -76,7 +76,8 @@ final class LedgerPostingService
      * `reserve_hold` entry (or nothing, per its own policy/zero-amount
      * no-op rules) before moving on to the next seller.
      *
-     * @param array<string,mixed> $order the parent order row (only `uuid` is read)
+     * @param array<string,mixed> $order the parent order row (`uuid`, and
+     *     `prices_include_tax` for the reserve-base check; absent reads as false)
      * @param list<array{
      *     uuid: string,
      *     seller_uuid: string,
@@ -98,8 +99,9 @@ final class LedgerPostingService
             return $keyA <=> $keyB ?: ((string) $a['currency']) <=> ((string) $b['currency']);
         });
 
+        $pricesIncludeTax = (bool) ($order['prices_include_tax'] ?? false);
         foreach ($sorted as $sellerOrder) {
-            $this->postOneSeller($context, $tenant, $orderUuid, $sellerOrder);
+            $this->postOneSeller($context, $tenant, $orderUuid, $sellerOrder, $pricesIncludeTax);
         }
     }
 
@@ -108,7 +110,8 @@ final class LedgerPostingService
         ApplicationContext $context,
         string $tenant,
         string $orderUuid,
-        array $sellerOrder
+        array $sellerOrder,
+        bool $pricesIncludeTax
     ): void {
         $sellerUuid = (string) $sellerOrder['seller_uuid'];
         $currency = (string) $sellerOrder['currency'];
@@ -159,6 +162,7 @@ final class LedgerPostingService
         if ($this->reserves !== null) {
             $this->reserves->holdForSettlement($context, $tenant, array_merge($sellerOrder, [
                 'order_uuid' => $orderUuid,
+                'prices_include_tax' => $pricesIncludeTax,
             ]));
         }
     }

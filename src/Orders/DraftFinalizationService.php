@@ -6,7 +6,6 @@ namespace Glueful\Extensions\Commerce\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Cart\AddonSnapshot;
-use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
@@ -20,13 +19,15 @@ use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscounts;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
-use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Pricing\Totals;
 use Glueful\Extensions\Commerce\Shipping\ShippingQuoteLines;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Tax\DiscountAllocation;
+use Glueful\Extensions\Commerce\Tax\TaxResolver;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Events\EventService;
 use Glueful\Http\Exceptions\Client\NotFoundException;
@@ -75,8 +76,9 @@ use Glueful\Validation\ValidationException;
  *    pending_payment` compare-and-set; complete the attempt; write the audit
  *    row.
  * 4. **`OrderPlaced` after commit only**, mirroring
- *    {@see CheckoutService::placeOrder()} (CheckoutService.php:231): a rollback
- *    dispatches zero, a fresh finalize exactly one, a replay none.
+ *    {@see CheckoutService::placeOrder()}: registered after commit, so it fires
+ *    when the outermost transaction commits; a rollback dispatches zero, a fresh
+ *    finalize exactly one, a replay none.
  *
  * ## Why the claim comes second, and the state checks third
  *
@@ -205,7 +207,7 @@ final class DraftFinalizationService
             $expected
         ): array {
             try {
-                return $this->run($context, $tenant, $uuid, $key, $fingerprint, $expected);
+                $finalized = $this->run($context, $tenant, $uuid, $key, $fingerprint, $expected);
             } catch (
                 DraftConflictException
                 | DraftLineRejectedException
@@ -215,17 +217,23 @@ final class DraftFinalizationService
             ) {
                 StockWriteScope::refuse($refusal);
             }
-        });
 
-        // After-commit dispatch, matching CheckoutService.php:231 semantics: a
-        // throw above never reaches this line (zero dispatch on rollback), a
-        // replay resolves to an order a PRIOR call already announced, and a fresh
-        // finalize announces exactly once. The payload is the finalized RAW row
-        // -- listeners and webhook fan-out read internal columns -- which now
-        // carries `origin = 'admin'`.
-        if (!$result['replay']) {
-            $this->dispatch($context, new OrderPlaced($result['order']));
-        }
+            // OrderPlaced is registered after commit, as CheckoutService does: it fires
+            // once the OUTERMOST transaction commits -- this scope's own when standalone,
+            // a caller's when finalize runs inside one -- and is dropped when that rolls
+            // back. A replay resolves to an order a PRIOR call already announced; a fresh
+            // finalize announces exactly once. The payload is the finalized RAW row --
+            // listeners and webhook fan-out read internal columns -- carrying
+            // `origin = 'admin'`.
+            if (!$finalized['replay']) {
+                $order = $finalized['order'];
+                StockWriteScope::afterCommit($context, function () use ($context, $order): void {
+                    $this->dispatch($context, new OrderPlaced($order));
+                });
+            }
+
+            return $finalized;
+        });
 
         return $result;
     }
@@ -313,13 +321,33 @@ final class DraftFinalizationService
 
         // 6. Money, recomputed from the AUTHORITATIVE lines; the draft's stored
         //    advisory totals are discarded entirely.
-        $priced = $this->pricedLines($resolved);
+        $priced = $this->pricedLines($resolved, $stored);
         $discount = $this->resolveDiscount($context, $tenant, $order, $priced);
         $quote = $this->resolveShipping($context, $order, $priced);
-        $preTax = $this->pricing->price($priced, $discount, $quote, null);
+        //    The tax mode is the one in force NOW (tax-inclusive prices design §5): a draft
+        //    carries no frozen totals until here, and is frozen with this mode.
+        $inclusive = CommerceSettings::pricesIncludeTax($context);
+        //    Manual discounts (manual draft discounts design §7) stack on the authoritative
+        //    prices: percentages recompute, amounts re-clamp, and the operator cap holds.
+        $plan = ManualDiscounts::plan($priced, $discount, ManualDiscount::fromRow($order), $quote);
+        $preTax = $this->pricing->priceWithPlan($priced, $plan, $quote, null, $inclusive);
+        ManualDiscounts::assertWithinCap(
+            $plan,
+            $preTax->subtotal,
+            CommerceSettings::draftManualDiscountMaxBps($context)
+        );
         $shippingAddress = $this->shippingAddress($order);
-        $taxQuote = $this->resolveTax($context, $priced, $discount, $preTax, $shippingAddress);
-        $totals = $this->pricing->price($priced, $discount, $quote, $taxQuote);
+        $taxQuote = TaxResolver::resolve(
+            $this->tax,
+            $context,
+            $priced,
+            $discount,
+            $preTax,
+            $shippingAddress,
+            $inclusive,
+            $plan->taxAllocations()
+        );
+        $totals = $this->pricing->priceWithPlan($priced, $plan, $quote, $taxQuote, $inclusive);
 
         // 7. Stock, claimed atomically per tracked line from ONE location: the
         //    draft's own, else the default. Resolved (and refused if archived
@@ -341,6 +369,7 @@ final class DraftFinalizationService
         //    line uuids -- no duplicate insertion), then the movement rows.
         foreach ($resolved as $entry) {
             $changes = $this->lineChanges($entry['resolved']);
+            $changes['discount_amount'] = $plan->lineDiscounts[$entry['line_uuid']] ?? 0;
             if ($this->stock->isTracked($context, $tenant, $entry['resolved']->variantUuid)) {
                 $changes['stock_location_uuid'] = $stockLocation;
             }
@@ -389,7 +418,17 @@ final class DraftFinalizationService
         //     `not_draft` conflict an EARLY discovery of the same fact produces, so
         //     the client branches on one discriminator either way.
         try {
-            $this->stampFinalizedFields($context, $tenant, $uuid, $number, $totals, $quote, $discount, $stockLocation);
+            $this->stampFinalizedFields(
+                $context,
+                $tenant,
+                $uuid,
+                $number,
+                $totals,
+                $quote,
+                $discount,
+                $stockLocation,
+                $inclusive
+            );
             $this->orders->finalizeDraftTransition($context, $tenant, $uuid);
         } catch (DraftConflictException $e) {
             throw $e;
@@ -617,12 +656,21 @@ final class DraftFinalizationService
      * value here comes from the fresh resolution -- including the money -- so no
      * stored column can influence the total.
      *
+     * The one stored value carried over is each line's manual discount (manual draft
+     * discounts design §7): a decision, not money; its amount is recomputed here.
+     *
      * @param list<array{line_uuid: string, resolved: ResolvedLine}> $resolved
+     * @param list<array<string,mixed>> $stored the draft's line rows
      * @return list<array<string,mixed>>
      */
-    private function pricedLines(array $resolved): array
+    private function pricedLines(array $resolved, array $stored): array
     {
-        return array_map(static function (array $entry): array {
+        $manual = [];
+        foreach ($stored as $row) {
+            $manual[(string) $row['uuid']] = ManualDiscount::fromRow($row);
+        }
+
+        return array_map(static function (array $entry) use ($manual): array {
             $line = $entry['resolved'];
 
             return [
@@ -637,6 +685,7 @@ final class DraftFinalizationService
                 'sku' => $line->sku,
                 'product_name' => $line->productName,
                 'addons' => $line->addons,
+                'manual_discount' => $manual[$entry['line_uuid']] ?? null,
             ];
         }, $resolved);
     }
@@ -667,34 +716,6 @@ final class DraftFinalizationService
         }
 
         throw DraftConflictException::shippingUnavailable($methodId);
-    }
-
-    /**
-     * Mirrors {@see CheckoutService::resolveTax()} exactly: a
-     * {@see LineTaxCalculator} gets per-line post-discount detail, anything else
-     * gets the aggregate call.
-     *
-     * @param list<array<string,mixed>> $lines
-     * @param array<string,mixed>|null $discount
-     * @param array<string,mixed> $shippingAddress
-     */
-    private function resolveTax(
-        ApplicationContext $context,
-        array $lines,
-        ?array $discount,
-        Totals $preTax,
-        array $shippingAddress
-    ): TaxQuote {
-        if (!$this->tax instanceof LineTaxCalculator) {
-            return $this->tax->quote($context, $preTax->grandTotal, $shippingAddress);
-        }
-
-        return $this->tax->quoteDetailed(
-            $context,
-            DiscountAllocation::taxableLines($lines, $discount, $preTax->discountTotal),
-            $preTax->shippingTotal,
-            $shippingAddress
-        );
     }
 
     /**
@@ -886,8 +907,8 @@ final class DraftFinalizationService
      * exactly why {@see DraftOrderService::updateLine()} rewrites rows in place
      * rather than replacing them.
      *
-     * `seller_uuid`, `discount_amount`, `tax_amount`, and every `commission_*`
-     * column stay untouched: they are marketplace/partition attribution, and a
+     * `seller_uuid`, `tax_amount`, and every `commission_*` column stay
+     * untouched: they are marketplace/partition attribution, and a
      * finalized admin order can never be partitioned this cycle -- a marketplace
      * line is refused above.
      *
@@ -933,14 +954,16 @@ final class DraftFinalizationService
         Totals $totals,
         ?ShippingQuote $quote,
         ?array $discount,
-        string $stockLocation
+        string $stockLocation,
+        bool $pricesIncludeTax
     ): void {
         $isDraft = OrderScope::isDraftSql();
         $affected = db($context)->table('commerce_orders')->executeModification(
             <<<SQL
 UPDATE commerce_orders
 SET order_number = ?, placed_at = ?, subtotal = ?, discount_total = ?, shipping_total = ?,
-    tax_total = ?, grand_total = ?, shipping_method = ?, discount_code = ?, stock_location_uuid = ?, updated_at = ?
+    tax_total = ?, grand_total = ?, prices_include_tax = ?, shipping_method = ?, discount_code = ?,
+    stock_location_uuid = ?, updated_at = ?
 WHERE tenant_uuid = ? AND uuid = ? AND {$isDraft}
 SQL,
             [
@@ -951,6 +974,7 @@ SQL,
                 $totals->shippingTotal,
                 $totals->taxTotal,
                 $totals->grandTotal,
+                $pricesIncludeTax ? 1 : 0,
                 $quote?->id,
                 $discount['code'] ?? null,
                 $stockLocation,

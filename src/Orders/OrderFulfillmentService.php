@@ -18,14 +18,12 @@ use Glueful\Http\Exceptions\Client\NotFoundException;
  * those through `SellerOrderFulfillmentService::fanOutFulfill()` itself and
  * this service is never consulted, exactly as before extraction.
  *
- * Semantics are preserved byte-for-byte from the pre-extraction controller
- * method, including its exact `OrderFulfilled` dispatch timing: the CAS
- * transition runs inside its own transaction, but the dispatch happens
- * synchronously AFTER that transaction has already returned/committed --
- * NOT registered via `db($context)->afterCommit(...)` from inside it (unlike
- * {@see OrderPaymentService::markPaid()}'s `OrderPaid` dispatch). Mirroring
- * "whatever the current semantics are" (design brief) means keeping that
- * difference, not "fixing" it into the afterCommit idiom.
+ * `OrderFulfilled` is registered via `db($context)->afterCommit(...)` from
+ * inside the CAS transaction, like {@see OrderPaymentService::markPaid()}'s
+ * `OrderPaid`: it fires once the OUTERMOST transaction commits -- this one
+ * when standalone, a caller's when fulfill() runs inside one -- and never on
+ * a rollback. A failing listener is logged by the transaction manager rather
+ * than thrown at the caller, whose fulfillment has already committed.
  */
 final class OrderFulfillmentService
 {
@@ -46,7 +44,8 @@ final class OrderFulfillmentService
         string $orderUuid,
         ?string $trackingRef
     ): array {
-        db($context)->transaction(function () use ($context, $tenant, $orderUuid, $trackingRef): void {
+        /** @var array<string,mixed> $fulfilled */
+        $fulfilled = db($context)->transaction(function () use ($context, $tenant, $orderUuid, $trackingRef): array {
             // Same unknown/cross-tenant 404 pre-check as the controller's cancel():
             // without it, transition()'s missing-order RuntimeException surfaces as a 500.
             $this->order($context, $tenant, $orderUuid);
@@ -54,12 +53,16 @@ final class OrderFulfillmentService
                 'fulfillment_status' => 'fulfilled',
                 'tracking_ref' => $trackingRef,
             ]);
-        });
 
-        // The event gets the RAW row (listeners/webhook fan-out read internal
-        // columns); only the HTTP response projects.
-        $fulfilled = $this->order($context, $tenant, $orderUuid);
-        $this->dispatch($context, new OrderFulfilled($fulfilled));
+            // The event gets the RAW row (listeners/webhook fan-out read internal
+            // columns); only the HTTP response projects.
+            $fulfilled = $this->order($context, $tenant, $orderUuid);
+            db($context)->afterCommit(function () use ($context, $fulfilled): void {
+                $this->dispatch($context, new OrderFulfilled($fulfilled));
+            });
+
+            return $fulfilled;
+        });
 
         return $fulfilled;
     }

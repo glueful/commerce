@@ -11,6 +11,7 @@ use Glueful\Extensions\Commerce\Catalog\CatalogService;
 use Glueful\Extensions\Commerce\Catalog\DownloadRepository;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
 use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Contracts\InclusiveTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
@@ -31,6 +32,7 @@ use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxBreakdown;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
+use Glueful\Extensions\Commerce\Tax\InclusiveTax;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Commerce\Tests\Support\QueryLoggingPdoStatement;
@@ -120,6 +122,61 @@ final class CheckoutPartitionTest extends CommerceTestCase
         self::assertSame((int) $order['subtotal'], $this->sumColumn($sellerOrders, 'subtotal'));
         self::assertSame((int) $order['discount_total'], $this->sumColumn($sellerOrders, 'allocated_discount'));
         self::assertSame((int) $order['shipping_total'], $this->sumColumn($sellerOrders, 'allocated_shipping'));
+        self::assertSame((int) $order['tax_total'], $this->sumColumn($sellerOrders, 'allocated_tax'));
+        self::assertSame((int) $order['grand_total'], $this->sumColumn($sellerOrders, 'attributed_total'));
+    }
+
+    // -----------------------------------------------------------------
+    // 1b. Tax-inclusive prices (tax-inclusive prices design §7, §9 D3):
+    //     the split still reconciles to the grand total, the tax is not
+    //     added on top, and commission is taken net of the contained tax.
+    // -----------------------------------------------------------------
+
+    public function testInclusivePartitionedCheckoutReconcilesAndTakesCommissionNetOfTax(): void
+    {
+        $this->context->mergeConfigDefaults('commerce', [
+            'tax' => ['prices_include_tax' => true],
+            'marketplace' => ['commission' => ['kind' => 'percentage', 'bps' => 1000]],
+        ]);
+        $this->activateMarketplace();
+        $this->seedSeller('sellerAAAA01', 'Seller A');
+        $this->seedSeller('sellerBBBB01', 'Seller B');
+        $productX = $this->seedProduct('incl-x', 1100, 'sellerAAAA01');
+        $productY = $this->seedProduct('incl-y', 3300, 'sellerBBBB01');
+
+        [$token] = $this->cartWithTwoLines($productX, $productY, 2, 1);
+
+        $order = $this->checkout($this->inclusiveLineDetailedTax())
+            ->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std')['order'];
+
+        // Gross 10%: X 2200 contains 200, Y 3300 contains 300, shipping 500 contains 45.
+        self::assertSame(5500, (int) $order['subtotal']);
+        self::assertSame(500, (int) $order['shipping_total']);
+        self::assertSame(545, (int) $order['tax_total']);
+        self::assertSame(6000, (int) $order['grand_total'], 'the tax is inside the prices, not added');
+        self::assertTrue((bool) $order['prices_include_tax']);
+
+        $lines = $this->linesForOrder((string) $order['uuid']);
+        $lineX = $this->lineBySku($lines, 'INCLX');
+        $lineY = $this->lineBySku($lines, 'INCLY');
+        self::assertSame(200, (int) $lineX['tax_amount']);
+        self::assertSame(300, (int) $lineY['tax_amount']);
+        self::assertSame(2000, (int) $lineX['commission_basis'], '2200 gross less its 200 VAT');
+        self::assertSame(200, (int) $lineX['commission_amount']);
+        self::assertSame(3000, (int) $lineY['commission_basis']);
+        self::assertSame(300, (int) $lineY['commission_amount']);
+
+        [$a, $b] = $this->sellerOrdersFor((string) $order['uuid']);
+        self::assertSame(200, (int) $a['allocated_shipping']);
+        self::assertSame(218, (int) $a['allocated_tax'], 'line tax 200 + shipping-tax share 18');
+        self::assertSame(2400, (int) $a['attributed_total'], 'merchandise + shipping; tax inside');
+        self::assertSame(200, (int) $a['commission_amount']);
+        self::assertSame(300, (int) $b['allocated_shipping']);
+        self::assertSame(327, (int) $b['allocated_tax']);
+        self::assertSame(3600, (int) $b['attributed_total']);
+        self::assertSame(300, (int) $b['commission_amount']);
+
+        $sellerOrders = [$a, $b];
         self::assertSame((int) $order['tax_total'], $this->sumColumn($sellerOrders, 'allocated_tax'));
         self::assertSame((int) $order['grand_total'], $this->sumColumn($sellerOrders, 'attributed_total'));
     }
@@ -642,6 +699,53 @@ final class CheckoutPartitionTest extends CommerceTestCase
                 $total += $shippingTax;
 
                 return new TaxQuote($total, 'Tax', new TaxBreakdown($taxByLine, $shippingTax, $knownLineUuids));
+            }
+        };
+    }
+
+    /** Flat 10% (basis points) contained in gross prices, per line -- with a {@see TaxBreakdown}. */
+    private function inclusiveLineDetailedTax(): TaxCalculator
+    {
+        return new class implements TaxCalculator, LineTaxCalculator, InclusiveTaxCalculator {
+            public function quote(ApplicationContext $context, int $taxableAmount, array $shippingAddress): TaxQuote
+            {
+                throw new \LogicException('an inclusive order must not add tax');
+            }
+
+            public function quoteDetailed(
+                ApplicationContext $context,
+                array $taxableLines,
+                int $shippingAmount,
+                array $shippingAddress
+            ): TaxQuote {
+                throw new \LogicException('an inclusive order must not add tax');
+            }
+
+            public function quoteInclusive(ApplicationContext $context, int $grossAmount, array $address): TaxQuote
+            {
+                return new TaxQuote(InclusiveTax::extract($grossAmount, 1000));
+            }
+
+            public function quoteDetailedInclusive(
+                ApplicationContext $context,
+                array $taxableLines,
+                int $shippingAmount,
+                array $shippingAddress
+            ): TaxQuote {
+                $taxByLine = [];
+                $known = [];
+                foreach ($taxableLines as $line) {
+                    $known[] = (string) $line['line_uuid'];
+                    $lineUuid = (string) $line['line_uuid'];
+                    $taxByLine[$lineUuid] = InclusiveTax::extract((int) $line['taxable_amount'], 1000);
+                }
+                $shippingTax = InclusiveTax::extract($shippingAmount, 1000);
+
+                return new TaxQuote(
+                    array_sum($taxByLine) + $shippingTax,
+                    'VAT',
+                    new TaxBreakdown($taxByLine, $shippingTax, $known)
+                );
             }
         };
     }

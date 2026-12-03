@@ -9,6 +9,10 @@ return [
     'tax' => [
         // Flat rate in basis points applied by the default TaxCalculator (0 = no tax).
         'flat_rate_bps' => (int) env('COMMERCE_TAX_BPS', 0),
+        // Prices include tax (VAT/GST-inclusive shelf prices): variant prices, fixed discounts and
+        // shipping rates are gross, and tax is extracted from what the customer pays instead of
+        // added to it. Readable per business through CommerceSettings::pricesIncludeTax().
+        'prices_include_tax' => (bool) env('COMMERCE_TAX_PRICES_INCLUDE_TAX', false),
     ],
 
     'shipping' => [
@@ -70,6 +74,11 @@ return [
         // that wants a long editing window with short retention (or the
         // reverse) must not have to choose between them.
         'draft_purge_days' => (int) env('COMMERCE_ORDER_DRAFT_PURGE_DAYS', 30),
+
+        // Manual draft discounts: the most an operator may take off a draft by hand (line and
+        // order discounts together), in basis points of the draft's merchandise. 10000 = no cap.
+        // Clamped to 0..10000 on read; 0 turns manual discounts off.
+        'draft_manual_discount_max_bps' => (int) env('COMMERCE_ORDER_DRAFT_MANUAL_DISCOUNT_MAX_BPS', 10000),
     ],
 
     // Payment links (payment-links spec §2.2).
@@ -95,6 +104,16 @@ return [
 
     'tenancy' => [
         'enabled' => (bool) env('COMMERCE_TENANCY_ENABLED', false),
+    ],
+
+    // Storefront route switch. ON by default. Off: the shopper-facing routes are not
+    // registered -- catalog (/commerce/products, /categories, reviews), cart,
+    // checkout, the customer's order/download routes and /commerce/account/*. The
+    // admin, marketplace and seller routes are unaffected. For hosts that sell
+    // through admin draft orders only, or serve their own storefront API. Also
+    // remove any email or page that links customers to those routes.
+    'storefront' => [
+        'enabled' => (bool) env('COMMERCE_STOREFRONT_ENABLED', true),
     ],
 
     // Marketplace MV1 install master switch (design spec §2.1). OFF by default:

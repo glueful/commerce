@@ -84,6 +84,7 @@ final class StorefrontOrderProjectionTest extends CommerceTestCase
         'shipping_total',
         'tax_total',
         'grand_total',
+        'prices_include_tax',
         'refunded_total',
         'discount_code',
         'shipping_method',
@@ -580,7 +581,7 @@ final class StorefrontOrderProjectionTest extends CommerceTestCase
         self::assertSame(
             [
                 'uuid', 'product_name', 'sku', 'quantity', 'unit_price', 'unit_cost',
-                'line_total', 'option_values', 'addons',
+                'line_total', 'discount_amount', 'manual_discount', 'option_values', 'addons',
             ],
             array_keys($line)
         );

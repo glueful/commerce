@@ -67,8 +67,28 @@ final class DiagnoseCommand extends BaseCommand
             $this->line('OK: no stock location integrity problems found.');
         }
 
+        $this->line('');
+        $this->line('<info>Tax</info>');
+        $tax = $report['tax'];
+        $taxClean = $tax['status'] !== 'misconfigured';
+        if ($taxClean) {
+            $this->line(sprintf(
+                'OK: prices %s tax; the tax calculator %s extract tax from tax-inclusive prices.',
+                $tax['prices_include_tax'] ? 'include' : 'exclude',
+                $tax['inclusive_supported'] ? 'can' : 'cannot'
+            ));
+        } else {
+            $this->line(
+                '<comment>Prices include tax, but the bound tax calculator cannot extract it: every '
+                . 'checkout and draft finalization fails until it implements InclusiveTaxCalculator '
+                . 'or the setting is turned off.</comment>'
+            );
+        }
+
         // B1: with --strict, any finding in any section fails.
-        return ($input->getOption('strict') && !($catalogClean && $stockClean)) ? self::FAILURE : self::SUCCESS;
+        $clean = $catalogClean && $stockClean && $taxClean;
+
+        return ($input->getOption('strict') && !$clean) ? self::FAILURE : self::SUCCESS;
     }
 
     /**

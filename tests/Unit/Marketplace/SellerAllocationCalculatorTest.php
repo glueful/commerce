@@ -405,4 +405,58 @@ final class SellerAllocationCalculatorTest extends TestCase
             'grand_total' => $grandTotal,
         ];
     }
+
+    // -----------------------------------------------------------------
+    // Tax-inclusive orders (tax-inclusive prices design §7)
+    // -----------------------------------------------------------------
+
+    public function testInclusiveLineDetailedSplitDoesNotAddTheContainedTax(): void
+    {
+        // Gross prices at 20%: 1200 contains 200, 2400 contains 400, shipping 600 contains 100.
+        $lines = [
+            $this->line('line-1', 'seller-a', 1200, 0, 200),
+            $this->line('line-2', 'seller-b', 2400, 0, 400),
+        ];
+        $totals = $this->totals(3600, 0, 600, 700, 4200);
+        $breakdown = new TaxBreakdown(['line-1' => 200, 'line-2' => 400], 100, ['line-1', 'line-2']);
+
+        $result = SellerAllocationCalculator::allocate($lines, $totals, 'none', $breakdown, true);
+
+        self::assertSame(200, $result['seller-a']['allocated_shipping']);
+        self::assertSame(400, $result['seller-b']['allocated_shipping']);
+        // Line tax plus a shipping-tax share on the shipping basis (100 split 200:400 -> 33/67).
+        self::assertSame(233, $result['seller-a']['allocated_tax']);
+        self::assertSame(467, $result['seller-b']['allocated_tax']);
+        self::assertSame(1400, $result['seller-a']['attributed_total'], '1200 + 200 shipping, tax inside');
+        self::assertSame(2800, $result['seller-b']['attributed_total'], '2400 + 400 shipping, tax inside');
+        self::assertSame(4200, $result['seller-a']['attributed_total'] + $result['seller-b']['attributed_total']);
+    }
+
+    public function testInclusiveAggregateSplitWithAValueDiscount(): void
+    {
+        $lines = [
+            $this->line('line-1', 'seller-a', 1000, 100, 0),
+            $this->line('line-2', 'seller-b', 2000, 200, 0),
+        ];
+        // grand = 3000 - 300 + 300 shipping = 3000, of which 500 is contained tax.
+        $totals = $this->totals(3000, 300, 300, 500, 3000);
+
+        $result = SellerAllocationCalculator::allocate($lines, $totals, 'value', null, true);
+
+        self::assertSame(500, $result['seller-a']['allocated_tax'] + $result['seller-b']['allocated_tax']);
+        self::assertSame(
+            3000,
+            $result['seller-a']['attributed_total'] + $result['seller-b']['attributed_total']
+        );
+        self::assertSame('aggregate_allocated', $result['seller-a']['tax_attribution_method']);
+    }
+
+    public function testAnInclusiveOrderAllocatedAsExclusiveBreaksTheGrandTotalInvariant(): void
+    {
+        $lines = [$this->line('line-1', 'seller-a', 1200, 0, 200)];
+        $totals = $this->totals(1200, 0, 0, 200, 1200);
+
+        $this->expectException(SellerAllocationException::class);
+        SellerAllocationCalculator::allocate($lines, $totals, 'none', null);
+    }
 }

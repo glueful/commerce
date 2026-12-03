@@ -135,7 +135,12 @@ final class AdminOrderDraftController
     public function update(Request $request, string $uuid): Response
     {
         return $this->guard(function () use ($request, $uuid): Response {
-            $result = $this->drafts->update($this->context, $uuid, $this->input($request));
+            $result = $this->drafts->update(
+                $this->context,
+                $uuid,
+                $this->input($request),
+                $this->actorUuid($request)
+            );
 
             return Response::success($this->project($result), 'Draft order updated');
         });
@@ -222,7 +227,12 @@ final class AdminOrderDraftController
     public function storeLine(Request $request, string $uuid): Response
     {
         return $this->guard(function () use ($request, $uuid): Response {
-            $result = $this->drafts->addLine($this->context, $uuid, $this->input($request));
+            $result = $this->drafts->addLine(
+                $this->context,
+                $uuid,
+                $this->input($request),
+                $this->actorUuid($request)
+            );
 
             return Response::created($this->project($result), 'Draft order line added');
         });
@@ -237,7 +247,13 @@ final class AdminOrderDraftController
     public function updateLine(Request $request, string $uuid, string $lineUuid): Response
     {
         return $this->guard(function () use ($request, $uuid, $lineUuid): Response {
-            $result = $this->drafts->updateLine($this->context, $uuid, $lineUuid, $this->input($request));
+            $result = $this->drafts->updateLine(
+                $this->context,
+                $uuid,
+                $lineUuid,
+                $this->input($request),
+                $this->actorUuid($request)
+            );
 
             return Response::success($this->project($result), 'Draft order line updated');
         });
@@ -251,7 +267,13 @@ final class AdminOrderDraftController
     public function destroyLine(Request $request, string $uuid, string $lineUuid): Response
     {
         return $this->guard(function () use ($request, $uuid, $lineUuid): Response {
-            $result = $this->drafts->removeLine($this->context, $uuid, $lineUuid, $this->input($request));
+            $result = $this->drafts->removeLine(
+                $this->context,
+                $uuid,
+                $lineUuid,
+                $this->input($request),
+                $this->actorUuid($request)
+            );
 
             return Response::success($this->project($result), 'Draft order line removed');
         });

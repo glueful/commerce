@@ -50,6 +50,16 @@ final class CommerceSettings
         return self::intValue($context, 'commerce.tax.flat_rate_bps', 0);
     }
 
+    /**
+     * Whether prices include tax (`commerce.tax.prices_include_tax`, default false). When true,
+     * variant prices, fixed discounts and shipping rates are gross and every pricing path
+     * extracts the tax from them (tax-inclusive prices design §3).
+     */
+    public static function pricesIncludeTax(ApplicationContext $context): bool
+    {
+        return self::boolValue($context, 'commerce.tax.prices_include_tax', false);
+    }
+
     public static function orderNumberFormat(ApplicationContext $context): string
     {
         $override = self::override($context, 'commerce.orders.number_format');
@@ -72,6 +82,16 @@ final class CommerceSettings
      * malformed override falls through to config rather than reaching the
      * cutoff arithmetic.
      */
+    /**
+     * Manual draft discounts (design §9 D2): the cap on an operator's manual discounts, line and
+     * order together, in basis points of the draft's merchandise. Clamped to 0..10000; 10000 is
+     * no cap and 0 refuses every manual discount.
+     */
+    public static function draftManualDiscountMaxBps(ApplicationContext $context): int
+    {
+        return max(0, min(10000, self::intValue($context, 'commerce.orders.draft_manual_discount_max_bps', 10000)));
+    }
+
     public static function draftTtlDays(ApplicationContext $context): int
     {
         return self::intValue($context, 'commerce.orders.draft_ttl_days', 30);

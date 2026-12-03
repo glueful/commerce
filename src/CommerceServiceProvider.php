@@ -2428,9 +2428,24 @@ final class CommerceServiceProvider extends ServiceProvider
         return self::composerVersion();
     }
 
+    /**
+     * The route switches routes.php registers behind (framework route switches, so a change in
+     * config or `.env` also rebuilds a cached route table): `config key => default`. The
+     * defaults match config/commerce.php.
+     *
+     * @var array<string, bool>
+     */
+    public const ROUTE_SWITCHES = [
+        'commerce.storefront.enabled' => true,
+        'commerce.marketplace.enabled' => false,
+    ];
+
     public function register(ApplicationContext $context): void
     {
         $this->mergeConfig('commerce', require __DIR__ . '/../config/commerce.php');
+        foreach (self::ROUTE_SWITCHES as $key => $default) {
+            $this->declareRouteSwitch($key, $default);
+        }
     }
 
     public function boot(ApplicationContext $context): void

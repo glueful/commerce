@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Http\Admin;
 
+use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
+
 /**
  * Response-boundary whitelist for `commerce_orders` rows on the ADMIN wire
  * (orders index/show, cancel/mark-paid/fulfill responses, and the customer
@@ -46,6 +48,9 @@ final class OrderProjection
         'shipping_total',
         'tax_total',
         'grand_total',
+        // Tax-inclusive prices design §6: which formula produced the totals above. When true,
+        // tax_total is contained in grand_total rather than added to it.
+        'prices_include_tax',
         'refunded_total',
         'discount_code',
         'shipping_method',
@@ -63,11 +68,29 @@ final class OrderProjection
     ];
 
     /**
+     * Wire keys {@see self::forAdmin()} derives rather than copies from a column (manual draft
+     * discounts design §6). Every admin order response carries them.
+     *
+     * @var list<string>
+     */
+    public const DERIVED_FIELDS = ['manual_discount'];
+
+    /**
+     * `manual_discount` (manual draft discounts design §6) is derived from the five
+     * `manual_discount_*` columns: `{type, value, reason, actor_uuid, at}`, or null.
+     *
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
     public static function forAdmin(array $row): array
     {
-        return array_intersect_key($row, array_flip(self::FIELDS));
+        $projected = array_intersect_key($row, array_flip(self::FIELDS));
+        if (array_key_exists('prices_include_tax', $projected)) {
+            // Drivers return a boolean column as 0/1, '0'/'1' or true/false; publish a bool.
+            $projected['prices_include_tax'] = in_array($projected['prices_include_tax'], [true, 1, '1', 't'], true);
+        }
+        $projected['manual_discount'] = ManualDiscount::project($row);
+
+        return $projected;
     }
 }

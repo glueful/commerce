@@ -7,6 +7,8 @@ namespace Glueful\Extensions\Commerce\Tests\Support;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Database\Execution\QueryExecutor;
+use Glueful\Extensions\Commerce\CommerceServiceProvider;
+use Glueful\Routing\RouteSwitches;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
@@ -46,6 +48,8 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\CreatePaymentLinksTable::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddCostBarcodeAndMovementDetail::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\AddOrderPricesIncludeTax::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\AddManualDraftDiscounts::class,
     ];
 
     protected function setUp(): void
@@ -65,12 +69,23 @@ abstract class CommerceTestCase extends TestCase
 
         $connection = $this->connection;
         $bindings = &$this->bindings;
+        // Route switches as an application boot declares them (framework + Commerce's own),
+        // built fresh on every lookup so a routes.php `require` sees the config the test set.
+        $routeSwitches = function (): RouteSwitches {
+            $switches = RouteSwitches::forContext($this->context);
+            foreach (CommerceServiceProvider::ROUTE_SWITCHES as $key => $default) {
+                $switches->declare($key, $default);
+            }
 
-        $container = new class ($connection, $bindings) implements ContainerInterface {
+            return $switches;
+        };
+
+        $container = new class ($connection, $bindings, $routeSwitches) implements ContainerInterface {
             /** @param array<string,mixed> $bindings */
             public function __construct(
                 private Connection $connection,
                 private array &$bindings,
+                private \Closure $routeSwitches,
             ) {
             }
 
@@ -84,6 +99,10 @@ abstract class CommerceTestCase extends TestCase
                     return $this->bindings[$id];
                 }
 
+                if ($id === RouteSwitches::class) {
+                    return ($this->routeSwitches)();
+                }
+
                 throw new \RuntimeException("Unknown service: {$id}");
             }
 
@@ -91,6 +110,7 @@ abstract class CommerceTestCase extends TestCase
             {
                 return $id === 'database'
                     || $id === Connection::class
+                    || $id === RouteSwitches::class
                     || array_key_exists($id, $this->bindings);
             }
         };

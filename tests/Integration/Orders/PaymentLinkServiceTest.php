@@ -804,7 +804,7 @@ final class PaymentLinkServiceTest extends CommerceTestCase
         );
         self::assertFalse($view->toArray()['content_redacted']);
         self::assertSame(
-            ['discount_total', 'grand_total', 'shipping_total', 'subtotal', 'tax_total'],
+            ['discount_total', 'grand_total', 'prices_include_tax', 'shipping_total', 'subtotal', 'tax_total'],
             $this->sortedKeys($view->toArray()['totals'])
         );
         self::assertSame(['name', 'quantity'], $this->sortedKeys($view->toArray()['line_items'][0]));
