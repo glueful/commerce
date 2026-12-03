@@ -364,7 +364,8 @@ production assertions must not change.
   and the old default can only be archived after the default has moved, i.e. after the receipt
   committed, when archive's check sees its stock. The read is a current read, so under MySQL
   REPEATABLE READ a receipt never lands at a default replaced after its snapshot. Claims (sales,
-  decrements, transfer-out) take no location lock. A `null`-location claim of a variant that
+  decrements, transfer-out) of an already-levelled variant take no location lock; one that adopts
+  a legacy variant share-locks the default (step 5 below, §7.6). A `null`-location claim of a variant that
   already has levels resolves the default by a plain read: under MySQL REPEATABLE READ that can
   be the snapshot's previous default, a legitimate serialization of the sale before the default
   change, and claims at an archived location are allowed (R6). Checkout and a finalize without a
@@ -395,7 +396,12 @@ production assertions must not change.
   → product creation). Two first adoptions of different legacy variants whose (empty) level
   ranges fall in the same index gap can also deadlock: gap locks are compatible, so both locking
   range reads succeed, and then each one's level insert waits for the other's gap lock.
-  PostgreSQL has no gap locks, so these two are InnoDB only. Such deadlocks are detected
+  A third three-party cycle (R25, InnoDB, FIFO queue): a claim of a legacy variant that holds the
+  variant's total row and its level range (as X) asks for the default's shared lock for its
+  locking re-check and queues behind a waiting `makeDefault`; that `makeDefault` waits for the
+  shared lock of a `null`-location receipt, and the receipt waits for the claim's rows. It is
+  detected by the database and replayed like the R8 cycle.
+  PostgreSQL has no gap locks, so the two gap-lock cases are InnoDB only. Such deadlocks are detected
   by the database and retryable, and are replayed by the outermost transaction like the other
   accepted windows above. Diagnostics still report any non-zero level on an archived location.
 

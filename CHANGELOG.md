@@ -146,7 +146,8 @@ gained optional trailing location parameters.
   same location (PostgreSQL could split them when the default changed mid-write), and under MySQL
   REPEATABLE READ the receipt lands at the current default, never at one replaced after its
   snapshot. Proven by the PostgreSQL and MySQL (5.7 and 8.0) test lanes.
-- Sales take no location lock. Checkout, and finalize of a draft without a stock location, read
+- Sales of an already-levelled variant take no location lock; a sale that adopts a legacy variant
+  share-locks the default (see §7.3/§7.6 of the stock-locations spec). Checkout, and finalize of a draft without a stock location, read
   the default by a plain read. For a legacy (not yet adopted) variant, if the default changed after
   that read (on PostgreSQL: between that read and the sale; on MySQL REPEATABLE READ: at any point
   after the transaction's snapshot), the sale is replayed from a fresh transaction, at most up to
