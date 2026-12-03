@@ -119,6 +119,13 @@ seller's products. Entering cost is optional for sellers: a variant without one 
 unknown cost (§7), never as zero. The README's marketplace section and the seller variant API
 documentation say this in so many words, so a seller knows the operator can read what they enter.
 
+**Cost does not follow a product to a new owner (owner decision, 2026-12-03).** When a product
+changes owner (adoption or transfer, `SellerAttributionService::assign()`), every variant's
+`cost_price` is cleared in the same transaction, after the product-row lock. Otherwise the new
+seller would see the previous owner's cost. Reassigning to the current owner, or a reassignment
+that aborts, leaves it as it is. `barcode` is public and kept. Order lines keep their own
+`unit_cost` snapshot (§5.2), so past margins are unaffected.
+
 ### 5.2 Cost snapshot on order lines
 
 `commerce_order_lines.unit_cost` `bigint NULL`. Written once, from the variant's `cost_price` at the

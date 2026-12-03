@@ -161,7 +161,7 @@ Found by the checkpoint A review and confirmed by probe: every seller catalog re
 
 ## Feature tasks (1.17.0)
 
-### Task 1: Migration 025, schema verifier, test base
+### Task 1: Migration 025, schema verifier, test base — DONE
 
 **Depends on:** —
 **Files:**
@@ -173,7 +173,7 @@ Found by the checkpoint A review and confirmed by probe: every seller catalog re
 **Interfaces — produces:**
 `commerce_variants.cost_price` bigint NULL, `commerce_variants.barcode` string(64) NULL, index `idx_commerce_variants_tenant_barcode` on `(tenant_uuid, barcode)`, `commerce_order_lines.unit_cost` bigint NULL, `commerce_stock_movements.unit_cost` bigint NULL, `commerce_stock_movements.note` string(255) NULL (spec §6).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 ```php
 public function testUpAddsTheFiveColumnsAndTheBarcodeIndex(): void
 public function testExistingRowsKeepNullsNoBackfill(): void
@@ -183,12 +183,14 @@ public function testUpIsIdempotent(): void           // up() twice → no error,
 public function testDownRemovesColumnsAndIndex(): void
 public function testVerifierRecognisesMigration025(): void
 ```
-- [ ] **Step 2: Run** `vendor/bin/phpunit tests/Integration/Migrations/CostBarcodeMigrationTest.php` → FAIL (class not found).
-- [ ] **Step 3: Implement** in migration 024's style: per column, `if (!$schema->hasColumn(...)) $schema->alterTable(...)`; the index in its own guarded `alterTable`. `down()` drops the index first, then the columns (SQLite uses the framework's table rebuild). No foreign keys, no backfill.
-- [ ] **Step 4: Wire** the verifier (`migrationBasenames()` + a `match` arm checking all five columns), `CommerceTestCase::MIGRATIONS`, and the manifest test → PASS.
-- [ ] **Step 5: Run** the full suite → PASS (nothing reads the columns yet).
+- [x] **Step 2: Run** `vendor/bin/phpunit tests/Integration/Migrations/CostBarcodeMigrationTest.php` → FAIL (class not found).
+- [x] **Step 3: Implement** in migration 024's style: per column, `if (!$schema->hasColumn(...)) $schema->alterTable(...)`; the index in its own guarded `alterTable`. `down()` drops the index first, then the columns (SQLite uses the framework's table rebuild). No foreign keys, no backfill.
+- [x] **Step 4: Wire** the verifier (`migrationBasenames()` + a `match` arm checking all five columns), `CommerceTestCase::MIGRATIONS`, and the manifest test → PASS.
+- [x] **Step 5: Run** the full suite → PASS (nothing reads the columns yet).
 
-### Task 2: Variant `cost_price` and `barcode` on admin writes
+**Done notes:** also covers up/down/re-up on PostgreSQL and MySQL (`testUpDownAndUpAgainOnTheServerLane`, skipped on SQLite). The index uses payvia 006's drop-then-create guard (the schema builder has no `hasIndex()`). `ReleasedMigrations` now pins 024 (shipped in v1.15.0, hash checked against the tag); 025 is pinned when 1.17.0 ships.
+
+### Task 2: Variant `cost_price` and `barcode` on admin writes — DONE
 
 **Depends on:** T1, P2a
 **Files:**
@@ -198,7 +200,7 @@ public function testVerifierRecognisesMigration025(): void
 - Modify: `src/Http/Admin/AdminProductController.php` `variantPayload()` / `productVariantPayload()`.
 - Test: `tests/Unit/Catalog/VariantFieldRulesTest.php`, `tests/Integration/Catalog/VariantCostBarcodeTest.php`
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
 ```php
 // VariantFieldRulesTest
 testCostAcceptsZeroAndPositiveIntegersAndNull(); testCostRejectsNegativeFloatAndString();
@@ -211,9 +213,11 @@ testUpdateVariantNullClearsCostAndOmittedKeepsIt();
 testAddingAVariantStoresCostAndBarcode();
 testBulkPriceLeavesCostUntouched();
 ```
-- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS, then `tests/Integration/Catalog tests/Integration/Http` → PASS.
+- [x] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS, then `tests/Integration/Catalog tests/Integration/Http` → PASS.
 
-### Task 3: Seller writes — create, and a narrow variant PATCH
+**Done notes:** extra tests beyond the list: invalid barcode rejected at its index on create, an invalid cost on PATCH writes nothing (price included), and the admin HTTP create / add-variant / PATCH-null round trip. The seller `variantPayload()` is left for T3.
+
+### Task 3: Seller writes — create, and a narrow variant PATCH — DONE
 
 **Depends on:** T2
 Sellers can create variants today but have **no variant update route**. Goal 1 (set *and clear* by the owning seller) needs one. This task adds the narrowest version, **approved 2026-12-03**: `PATCH /seller/{sellerUuid}/variants/{variantUuid}` accepting **only** `cost_price` and `barcode`. Any other key is a 422 naming it, so a seller learns that price and SKU are not editable here instead of seeing them silently dropped.
@@ -225,7 +229,7 @@ Sellers can create variants today but have **no variant update route**. Goal 1 (
 - Modify: `routes.php` — register the route beside `storeVariant` with `$catalogWrite`.
 - Test: `tests/Integration/Marketplace/SellerVariantCostTest.php`
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
 ```php
 testSellerCreatesAVariantWithCostAndBarcode();
 testSellerPatchesCostAndBarcodeOnOwnVariant();
@@ -241,14 +245,22 @@ testOwnershipIsRecheckedAfterTheProductLock();
 // nothing is written
 ```
 Plus a PostgreSQL race test (`tests/Integration/Marketplace/SellerVariantReassignmentPgsqlTest.php`, skipped unless `COMMERCE_TEST_DB_DRIVER=pgsql`, using `ServerRaceLane`): the parent session reassigns the product to seller B inside an open transaction holding the product lock. A child process runs seller A's variant PATCH, which blocks on the lock. The parent commits, and the child must answer 404 with the variant's `cost_price` / `barcode` unchanged. It must fail if the ownership check is moved before the lock.
-- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS, plus `tests/Integration/Marketplace` → PASS (seller route inventory/doc-walk tests updated for the new route).
+- [x] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS, plus `tests/Integration/Marketplace` → PASS (seller route inventory/doc-walk tests updated for the new route).
 
-### Task 4: Read exposure and catalog leak tests
+**Done notes:**
+- Reassignment already serialises: `SellerAttributionService::assign()` claims the catalog revision before writing `seller_uuid`, so no change there.
+- The race test is `SellerVariantReassignmentRaceTest` (fixture `Marketplace/fixtures/seller_variant_patch_child.php`). It runs on **both** server lanes and was verified to pass on PostgreSQL and MySQL, to fail on both when the post-lock check is removed, and to pass again once it's restored.
+- The deterministic SQLite twin (`testOwnershipIsRecheckedAfterTheProductLock`) uses `HookedStatement::afterExecute` on the lock-claim UPDATE (the repositories are `final`). It too fails without the check.
+- An empty seller PATCH body is a 422. Added `CatalogService::sellerVariant()` for the response, and `cost_price` / `barcode` moved into `SellerCatalogProjection::VARIANT_FIELDS` here (T3's tests need them) instead of in T4.
+
+### Task 4: Read exposure and catalog leak tests — DONE
+
+> **Done note:** `barcode` added to storefront `PUBLIC_VARIANT_FIELDS`; `CostLeakCatalogTest` (5 tests) failed on the three barcode assertions first, then passed. The category tree (`CategoryController::project`) carries no products, so the category test covers the tree's raw JSON **and** the product list filtered by `category` (the real category listing path). The webhook test feeds a cost-polluted data slice to `product.adopted`, `product.transferred` and `stock.adjusted`.
 
 **Depends on:** T2
 **Files:**
 - Modify: `src/Http/Storefront/ProductController.php` — add `'barcode'` to `PUBLIC_VARIANT_FIELDS` (after `sku`). Do **not** add `cost_price`.
-- Modify: `src/Http/Seller/SellerCatalogProjection.php` — add `'cost_price'` and `'barcode'` to `VARIANT_FIELDS` (after `sku`), so a seller sees their own variant's cost and barcode; extend `SellerCatalogShapeTest` (P3) to match. `commission_*` stays out.
+- ~~Modify `SellerCatalogProjection::VARIANT_FIELDS`~~ — done in T3 (`cost_price`, `barcode`; `SellerCatalogShapeTest` updated). `commission_*` stays out.
 - Test: `tests/Integration/Http/CostLeakCatalogTest.php`
 
 - [ ] **Step 1: Failing tests** — seed a product whose variant has `cost_price = 400`, `barcode = '5012345678900'`:
@@ -263,6 +275,8 @@ Assert on the raw JSON string (`assertStringNotContainsString('"cost_price"', $r
 - [ ] **Step 2: Run** → the barcode assertions FAIL; the cost assertions already pass (allowlists). **Step 3: Implement.** **Step 4: Run** → PASS.
 
 **══ Checkpoint B** — focus in the table; owner confirms the seller PATCH route (T3).
+
+> **Checkpoint B review outcome (2026-12-03):** the independent review found that reassignment kept `cost_price`, so a new owner saw the previous owner's cost. Owner decision: clear it. `SellerAttributionService::assign()` now calls `VariantRepository::clearCostForProduct()` after the owner write, under the same lock, only when the owner actually changes. Tests: `SellerReassignmentCostTest` (5; the three clearing tests fail with the call removed). Spec §5.1 and CHANGELOG `[Unreleased]` updated. T12 adds to those `[Unreleased]` entries rather than writing them from scratch.
 
 ### Task 5: Order-line cost snapshot
 
