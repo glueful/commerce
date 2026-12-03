@@ -47,6 +47,9 @@ use Glueful\Validation\ValidationException;
  */
 final class InventoryService
 {
+    /** `commerce_stock_movements.note` is `string(255)`. */
+    private const NOTE_MAX_LENGTH = 255;
+
     public function __construct(
         private StockRepository $stock,
         private CurrentTenantResolver $tenants,
@@ -95,11 +98,13 @@ final class InventoryService
         int $delta,
         string $reason = 'adjustment',
         ?string $reference = null,
+        ?string $note = null,
+        ?int $unitCost = null,
     ): int {
         $tenant = $this->tenants->tenantUuid($context);
         $this->requireSellerOwnedVariant($context, $tenant, $sellerUuid, $variantUuid);
 
-        return $this->adjust($context, $variantUuid, $delta, $reason, $reference);
+        return $this->adjust($context, $variantUuid, $delta, $reason, $reference, null, $note, $unitCost);
     }
 
     /**
@@ -136,8 +141,19 @@ final class InventoryService
         string $reason = 'adjustment',
         ?string $reference = null,
         ?string $locationUuid = null,
+        ?string $note = null,
+        ?int $unitCost = null,
     ): int {
-        return $this->adjustAt($context, $variantUuid, $delta, $reason, $reference, $locationUuid)['quantity'];
+        return $this->adjustAt(
+            $context,
+            $variantUuid,
+            $delta,
+            $reason,
+            $reference,
+            $locationUuid,
+            $note,
+            $unitCost
+        )['quantity'];
     }
 
     /**
@@ -146,7 +162,19 @@ final class InventoryService
      * `location_uuid`. A negative delta the location cannot cover is a 422 on
      * `quantity`, and nothing is written.
      *
+     * Manual-adjustment rules (cost/barcode/write-off spec §5.3/§5.4), checked before
+     * anything is written: `$reason` must be a manual reason (a system reason is
+     * "reserved for Commerce"), bound to the sign of `$delta`; `$unitCost` (a receipt
+     * cost) only with `received` and `>= 0`; `$note` is trimmed, blank becomes null,
+     * at most 255 characters. Each refusal is a 422 on that field. The movement carries
+     * `$unitCost` when given, otherwise the variant's `cost_price`; `cost_price` itself
+     * is never written.
+     *
      * @return array{quantity: int, location_quantity: int, location_uuid: string}
+     * @throws ValidationException 422 on `reason`, `delta`, `unit_cost`, `note`,
+     *         `location_uuid` or `quantity`
+     * @throws StockReasonConfigurationException `commerce.stock.adjustment_reasons` is
+     *         invalid: manual adjustments fail closed until it is fixed
      */
     public function adjustAt(
         ApplicationContext $context,
@@ -155,7 +183,11 @@ final class InventoryService
         string $reason = 'adjustment',
         ?string $reference = null,
         ?string $locationUuid = null,
+        ?string $note = null,
+        ?int $unitCost = null,
     ): array {
+        $note = $this->validateManualAdjustment($context, $delta, $reason, $note, $unitCost);
+        $cost = $unitCost === null ? MovementCost::fromVariant() : MovementCost::of($unitCost);
         $tenant = $this->tenants->tenantUuid($context);
 
         // StockWriteScope, never db()->transaction(): standalone it opens the outermost
@@ -171,7 +203,9 @@ final class InventoryService
             $delta,
             $reason,
             $reference,
-            $locationUuid
+            $locationUuid,
+            $note,
+            $cost
         ): array {
             // Resolved once and passed down. Stock arriving (delta > 0) is a receipt: an
             // explicit location is share-locked until commit so it cannot be archived
@@ -207,7 +241,17 @@ final class InventoryService
                 );
             }
 
-            $this->stock->recordMovement($context, $tenant, $variantUuid, $delta, $reason, $reference, $location);
+            $this->stock->recordMovement(
+                $context,
+                $tenant,
+                $variantUuid,
+                $delta,
+                $reason,
+                $reference,
+                $location,
+                $cost,
+                $note
+            );
 
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
             $locationQuantity = $this->stock->quantity($context, $tenant, $variantUuid, $location);
@@ -223,6 +267,79 @@ final class InventoryService
                 'location_uuid' => $location,
             ];
         });
+    }
+
+    /**
+     * The {@see self::adjustAt()} rules (spec §5.4), run before any write. Returns the
+     * normalised note (trimmed; blank is null).
+     *
+     * @throws ValidationException
+     * @throws StockReasonConfigurationException
+     */
+    private function validateManualAdjustment(
+        ApplicationContext $context,
+        int $delta,
+        string $reason,
+        ?string $note,
+        ?int $unitCost
+    ): ?string {
+        $reasons = $this->stockReasons($context);
+
+        if ($reasons->isSystem($reason)) {
+            throw ValidationException::forField('reason', "The reason '{$reason}' is reserved for Commerce.");
+        }
+        if (!$reasons->isManual($reason)) {
+            throw ValidationException::forField('reason', 'Unknown stock adjustment reason.');
+        }
+
+        $direction = $reasons->direction($reason);
+        if ($direction === StockReasons::DIRECTION_INCREASE && $delta <= 0) {
+            throw ValidationException::forField('delta', "The reason '{$reason}' needs a positive delta.");
+        }
+        if ($direction === StockReasons::DIRECTION_DECREASE && $delta >= 0) {
+            throw ValidationException::forField('delta', "The reason '{$reason}' needs a negative delta.");
+        }
+
+        if ($unitCost !== null) {
+            if ($reason !== 'received') {
+                throw ValidationException::forField('unit_cost', "A unit cost is only accepted with 'received'.");
+            }
+            if ($unitCost < 0) {
+                throw ValidationException::forField('unit_cost', 'The unit cost cannot be negative.');
+            }
+        }
+
+        if ($note === null) {
+            return null;
+        }
+        $note = trim($note);
+        if ($note === '') {
+            return null;
+        }
+        if (mb_strlen($note) > self::NOTE_MAX_LENGTH) {
+            throw ValidationException::forField('note', 'The note may not be longer than 255 characters.');
+        }
+
+        return $note;
+    }
+
+    /**
+     * The registered {@see StockReasons} (the provider's shared factory) when the
+     * container has one, else built from config. Resolved per adjustment, never cached
+     * here: with an invalid config the factory keeps throwing, so adjustments fail
+     * closed until the config is fixed.
+     */
+    private function stockReasons(ApplicationContext $context): StockReasons
+    {
+        $container = container($context);
+        if ($container->has(StockReasons::class)) {
+            $reasons = $container->get(StockReasons::class);
+            if ($reasons instanceof StockReasons) {
+                return $reasons;
+            }
+        }
+
+        return StockReasons::fromContext($context);
     }
 
     /**
@@ -339,7 +456,15 @@ final class InventoryService
             }
 
             $transferUuid = (string) $claim['transfer']['uuid'];
+            // Movement cost (spec §5.3): each variant's cost is resolved ONCE, in one read
+            // over the whole transfer, and both movements of its pair carry that value.
+            $costs = $this->stock->costPrices(
+                $context,
+                $tenant,
+                array_map(static fn (array $line): string => $line['variant_uuid'], $normalized)
+            );
             foreach ($normalized as $line) {
+                $cost = MovementCost::of($costs[$line['variant_uuid']] ?? null);
                 $this->stock->recordMovement(
                     $context,
                     $tenant,
@@ -347,7 +472,8 @@ final class InventoryService
                     -$line['quantity'],
                     'transfer_out',
                     $transferUuid,
-                    $from
+                    $from,
+                    $cost
                 );
                 $this->stock->recordMovement(
                     $context,
@@ -356,7 +482,8 @@ final class InventoryService
                     $line['quantity'],
                     'transfer_in',
                     $transferUuid,
-                    $to
+                    $to,
+                    $cost
                 );
             }
 

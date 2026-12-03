@@ -33,6 +33,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminOrderController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminProductController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminVariantLookupController;
 use Glueful\Extensions\Commerce\Http\DTOs\StockAdjustmentData;
 use Glueful\Extensions\Commerce\Http\DTOs\StockLocationListQuery;
 use Glueful\Extensions\Commerce\Http\Storefront\CartController;
@@ -48,6 +49,7 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockLevelStore;
+use Glueful\Extensions\Commerce\Inventory\StockReasons;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Orders\CheckoutService;
@@ -98,6 +100,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             AdminStockController::class,
             AdminDiscountController::class,
             AdminOrderController::class,
+            AdminVariantLookupController::class,
             ] as $id
         ) {
             self::assertArrayHasKey('factory', $services[$id], "Missing factory: {$id}");
@@ -266,6 +269,8 @@ final class ServiceProviderWiringTest extends CommerceTestCase
                 StockLevelStore::class,
                 StockRepository::class,
                 InventoryService::class,
+                // Cost/barcode/write-off Task 6: built from commerce.stock.adjustment_reasons.
+                StockReasons::class,
                 AdminStockController::class,
                 AdminStockLocationController::class,
                 // Widened in Task 6 to take the StockLocationResolver.
@@ -365,6 +370,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             CatalogService::class,
             StockRepository::class,
             InventoryService::class,
+            StockReasons::class,
             DiscountRepository::class,
             DiscountService::class,
             PricingEngine::class,
@@ -390,6 +396,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             AdminStockController::class,
             AdminDiscountController::class,
             AdminOrderController::class,
+            AdminVariantLookupController::class,
             // Stock locations (1.15.0).
             StockLevelStore::class,
             StockLocationRepository::class,

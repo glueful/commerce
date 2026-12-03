@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Marketplace;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
+use Glueful\Extensions\Commerce\Catalog\VariantRepository;
 use Glueful\Extensions\Commerce\Events\SellerProductAdopted;
 use Glueful\Extensions\Commerce\Events\SellerProductTransferred;
 use Glueful\Http\Exceptions\Client\NotFoundException;
@@ -44,7 +45,11 @@ use Glueful\Validation\ValidationException;
  *    in-tenant (422 {@see ValidationException} otherwise) and `active` (409
  *    {@see SellerAttributionException} otherwise).
  * 7. Write `seller_uuid` on the claimed product (the step-4 claim already
- *    bumped `catalog_revision` exactly once).
+ *    bumped `catalog_revision` exactly once). When the owner actually
+ *    changes, clear every variant's `cost_price` in the same transaction:
+ *    a cost is private to the product's owner (design spec §5.1), so the
+ *    new owner never sees the previous owner's cost. `barcode` is public
+ *    and kept.
  *
  * The matching {@see SellerProductAdopted}/{@see SellerProductTransferred}
  * audit event is dispatched AFTER commit, mirroring
@@ -74,7 +79,9 @@ final class SellerAttributionService
         private ProductRepository $products,
         ?callable $afterSnapshotHook = null,
         private ?SellerWebhookOutboxPublisher $webhooks = null,
+        private ?VariantRepository $variants = null,
     ) {
+        $this->variants ??= new VariantRepository();
         $this->afterSnapshotHook = $afterSnapshotHook ?? static function (
             ApplicationContext $context,
             string $tenant,
@@ -142,6 +149,9 @@ final class SellerAttributionService
             }
 
             $this->products->update($c, $tenant, $productUuid, ['seller_uuid' => $targetSellerUuid]);
+            if ($currentSource !== $targetSellerUuid) {
+                $this->variants->clearCostForProduct($c, $tenant, $productUuid);
+            }
 
             $updated = $this->products->findLiveByUuid($c, $tenant, $productUuid);
             if ($updated === null) {

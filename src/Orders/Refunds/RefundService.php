@@ -8,6 +8,7 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Events\RefundCompleted;
 use Glueful\Extensions\Commerce\Events\RefundFailed;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\LedgerPostingService;
@@ -848,7 +849,8 @@ SQL,
                     StockRepository::lineLocation($orderLine),
                     'refund_restock',
                     (string) $refund['uuid'],
-                    true
+                    true,
+                    MovementCost::ofLine($orderLine)
                 )
             ) {
                 throw new ConcurrentRefundException('Stock state changed during refund; retry.');

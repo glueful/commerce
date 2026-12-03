@@ -1,0 +1,13 @@
+[
+    {
+        "method": "GET",
+        "path": "/commerce/admin/variants/lookup",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminVariantLookupController",
+        "action": "lookup",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    }
+]

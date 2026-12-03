@@ -26,6 +26,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminVariantLookupController;
 use Glueful\Routing\Router;
 
 /**
@@ -87,6 +88,9 @@ final class AdminRouteCatalog
                 'bulkStatus', 'manage', 'bulk', 'products'],
             ['variants.bulk_price', 'POST', '/variants/bulk-price', AdminProductController::class,
                 'bulkPrice', 'manage', 'bulk', 'products'],
+            // Cost/barcode/write-off Task 10 (spec §5.6): the admin scan lookup.
+            ['variants.lookup', 'GET', '/variants/lookup', AdminVariantLookupController::class,
+                'lookup', 'view', 'json', 'products'],
             // — Digital downloads —
             ['variants.downloads.index', 'GET', '/variants/{uuid}/downloads', AdminDownloadController::class,
                 'index', 'view', 'json', 'downloads'],

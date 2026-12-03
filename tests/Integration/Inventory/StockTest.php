@@ -29,14 +29,14 @@ final class StockTest extends CommerceTestCase
         $repository->ensureRow($this->context, '', 'var000000002', true);
         $service = new InventoryService($repository, new SentinelTenantResolver());
 
-        $quantity = $service->adjust($this->context, 'var000000002', 5, 'restock');
+        $quantity = $service->adjust($this->context, 'var000000002', 5, 'received');
 
         self::assertSame(5, $quantity);
         $movements = $this->connection->table('commerce_stock_movements')
             ->where('variant_uuid', '=', 'var000000002')
             ->get();
         self::assertCount(1, $movements);
-        self::assertSame('restock', $movements[0]['reason']);
+        self::assertSame('received', $movements[0]['reason']);
     }
 
     public function testAdjustBelowZeroRejected(): void

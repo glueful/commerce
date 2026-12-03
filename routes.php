@@ -374,6 +374,8 @@ if ($marketplaceEnabled) {
             ->middleware($catalogWrite);
         $router->post('/{sellerUuid}/products/{uuid}/variants', [SellerCatalogController::class, 'storeVariant'])
             ->middleware($catalogWrite);
+        $router->patch('/{sellerUuid}/variants/{variantUuid}', [SellerCatalogController::class, 'updateVariant'])
+            ->middleware($catalogWrite);
 
         $router->get('/{sellerUuid}/variants/{variantUuid}/stock', [SellerInventoryController::class, 'show'])
             ->middleware($inventoryRead);

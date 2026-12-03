@@ -19,6 +19,7 @@ use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
+use Glueful\Extensions\Commerce\Shipping\ShippingQuoteLines;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Support\EmailNormalizer;
 use Glueful\Extensions\Commerce\Tax\DiscountAllocation;
@@ -67,7 +68,8 @@ use Glueful\Validation\ValidationException;
  *    computation, via {@see self::classify()}; they steer quoting, never price.)
  *
  * 4. **Closed eligibility, one authority.** Digital and marketplace-partitioned
- *    purchasables are typed rejections at mutation time via
+ *    purchasables, archived products and non-active variants are typed
+ *    rejections at mutation time via
  *    {@see DraftLineEligibility} -- the SAME class, and therefore the same
  *    closed reason strings, the admin product search publishes per row. The
  *    marketplace input is the ORDER-level composition
@@ -568,10 +570,11 @@ final class DraftOrderService
      * `addons`-keyed failure is a genuine input error and passes through as an
      * ordinary 422.
      *
-     * `digital` and `marketplace` are NOT the resolver's business (a digital
-     * variant is perfectly purchasable through storefront checkout) -- they are
-     * draft-specific rejections decided here, from the resolved line's own
-     * `type`/`sellerUuid` plus the order-level partitioning decision.
+     * `digital`, `marketplace` and the sellable rule (an `archived` product or a
+     * non-`active` variant -> `unavailable`) are NOT the resolver's business (the
+     * resolver is shared with storefront checkout) -- they are draft-specific
+     * rejections decided here, from the resolved line's own
+     * `type`/`sellerUuid`/statuses plus the order-level partitioning decision.
      *
      * @param list<array<string,mixed>> $selections
      */
@@ -850,7 +853,8 @@ final class DraftOrderService
         bool $strict
     ): ?ShippingQuote {
         $shippingAddress = is_array($addresses['shipping'] ?? null) ? $addresses['shipping'] : [];
-        foreach ($this->shipping->quote($context, $lines, $shippingAddress) as $option) {
+        $providerLines = ShippingQuoteLines::forProvider($lines);
+        foreach ($this->shipping->quote($context, $providerLines, $shippingAddress) as $option) {
             if ($option->id === $methodId) {
                 return $option;
             }
@@ -1284,6 +1288,10 @@ final class DraftOrderService
      * never carry a marketplace line in the first place ({@see
      * DraftLineEligibility::MARKETPLACE}).
      *
+     * `unit_cost` is ADVISORY here like the rest (design spec §5.2): the
+     * variant's cost when the line was last resolved. Finalization overwrites
+     * it with the authoritative value; after that it never changes.
+     *
      * @return array<string,mixed>
      */
     private function lineChanges(ResolvedLine $resolved): array
@@ -1296,6 +1304,7 @@ final class DraftOrderService
             'quantity' => $resolved->quantity,
             'line_total' => $resolved->unitPrice * $resolved->quantity,
             'addons' => $resolved->addons === [] ? null : json_encode($resolved->addons, JSON_THROW_ON_ERROR),
+            'unit_cost' => $resolved->unitCost,
         ];
     }
 

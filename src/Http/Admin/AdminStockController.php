@@ -60,11 +60,20 @@ final class AdminStockController
             . '`location_quantity` its level afterwards. An untracked variant has no per-location levels, so its '
             . '`location_quantity` is always 0 while `quantity` still reflects the adjustment. An unknown, '
             . 'another tenant\'s or an archived `location_uuid` is a 422 on `location_uuid`; a negative delta the '
-            . 'location cannot cover is a 422 on `quantity`.',
+            . 'location cannot cover is a 422 on `quantity`. `reason` must be a manual reason (built-in or '
+            . 'configured); a system reason or an unknown one is a 422 on `reason`, and a direction-bound reason '
+            . 'with a delta of the wrong sign a 422 on `delta`. `unit_cost` (a receipt cost, `>= 0`) is accepted '
+            . 'only with `received` and is stored on the movement, never on the variant\'s `cost_price`. `note` '
+            . 'is optional free text (trimmed, at most 255 characters). While '
+            . '`commerce.stock.adjustment_reasons` is invalid, every adjustment is refused with a 500 and nothing '
+            . 'is written.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Stock adjusted')]
-    #[ApiResponse(422, description: 'Validation failed (including an unknown or archived location_uuid)')]
+    #[ApiResponse(
+        422,
+        description: 'Validation failed (reason, delta, unit_cost, note, or an unknown or archived location_uuid)'
+    )]
     public function adjust(StockAdjustmentData $input, Request $request, string $variantUuid): Response
     {
         try {
@@ -74,7 +83,9 @@ final class AdminStockController
                 $input->delta,
                 $input->reason,
                 $input->reference_uuid,
-                $input->location_uuid
+                $input->location_uuid,
+                $input->note,
+                $input->unit_cost
             );
 
             return Response::success([
@@ -146,8 +157,12 @@ final class AdminStockController
     #[ApiOperation(
         summary: 'List stock movements',
         description: 'Read-only stock movement history, newest first. Each row is '
-            . '`{uuid, variant_uuid, location_uuid, delta, reason, reference_uuid, created_at}`; a transfer writes '
-            . 'a `transfer_out` and a `transfer_in` row per line with `reference_uuid` = the transfer uuid.',
+            . '`{uuid, variant_uuid, location_uuid, delta, reason, reference_uuid, unit_cost, note, created_at}`; '
+            . '`unit_cost` is the cost snapshot written with the movement (null when unknown) and `note` the '
+            . 'manual-adjustment note. A transfer writes a `transfer_out` and a `transfer_in` row per line with '
+            . '`reference_uuid` = the transfer uuid. `write_off=1` returns only write-off reasons (built-in plus '
+            . 'configured), combined with the other filters; while `commerce.stock.adjustment_reasons` is invalid '
+            . 'that filter fails (500) and the unfiltered history still works.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Stock movements retrieved')]
@@ -165,6 +180,7 @@ final class AdminStockController
                 'reason' => $query->reason,
                 'from' => $query->from,
                 'to' => $query->to,
+                'write_off' => $query->write_off,
             ],
             $page,
             $perPage

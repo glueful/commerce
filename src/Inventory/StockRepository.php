@@ -695,6 +695,10 @@ SQL,
      * `$checked` selects the affected-row-checked increment (refunds); the
      * result is `false` only when that checked increment failed, in which case
      * no movement is written.
+     *
+     * `$cost` (design spec §5.3) is passed through to {@see self::recordMovement()}:
+     * release and refund-restock callers pass the order line's snapshot
+     * ({@see MovementCost::ofLine()}), so the movement carries the line's cost.
      */
     public function restock(
         ApplicationContext $context,
@@ -704,7 +708,8 @@ SQL,
         ?string $lineLocationUuid,
         string $reason,
         string $referenceUuid,
-        bool $checked = false
+        bool $checked = false,
+        ?MovementCost $cost = null,
     ): bool {
         return (bool) StockWriteScope::run(
             $context,
@@ -716,7 +721,8 @@ SQL,
                 $lineLocationUuid,
                 $reason,
                 $referenceUuid,
-                $checked
+                $checked,
+                $cost
             ): bool {
                 // Resolved once, here, share-locked (the line location, or the default it
                 // falls back to). When it fell back, the default is passed down so a needed
@@ -747,7 +753,8 @@ SQL,
                     $quantity,
                     $reason,
                     $referenceUuid,
-                    $destination
+                    $destination,
+                    $cost
                 );
 
                 return true;
@@ -755,6 +762,18 @@ SQL,
         );
     }
 
+    /**
+     * The single movement writer. `unit_cost` and `note` (design spec §5.3, §5.4) are
+     * written here once and never rewritten:
+     * - `$cost` null means {@see MovementCost::fromVariant()}: one tenant-scoped read of
+     *   the variant's current `cost_price`. Callers with a snapshot (order lines,
+     *   transfers, receipts) pass {@see MovementCost::of()} and no read happens. Unknown
+     *   cost is NULL, never 0.
+     * - `$note` is free text for manual adjustments only; system movements pass none.
+     * - A system reason ({@see StockReasons::SYSTEM}) must pass its snapshot explicitly: the
+     *   variant's current cost is the wrong source for those movements, so a missing `$cost`
+     *   is a programming error, not a silent fallback.
+     */
     public function recordMovement(
         ApplicationContext $context,
         string $tenant,
@@ -763,7 +782,19 @@ SQL,
         string $reason,
         ?string $referenceUuid = null,
         ?string $locationUuid = null,
+        ?MovementCost $cost = null,
+        ?string $note = null,
     ): void {
+        if ($cost === null && in_array($reason, StockReasons::SYSTEM, true)) {
+            throw new \LogicException(
+                "A '{$reason}' movement must pass its cost snapshot explicitly (MovementCost::of/ofLine)."
+            );
+        }
+        $cost ??= MovementCost::fromVariant();
+        $unitCost = $cost->fromVariant
+            ? ($this->costPrices($context, $tenant, [$variantUuid])[$variantUuid] ?? null)
+            : $cost->unitCost;
+
         db($context)->table('commerce_stock_movements')->insert([
             'uuid' => Utils::generateNanoID(),
             'tenant_uuid' => $tenant,
@@ -772,7 +803,37 @@ SQL,
             'reason' => $reason,
             'reference_uuid' => $referenceUuid,
             'location_uuid' => $locationUuid ?? $this->locations->defaultFor($context, $tenant),
+            'unit_cost' => $unitCost,
+            'note' => $note,
         ]);
+    }
+
+    /**
+     * Current `cost_price` of each variant, in ONE tenant-scoped `IN` read (a transfer's
+     * once-per-variant snapshot, spec §5.3). A variant without a cost, or not found for
+     * this tenant, maps to `null` -- never 0.
+     *
+     * @param list<string> $variantUuids
+     * @return array<string,?int> keyed by variant uuid
+     */
+    public function costPrices(ApplicationContext $context, string $tenant, array $variantUuids): array
+    {
+        $variantUuids = array_values(array_unique($variantUuids));
+        if ($variantUuids === []) {
+            return [];
+        }
+
+        $costs = array_fill_keys($variantUuids, null);
+        $rows = db($context)->table('commerce_variants')
+            ->select(['uuid', 'cost_price'])
+            ->where('tenant_uuid', '=', $tenant)
+            ->whereIn('uuid', $variantUuids)
+            ->get();
+        foreach ($rows as $row) {
+            $costs[(string) $row['uuid']] = $row['cost_price'] === null ? null : (int) $row['cost_price'];
+        }
+
+        return $costs;
     }
 
     /**

@@ -68,6 +68,25 @@ final class VariantRepository
         return $row === null ? null : $this->decodeJson($row);
     }
 
+    /**
+     * Every variant of this tenant carrying exactly `$barcode` (admin scan lookup, design spec
+     * §5.6), served by the `(tenant_uuid, barcode)` index from migration 025. A list, not a row:
+     * barcodes are deliberately not unique, because two marketplace sellers can sell the same
+     * manufacturer item under one GTIN. Ordered by insertion so a till sees a stable order.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function findByBarcode(ApplicationContext $context, string $tenant, string $barcode): array
+    {
+        $rows = db($context)->table('commerce_variants')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('barcode', '=', $barcode)
+            ->orderBy('id', 'ASC')
+            ->get();
+
+        return array_map(fn (array $row): array => $this->decodeJson($row), $rows);
+    }
+
     /** @return list<array<string,mixed>> */
     public function forProduct(ApplicationContext $context, string $tenant, string $productUuid): array
     {
@@ -141,6 +160,20 @@ final class VariantRepository
         }
 
         return $grouped;
+    }
+
+    /**
+     * Clears `cost_price` on every variant of a product (design spec §5.1): a cost is private
+     * to the product's owner, so it is cleared when ownership moves. Only rows that carry a
+     * cost are touched.
+     */
+    public function clearCostForProduct(ApplicationContext $context, string $tenant, string $productUuid): void
+    {
+        db($context)->table('commerce_variants')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('product_uuid', '=', $productUuid)
+            ->whereNotNull('cost_price')
+            ->update(['cost_price' => null, 'updated_at' => db($context)->getDriver()->formatDateTime()]);
     }
 
     /** @param array<string,mixed> $changes */

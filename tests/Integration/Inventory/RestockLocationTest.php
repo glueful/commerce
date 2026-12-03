@@ -9,6 +9,7 @@ use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Invoices\ConfigSellerIdentityProvider;
 use Glueful\Extensions\Commerce\Orders\ExpiryService;
@@ -159,7 +160,16 @@ final class RestockLocationTest extends CommerceTestCase
 
         foreach ([null, $wh2] as $lineLocation) {
             try {
-                $this->stock->restock($this->context, '', self::VARIANT, 2, $lineLocation, 'release', 'ref-r4');
+                $this->stock->restock(
+                    $this->context,
+                    '',
+                    self::VARIANT,
+                    2,
+                    $lineLocation,
+                    'release',
+                    'ref-r4',
+                    cost: MovementCost::of(null)
+                );
                 self::fail('Expected the archived default to be refused.');
             } catch (\Glueful\Validation\ValidationException $e) {
                 self::assertSame(['location_uuid' => ['Location is archived.']], $e->errors());
@@ -186,7 +196,17 @@ final class RestockLocationTest extends CommerceTestCase
 
         foreach (['rstuntrack01', 'rstnorow0001'] as $variant) {
             self::assertFalse(
-                $this->stock->restock($this->context, '', $variant, 2, null, 'refund_restock', 'ref-c1', true),
+                $this->stock->restock(
+                    $this->context,
+                    '',
+                    $variant,
+                    2,
+                    null,
+                    'refund_restock',
+                    'ref-c1',
+                    true,
+                    MovementCost::of(null)
+                ),
                 $variant
             );
         }
@@ -196,7 +216,16 @@ final class RestockLocationTest extends CommerceTestCase
         self::assertSame([], $this->stock->levels($this->context, '', 'rstuntrack01'));
 
         self::assertTrue(
-            $this->stock->restock($this->context, '', 'rstuntrack01', 2, null, 'release', 'ref-c1-control')
+            $this->stock->restock(
+                $this->context,
+                '',
+                'rstuntrack01',
+                2,
+                null,
+                'release',
+                'ref-c1-control',
+                cost: MovementCost::of(null)
+            )
         );
         self::assertSame(1, $this->movementsFor('ref-c1-control'));
         self::assertSame(2, $this->stock->quantity($this->context, '', 'rstuntrack01'));
@@ -218,7 +247,16 @@ final class RestockLocationTest extends CommerceTestCase
 
         foreach ([$archived => 'ref-c2-archived', $gone => 'ref-c2-gone'] as $lineLocation => $reference) {
             self::assertTrue(
-                $this->stock->restock($this->context, '', self::VARIANT, 3, $lineLocation, 'release', $reference)
+                $this->stock->restock(
+                    $this->context,
+                    '',
+                    self::VARIANT,
+                    3,
+                    $lineLocation,
+                    'release',
+                    $reference,
+                    cost: MovementCost::of(null)
+                )
             );
             $movement = $this->connection->table('commerce_stock_movements')
                 ->where('reference_uuid', '=', $reference)

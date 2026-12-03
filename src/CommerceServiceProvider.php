@@ -76,6 +76,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
+use Glueful\Extensions\Commerce\Http\Admin\AdminVariantLookupController;
 use Glueful\Extensions\Commerce\Http\Admin\MarketplaceAdminController;
 use Glueful\Extensions\Commerce\Http\Middleware\InteractiveSessionMiddleware;
 use Glueful\Extensions\Commerce\Http\Middleware\SellerMemberMiddleware;
@@ -103,6 +104,8 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationService;
 use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockLevelStore;
+use Glueful\Extensions\Commerce\Inventory\StockReasonConfigurationException;
+use Glueful\Extensions\Commerce\Inventory\StockReasons;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferRepository;
 use Glueful\Extensions\Commerce\Mail\CommerceMailer;
@@ -352,6 +355,10 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             InventoryService::class => [
                 'factory' => [self::class, 'makeInventoryService'],
+                'shared' => true,
+            ],
+            StockReasons::class => [
+                'factory' => [self::class, 'makeStockReasons'],
                 'shared' => true,
             ],
             DiscountRepository::class => [
@@ -815,6 +822,11 @@ final class CommerceServiceProvider extends ServiceProvider
                 'factory' => [self::class, 'makeAdminStockController'],
                 'shared' => true,
             ],
+            // Cost/barcode/write-off Task 10 (spec §5.6): the admin scan lookup.
+            AdminVariantLookupController::class => [
+                'factory' => [self::class, 'makeAdminVariantLookupController'],
+                'shared' => true,
+            ],
             AdminStockLocationController::class => [
                 'factory' => [self::class, 'makeAdminStockLocationController'],
                 'shared' => true,
@@ -1174,6 +1186,28 @@ final class CommerceServiceProvider extends ServiceProvider
             self::makeOptionalLogger($container),
             $container->get(StockLevelStore::class)
         );
+    }
+
+    /**
+     * Manual/system/write-off reason sets (cost/barcode/write-off spec §5.4).
+     * Throws {@see StockReasonConfigurationException} on invalid config; boot()
+     * resolves the same config once so that fails boot outside production, and
+     * in production every resolution keeps throwing, so manual adjustments fail
+     * closed until the config is fixed.
+     */
+    public static function makeStockReasons(ContainerInterface $container): StockReasons
+    {
+        $context = $container->get(ApplicationContext::class);
+        if (!$context instanceof ApplicationContext) {
+            throw new \RuntimeException('ApplicationContext service is required to resolve stock reasons.');
+        }
+
+        return self::stockReasonsFromConfig($context);
+    }
+
+    private static function stockReasonsFromConfig(ApplicationContext $context): StockReasons
+    {
+        return StockReasons::fromContext($context);
     }
 
     public static function makeInventoryService(ContainerInterface $container): InventoryService
@@ -1764,6 +1798,19 @@ final class CommerceServiceProvider extends ServiceProvider
             $container->get(StockTransferRepository::class),
             $container->get(StockMovementRepository::class),
             self::tenantResolver($container)
+        );
+    }
+
+    public static function makeAdminVariantLookupController(
+        ContainerInterface $container
+    ): AdminVariantLookupController {
+        return new AdminVariantLookupController(
+            $container->get(ApplicationContext::class),
+            $container->get(VariantRepository::class),
+            $container->get(ProductRepository::class),
+            $container->get(StockRepository::class),
+            self::tenantResolver($container),
+            $container->get(MarketplaceMode::class)
         );
     }
 
@@ -2398,6 +2445,19 @@ final class CommerceServiceProvider extends ServiceProvider
             }
         } catch (\Throwable $e) {
             error_log('[Commerce] Failed to register tenant tables: ' . $e->getMessage());
+            if ($this->bootEnv() !== 'production') {
+                throw $e;
+            }
+        }
+
+        try {
+            // Validate commerce.stock.adjustment_reasons once (spec §5.4), through the
+            // same builder the StockReasons factory uses. Outside production an
+            // invalid config fails boot; in production it is only logged here, and
+            // every manual adjustment resolving StockReasons fails closed instead.
+            self::stockReasonsFromConfig($context);
+        } catch (\Throwable $e) {
+            error_log('[Commerce] Invalid stock adjustment reasons: ' . $e->getMessage());
             if ($this->bootEnv() !== 'production') {
                 throw $e;
             }

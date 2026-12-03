@@ -240,6 +240,8 @@ final class MarketplaceRegressionTest extends CommerceTestCase
      * Stock locations Task 8 (1.15.0): +10 `/commerce/admin/locations...` and
      * `/commerce/admin/stock/{transfers,movements}` endpoints, purely additive
      * through the SAME catalog and unrelated to the marketplace flag.
+     * Cost/barcode Task 10 (1.17.0): +1 `GET /commerce/admin/variants/lookup`, the admin
+     * scan lookup, additive through the SAME catalog and unrelated to the marketplace flag.
      *
      * @var list<string>
      */
@@ -316,6 +318,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         'GET /commerce/admin/tags/{uuid}',
         'GET /commerce/admin/tax/rates',
         'GET /commerce/admin/tax/rates/{uuid}',
+        'GET /commerce/admin/variants/lookup',
         'GET /commerce/admin/variants/{uuid}/downloads',
         'GET /commerce/cart',
         'GET /commerce/categories',
@@ -418,7 +421,7 @@ final class MarketplaceRegressionTest extends CommerceTestCase
         sort($manifest);
 
         self::assertSame(self::PRE_MV1_ROUTE_MANIFEST, $manifest);
-        self::assertCount(157, $manifest);
+        self::assertCount(158, $manifest);
 
         foreach ($manifest as $route) {
             self::assertDoesNotMatchRegularExpression('#^\S+ /commerce/admin/marketplace#', $route);

@@ -267,6 +267,20 @@ return [
         ],
     ],
 
+    'stock' => [
+        // App-defined manual stock-adjustment reasons, added to the built-in set
+        // (cost/barcode/write-off design spec §5.4), validated by
+        // Glueful\Extensions\Commerce\Inventory\StockReasons. Each name is
+        // [a-z0-9_], at most 24 characters, and may not reuse a system or built-in
+        // reason; `direction` (required) is increase|decrease|either; `write_off`
+        // (optional, default false) is allowed only with `decrease`. Example:
+        //   'sample'  => ['direction' => 'decrease', 'write_off' => true],
+        //   'recount' => ['direction' => 'either'],
+        // Invalid config fails boot outside production; in production it fails
+        // closed: every manual adjustment refuses with the error until it is fixed.
+        'adjustment_reasons' => [],
+    ],
+
     'reports' => [
         // Woo-parity default (Layer 5 design spec decision 10); 0..100000, validated by
         // Glueful\Extensions\Commerce\Reports\StockThreshold.

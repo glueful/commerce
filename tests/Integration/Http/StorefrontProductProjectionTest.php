@@ -25,8 +25,9 @@ use Symfony\Component\HttpFoundation\Response as HttpResponse;
  * rating rollup internals, tax_class, raw metadata, numeric ids, timestamps)
  * that must never leave the public surface. Products expose exactly
  * uuid/slug/name/description/type/options/created_at plus the derived
- * enrichments; variants expose exactly uuid/sku/option_values/price/
- * compare_at_price/currency/position/status/shipping_class_uuid/shipping_class.
+ * enrichments; variants expose exactly uuid/sku/barcode/option_values/price/
+ * compare_at_price/currency/position/status/shipping_class_uuid/shipping_class
+ * (never cost_price -- see CostLeakCatalogTest).
  */
 final class StorefrontProductProjectionTest extends CommerceTestCase
 {

@@ -147,7 +147,7 @@ final class SellerMiddlewareTest extends CommerceRouterTestCase
                 $userUuid,
                 'POST',
                 "/commerce/seller/{$seller['uuid']}/variants/{$variantUuid}/stock/adjust",
-                ['delta' => 1, 'reason' => 'matrix']
+                ['delta' => 1, 'reason' => 'adjustment']
             ));
 
             self::assertSame($status, $response->getStatusCode(), "inventory.write for {$userUuid}");

@@ -42,6 +42,19 @@ namespace Glueful\Extensions\Commerce\Orders;
  * (per-product `seller_uuid` presence, gated on the order already being
  * partitioned), not something this resolver can decide alone since it never
  * sees the whole cart/order in one call.
+ *
+ * `unitCost` is the variant's `cost_price` at the moment of resolution
+ * (design spec §5.2), copied onto the order line as its immutable
+ * `unit_cost` snapshot. `null` means the variant has no recorded cost --
+ * never coalesced to 0. Internal only: no shopper-facing projection
+ * carries it.
+ *
+ * `productStatus`/`variantStatus` are the raw `status` columns of the
+ * resolved product and variant. The resolver itself never acts on them (it
+ * is shared with storefront cart/checkout); the admin draft path feeds them
+ * to {@see DraftLineEligibility::sellable()}. New fields are appended with
+ * defaults so code constructing a line by position keeps working; the
+ * `'active'` default treats such a line as sellable, as before.
  */
 final readonly class ResolvedLine
 {
@@ -68,6 +81,9 @@ final readonly class ResolvedLine
         public ?int $commissionFixed,
         public bool $isDigital,
         public ?string $sellerUuid,
+        public ?int $unitCost = null,
+        public string $productStatus = 'active',
+        public string $variantStatus = 'active',
     ) {
     }
 }

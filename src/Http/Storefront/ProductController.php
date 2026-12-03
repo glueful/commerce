@@ -61,10 +61,12 @@ final class ProductController
      * Public variant allowlist. Variant `status` stays -- unlike the parent
      * product's constant-'active' status, variant status is functional for
      * option pickers. `shipping_class` is the derived slug added at projection.
+     * `barcode` is public; `cost_price` is operator/seller-private and never listed.
      */
     private const PUBLIC_VARIANT_FIELDS = [
         'uuid',
         'sku',
+        'barcode',
         'option_values',
         'price',
         'compare_at_price',

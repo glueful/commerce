@@ -17,6 +17,7 @@ use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Events\OrderPlaced;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\CheckoutConflictException;
@@ -34,6 +35,7 @@ use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxBreakdown;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Pricing\Totals;
+use Glueful\Extensions\Commerce\Shipping\ShippingQuoteLines;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Support\HttpsUrl;
 use Glueful\Extensions\Commerce\Support\TokenHasher;
@@ -133,7 +135,7 @@ final class CheckoutService
         $tenant = $this->tenants->tenantUuid($context);
         $lines = $this->carts->pricedLines($context, $cart);
         $discount = $this->discountForCart($context, $tenant, $cart);
-        $shippingOptions = $this->shipping->quote($context, $lines, $shippingAddress);
+        $shippingOptions = $this->shipping->quote($context, ShippingQuoteLines::forProvider($lines), $shippingAddress);
         $shippingQuote = $this->selectShipping($shippingOptions, $shippingMethodId);
         $preTax = $this->pricing->price($lines, $discount, $shippingQuote, null);
         $tax = $this->resolveTax($context, $lines, $discount, $preTax, $shippingAddress);
@@ -394,7 +396,9 @@ final class CheckoutService
                     -(int) $line['quantity'],
                     'order',
                     $orderUuid,
-                    $stockLocation
+                    $stockLocation,
+                    // The line's own snapshot (spec §5.3): movement cost == line cost.
+                    MovementCost::ofLine($line)
                 );
             }
         }
@@ -1093,7 +1097,7 @@ final class CheckoutService
         ?string $shippingMethodId,
     ): ?ShippingQuote {
         return $this->selectShipping(
-            $this->shipping->quote($context, $lines, $shippingAddress),
+            $this->shipping->quote($context, ShippingQuoteLines::forProvider($lines), $shippingAddress),
             $shippingMethodId
         );
     }

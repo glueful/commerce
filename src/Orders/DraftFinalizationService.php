@@ -15,6 +15,7 @@ use Glueful\Extensions\Commerce\Events\OrderPlaced;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationConflictException;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
@@ -23,6 +24,7 @@ use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Pricing\Totals;
+use Glueful\Extensions\Commerce\Shipping\ShippingQuoteLines;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Tax\DiscountAllocation;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
@@ -358,7 +360,9 @@ final class DraftFinalizationService
                 -$entry['resolved']->quantity,
                 'order',
                 $uuid,
-                $stockLocation
+                $stockLocation,
+                // The authoritative line snapshot written just above (spec §5.3).
+                MovementCost::of($entry['resolved']->unitCost)
             );
         }
 
@@ -655,7 +659,8 @@ final class DraftFinalizationService
         }
 
         $methodId = (string) $order['shipping_method'];
-        foreach ($this->shipping->quote($context, $lines, $this->shippingAddress($order)) as $option) {
+        $providerLines = ShippingQuoteLines::forProvider($lines);
+        foreach ($this->shipping->quote($context, $providerLines, $this->shippingAddress($order)) as $option) {
             if ($option->id === $methodId) {
                 return $option;
             }
@@ -886,6 +891,9 @@ final class DraftFinalizationService
      * finalized admin order can never be partitioned this cycle -- a marketplace
      * line is refused above.
      *
+     * `unit_cost` (design spec §5.2): the variant's cost at finalization
+     * replaces the draft's advisory value -- the last write it ever gets.
+     *
      * @return array<string,mixed>
      */
     private function lineChanges(ResolvedLine $resolved): array
@@ -898,6 +906,7 @@ final class DraftFinalizationService
             'quantity' => $resolved->quantity,
             'line_total' => $resolved->unitPrice * $resolved->quantity,
             'addons' => $resolved->addons === [] ? null : json_encode($resolved->addons, JSON_THROW_ON_ERROR),
+            'unit_cost' => $resolved->unitCost,
         ];
     }
 

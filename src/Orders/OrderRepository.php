@@ -676,6 +676,9 @@ SQL,
             'addons' => $addons === [] ? null : json_encode($addons, JSON_THROW_ON_ERROR),
             'downloads' => is_array($downloads) ? json_encode($downloads, JSON_THROW_ON_ERROR) : null,
             'stock_location_uuid' => isset($line['stock_location_uuid']) ? (string) $line['stock_location_uuid'] : null,
+            // Immutable cost snapshot (design spec §5.2): NULL when unknown, never 0.
+            'unit_cost' => array_key_exists('unit_cost', $line) && $line['unit_cost'] !== null
+                ? (int) $line['unit_cost'] : null,
         ];
     }
 

@@ -12,7 +12,8 @@ use Glueful\Extensions\Schema\StructuralVerifierInterface;
  * every table they create; 021 proves the NOT NULL constraints it enforces on
  * commerce_stock.quantity/tracked (nullability is read from the live catalog — column existence
  * cannot certify it); 022 proves the walk-in order columns AND the draft-attempt ledger table; 024 proves the
- * stock-location tables and the three location-stamp columns; 004_PrecreateDiscountRedemptionsOnMysql
+ * stock-location tables and the three location-stamp columns; 025 proves its five cost/barcode/note
+ * columns; 004_PrecreateDiscountRedemptionsOnMysql
  * proves the redemptions table on MySQL and has nothing to prove elsewhere (it does nothing there).
  * Unknown basenames are never adoptable.
  */
@@ -79,6 +80,7 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         $names[] = '021_EnforceStockQuantityTrackedNotNull.php';
         $names[] = '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php';
         $names[] = '024_CreateStockLocations.php';
+        $names[] = '025_AddCostBarcodeAndMovementDetail.php';
         sort($names);
         return $names;
     }
@@ -99,6 +101,7 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             '021_EnforceStockQuantityTrackedNotNull.php' => $this->stockColumnsAreNotNull($db),
             '022_AddWalkInOrderFieldsAndDraftAttemptLedger.php' => $this->walkInOrderShapePresent($db),
             '024_CreateStockLocations.php' => $this->stockLocationShapePresent($db),
+            '025_AddCostBarcodeAndMovementDetail.php' => $this->costBarcodeShapePresent($db),
             default => false,
         };
     }
@@ -145,6 +148,18 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         return $schema->hasColumn('commerce_stock_movements', 'location_uuid')
             && $schema->hasColumn('commerce_orders', 'stock_location_uuid')
             && $schema->hasColumn('commerce_order_lines', 'stock_location_uuid');
+    }
+
+    /** 025 adds five nullable columns; the lookup index is a performance aid, not a proof. */
+    private function costBarcodeShapePresent(Connection $db): bool
+    {
+        $schema = $db->getSchemaBuilder();
+
+        return $schema->hasColumn('commerce_variants', 'cost_price')
+            && $schema->hasColumn('commerce_variants', 'barcode')
+            && $schema->hasColumn('commerce_order_lines', 'unit_cost')
+            && $schema->hasColumn('commerce_stock_movements', 'unit_cost')
+            && $schema->hasColumn('commerce_stock_movements', 'note');
     }
 
     /** Nullability is a catalog fact — column existence cannot prove the 021 constraint. */

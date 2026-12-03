@@ -575,9 +575,13 @@ final class StorefrontOrderProjectionTest extends CommerceTestCase
         $line = $lines[0];
 
         // The operator surface keeps `uuid` deliberately: refund line attribution
-        // (CreateRefundData.lines[].order_line_uuid) is built from it.
+        // (CreateRefundData.lines[].order_line_uuid) is built from it. `unit_cost` is the
+        // operator-only cost snapshot (design spec §5.2).
         self::assertSame(
-            ['uuid', 'product_name', 'sku', 'quantity', 'unit_price', 'line_total', 'option_values', 'addons'],
+            [
+                'uuid', 'product_name', 'sku', 'quantity', 'unit_price', 'unit_cost',
+                'line_total', 'option_values', 'addons',
+            ],
             array_keys($line)
         );
         self::assertNotSame('', $line['uuid']);

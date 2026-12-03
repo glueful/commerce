@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerOrderRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerWebhookOutboxPublisher;
@@ -172,7 +173,8 @@ final class ExpiryService
                         (int) $line['quantity'],
                         StockRepository::lineLocation($line),
                         'release',
-                        (string) $locked['uuid']
+                        (string) $locked['uuid'],
+                        cost: MovementCost::ofLine($line)
                     );
                 }
 

@@ -95,7 +95,8 @@ final class CatalogService
     /**
      * The only `commerce_variants` columns a variant PATCH may write (the fields
      * {@see \Glueful\Extensions\Commerce\Http\DTOs\UpdateVariantData} documents).
-     * Identity (`id`, `uuid`, `tenant_uuid`, the parent `product_uuid`),
+     * `cost_price` and `barcode` are normalised by {@see VariantFieldRules} (an explicit null
+     * clears, an omitted key keeps). Identity (`id`, `uuid`, `tenant_uuid`, the parent `product_uuid`),
      * `position`, timestamps and unknown keys are dropped before validation.
      */
     private const VARIANT_PATCH_FIELDS = [
@@ -106,7 +107,16 @@ final class CatalogService
         'currency',
         'status',
         'shipping_class_uuid',
+        'cost_price',
+        'barcode',
     ];
+
+    /**
+     * The only keys `PATCH /seller/{sellerUuid}/variants/{variantUuid}` accepts (design spec
+     * §5.1, decision 4). Unlike the admin patch, any other key is a 422 naming it, so a seller
+     * learns price and SKU are not editable there instead of seeing them silently dropped.
+     */
+    private const SELLER_VARIANT_PATCH_FIELDS = ['cost_price', 'barcode'];
 
     public function __construct(
         private ProductRepository $products,
@@ -379,6 +389,8 @@ final class CatalogService
                 'option_values' => $variant['option_values'] ?? [],
                 'price' => (int) $variant['price'],
                 'compare_at_price' => $variant['compare_at_price'] ?? null,
+                'cost_price' => $variant['cost_price'] ?? null,
+                'barcode' => $variant['barcode'] ?? null,
                 'currency' => $storeCurrency,
                 'position' => $position,
                 'status' => (string) ($variant['status'] ?? 'active'),
@@ -444,6 +456,8 @@ final class CatalogService
                     'option_values' => $variant['option_values'] ?? [],
                     'price' => (int) $variant['price'],
                     'compare_at_price' => $variant['compare_at_price'] ?? null,
+                    'cost_price' => $variant['cost_price'] ?? null,
+                    'barcode' => $variant['barcode'] ?? null,
                     'currency' => $storeCurrency,
                     'position' => count($this->variants->forProduct($context, $tenant, $productUuid)),
                     'status' => (string) ($variant['status'] ?? 'active'),
@@ -649,6 +663,24 @@ final class CatalogService
         $this->requireSellerOwnedProduct($context, $tenant, $sellerUuid, $productUuid);
 
         return $this->createVariant($context, $productUuid, $input);
+    }
+
+    /**
+     * Seller-scoped variant read: the variant of a live product owned by $sellerUuid, with its
+     * resolved shipping-class slug; otherwise the same non-revealing 404 as an unknown variant.
+     *
+     * @return array<string,mixed>
+     */
+    public function sellerVariant(ApplicationContext $context, string $sellerUuid, string $variantUuid): array
+    {
+        $tenant = $this->tenants->tenantUuid($context);
+        $variant = $this->variants->findByUuid($context, $tenant, $variantUuid);
+        if ($variant === null) {
+            throw new NotFoundException('Resource not found.');
+        }
+        $this->requireSellerOwnedProduct($context, $tenant, $sellerUuid, (string) $variant['product_uuid']);
+
+        return $this->shippingClasses->attachResolvedSlug($context, $tenant, $variant);
     }
 
     /**
@@ -1200,6 +1232,12 @@ final class CatalogService
     public function updateVariant(ApplicationContext $context, string $variantUuid, array $changes): void
     {
         $changes = array_intersect_key($changes, array_flip(self::VARIANT_PATCH_FIELDS));
+        if (array_key_exists('cost_price', $changes)) {
+            $changes['cost_price'] = VariantFieldRules::costPrice($changes['cost_price'], 'cost_price');
+        }
+        if (array_key_exists('barcode', $changes)) {
+            $changes['barcode'] = VariantFieldRules::barcode($changes['barcode'], 'barcode');
+        }
         $tenant = $this->tenants->tenantUuid($context);
         $storeCurrency = $this->storeCurrency($context);
 
@@ -1221,6 +1259,63 @@ final class CatalogService
         }
 
         $this->applyGuardedVariantPatch($context, $tenant, $variantUuid, $changes);
+    }
+
+    /**
+     * Seller-scoped variant patch (design spec §5.1): only `cost_price` and `barcode`; any other
+     * key, or neither, is a 422. Ownership (variant -> live product -> `seller_uuid`) is decided
+     * INSIDE the write's transaction, on the live product row re-read after
+     * {@see ProductRepository::claimCatalogRevision()} takes the product-row lock -- the same lock
+     * {@see \Glueful\Extensions\Commerce\Marketplace\SellerAttributionService} holds while it
+     * moves `seller_uuid`. The read before the transaction is only an early exit; a reassignment
+     * committed after it is still seen. A variant of another seller's (or no) product is the same
+     * non-revealing 404 as an unknown one.
+     *
+     * @param array<string,mixed> $changes
+     */
+    public function updateSellerVariant(
+        ApplicationContext $context,
+        string $sellerUuid,
+        string $variantUuid,
+        array $changes
+    ): void {
+        foreach (array_keys($changes) as $key) {
+            if (!in_array($key, self::SELLER_VARIANT_PATCH_FIELDS, true)) {
+                throw ValidationException::forField(
+                    (string) $key,
+                    "{$key} cannot be changed here; a seller variant patch accepts only cost_price and barcode."
+                );
+            }
+        }
+        if ($changes === []) {
+            throw ValidationException::forField('cost_price', 'Provide cost_price and/or barcode.');
+        }
+        if (array_key_exists('cost_price', $changes)) {
+            $changes['cost_price'] = VariantFieldRules::costPrice($changes['cost_price'], 'cost_price');
+        }
+        if (array_key_exists('barcode', $changes)) {
+            $changes['barcode'] = VariantFieldRules::barcode($changes['barcode'], 'barcode');
+        }
+
+        $tenant = $this->tenants->tenantUuid($context);
+        $variant = $this->variants->findByUuid($context, $tenant, $variantUuid);
+        if ($variant === null) {
+            throw new NotFoundException('Resource not found.');
+        }
+        // Early exit only -- the authority is the post-lock check below.
+        $this->requireSellerOwnedProduct($context, $tenant, $sellerUuid, (string) $variant['product_uuid']);
+
+        $this->applyGuardedVariantPatch(
+            $context,
+            $tenant,
+            $variantUuid,
+            $changes,
+            static function (array $liveProduct) use ($sellerUuid): void {
+                if ((string) ($liveProduct['seller_uuid'] ?? '') !== $sellerUuid) {
+                    throw new NotFoundException('Resource not found.');
+                }
+            }
+        );
     }
 
     /**
@@ -1255,13 +1350,18 @@ final class CatalogService
      * applies ONE final variant update. A `null` proposed shipping class CLEARS
      * the assignment.
      *
+     * `$afterLock`, when given, receives the live product row re-read under the lock and may
+     * throw to abort the whole patch (the seller path's ownership check).
+     *
      * @param array<string,mixed> $changes
+     * @param (callable(array<string,mixed>): void)|null $afterLock
      */
     private function applyGuardedVariantPatch(
         ApplicationContext $context,
         string $tenant,
         string $variantUuid,
-        array $changes
+        array $changes,
+        ?callable $afterLock = null
     ): void {
         $hasClassChange = array_key_exists('shipping_class_uuid', $changes);
         $proposedClass = $changes['shipping_class_uuid'] ?? null;
@@ -1273,7 +1373,15 @@ final class CatalogService
         }
 
         db($context)->transaction(
-            function () use ($context, $tenant, $variantUuid, $changes, $hasClassChange, $proposedClass): void {
+            function () use (
+                $context,
+                $tenant,
+                $variantUuid,
+                $changes,
+                $hasClassChange,
+                $proposedClass,
+                $afterLock
+            ): void {
                 $variant = $this->variants->findByUuid($context, $tenant, $variantUuid);
                 if ($variant === null) {
                     throw new NotFoundException('Resource not found.');
@@ -1284,8 +1392,12 @@ final class CatalogService
                     throw new NotFoundException('Resource not found.');
                 }
 
-                if ($this->products->findLiveByUuid($context, $tenant, $productUuid) === null) {
+                $liveProduct = $this->products->findLiveByUuid($context, $tenant, $productUuid);
+                if ($liveProduct === null) {
                     throw new NotFoundException('Resource not found.');
+                }
+                if ($afterLock !== null) {
+                    $afterLock($liveProduct);
                 }
 
                 // Post-claim re-read (design spec Layer 6 §2/Task 2): never trust
@@ -1422,6 +1534,15 @@ final class CatalogService
                     'Price must be a non-negative integer (minor units).'
                 );
             }
+
+            $variants[$index]['cost_price'] = VariantFieldRules::costPrice(
+                $variant['cost_price'] ?? null,
+                "variants.{$index}.cost_price"
+            );
+            $variants[$index]['barcode'] = VariantFieldRules::barcode(
+                $variant['barcode'] ?? null,
+                "variants.{$index}.barcode"
+            );
 
             $sku = (string) ($variant['sku'] ?? '');
             if ($sku === '') {

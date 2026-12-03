@@ -475,7 +475,10 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         $all = $this->json($this->call($router, 'GET', '/stock/movements'));
         self::assertSame(4, $all['total']);
         self::assertEqualsCanonicalizing(
-            ['uuid', 'variant_uuid', 'location_uuid', 'delta', 'reason', 'reference_uuid', 'created_at'],
+            [
+                'uuid', 'variant_uuid', 'location_uuid', 'delta', 'reason', 'reference_uuid', 'unit_cost', 'note',
+                'created_at',
+            ],
             array_keys($all['data'][0])
         );
         self::assertSame(

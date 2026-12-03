@@ -16,6 +16,7 @@ use Glueful\Extensions\Commerce\Http\DTOs\OrderListQuery;
 use Glueful\Extensions\Commerce\Http\DTOs\ProductOrdersQuery;
 use Glueful\Extensions\Commerce\Invoices\InvoiceData;
 use Glueful\Extensions\Commerce\Invoices\SellerIdentityProvider;
+use Glueful\Extensions\Commerce\Inventory\MovementCost;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerOrderFulfillmentService;
 use Glueful\Extensions\Commerce\Marketplace\SellerOrderRepository;
@@ -453,9 +454,14 @@ final class AdminOrderController
      * no operational value here and stay whitelisted just like every other surface.
      * `option_values` is already JSON-decoded to an array by `linesForOrder()`.
      *
+     * `unit_cost` (design spec §5.2) is the line's immutable cost snapshot, shown to
+     * operators only -- `null` when the variant had no cost at sale time, never 0.
+     * The storefront and seller-webhook line shapes never carry it.
+     *
      * @return list<array{
      *     uuid: string, product_name: string, sku: string, quantity: int, unit_price: int,
-     *     line_total: int, option_values: array<string,mixed>, addons: list<array<string,mixed>>
+     *     unit_cost: int|null, line_total: int, option_values: array<string,mixed>,
+     *     addons: list<array<string,mixed>>
      * }>
      */
     private function linesProjection(string $tenant, string $orderUuid): array
@@ -469,6 +475,7 @@ final class AdminOrderController
                 'sku' => (string) ($line['sku'] ?? ''),
                 'quantity' => (int) ($line['quantity'] ?? 0),
                 'unit_price' => (int) ($line['unit_price'] ?? 0),
+                'unit_cost' => isset($line['unit_cost']) ? (int) $line['unit_cost'] : null,
                 'line_total' => (int) ($line['line_total'] ?? 0),
                 'option_values' => is_array($line['option_values'] ?? null) ? $line['option_values'] : [],
                 'addons' => AddonSnapshot::sanitize(is_array($line['addons'] ?? null) ? $line['addons'] : []),
@@ -598,7 +605,8 @@ final class AdminOrderController
                 (int) $line['quantity'],
                 StockRepository::lineLocation($line),
                 'release',
-                $orderUuid
+                $orderUuid,
+                cost: MovementCost::ofLine($line)
             );
         }
     }

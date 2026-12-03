@@ -45,6 +45,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\AddWalkInOrderFieldsAndDraftAttemptLedger::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreatePaymentLinksTable::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateStockLocations::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\AddCostBarcodeAndMovementDetail::class,
     ];
 
     protected function setUp(): void
