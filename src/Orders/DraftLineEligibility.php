@@ -28,13 +28,18 @@ namespace Glueful\Extensions\Commerce\Orders;
  *                     deferred. See {@see self::reason()} on why this needs an
  *                     ORDER-level input rather than the per-line seller fact
  *                     alone.
- *  - `unavailable` -- the purchasable would not resolve at all: an unknown
- *                     variant, a product that is not buyer-available
+ *  - `unavailable` -- the purchasable is not one an operator may sell: an
+ *                     unknown variant, a product that is not buyer-available
  *                     (tombstoned, or owned by a non-active seller while the
- *                     marketplace install switch is on), or a product whose
+ *                     marketplace install switch is on), a product whose
  *                     type is outside `physical|digital` (`external`/
- *                     `grouped`). This is exactly the set
- *                     `resolveSelections()` itself refuses.
+ *                     `grouped`) -- the set `resolveSelections()` itself
+ *                     refuses -- OR a purchasable that is not SELLABLE
+ *                     ({@see self::sellable()}): an `archived` product or a
+ *                     variant whose status is not `active`. The sellable rule
+ *                     is DRAFT-specific, decided here and not in the
+ *                     resolver, because the resolver is shared with storefront
+ *                     cart/checkout pricing.
  *
  * ORDERING is fixed and deliberate: `unavailable` -> `digital` ->
  * `marketplace`. A product can qualify for more than one (a digital
@@ -61,12 +66,34 @@ final class DraftLineEligibility
     private const PURCHASABLE_TYPES = ['physical', 'digital'];
 
     /**
+     * The ONE sellable rule every admin-draft surface applies (the admin product
+     * list, the scan lookup, and the draft line write/finalize path): an
+     * `archived` product is not sellable, and neither is a variant whose status
+     * is anything but `active`.
+     *
+     * A `draft`-status product IS sellable here -- the admin product list has
+     * always offered it, exactly as
+     * {@see \Glueful\Extensions\Commerce\Catalog\ProductRepository::findBuyerAvailableByUuid()}
+     * leaves product status out of buyer availability.
+     *
+     * @param string|null $variantStatus null when classifying a PRODUCT rather
+     *     than one of its variants (the admin product list's row-level flag):
+     *     only the product's own status applies then
+     */
+    public static function sellable(string $productStatus, ?string $variantStatus): bool
+    {
+        return $productStatus !== 'archived' && ($variantStatus === null || $variantStatus === 'active');
+    }
+
+    /**
      * @param string $type the product's own `type` column
      * @param string|null $sellerUuid the product's own `seller_uuid` column --
      *     the RAW per-line marketplace fact, never a resolved boolean (see
      *     {@see ResolvedLine}'s docblock)
      * @param bool $buyerAvailable whether the product resolves through
      *     {@see \Glueful\Extensions\Commerce\Catalog\ProductRepository::findBuyerAvailableByUuid()}
+     * @param bool $sellable {@see self::sellable()} for this product/variant --
+     *     callers compute it with that helper, never inline
      * @param bool $partitioning the ORDER-level marketplace decision --
      *     `MarketplaceMode::installEnabled($context) && activeFor($context, $tenant)`,
      *     computed exactly ONCE per request by the caller, exactly as
@@ -79,9 +106,10 @@ final class DraftLineEligibility
         string $type,
         ?string $sellerUuid,
         bool $buyerAvailable,
+        bool $sellable,
         bool $partitioning
     ): ?string {
-        if (!$buyerAvailable || !in_array($type, self::PURCHASABLE_TYPES, true)) {
+        if (!$buyerAvailable || !$sellable || !in_array($type, self::PURCHASABLE_TYPES, true)) {
             return self::UNAVAILABLE;
         }
 
@@ -101,7 +129,10 @@ final class DraftLineEligibility
      * {@see \Glueful\Extensions\Commerce\Catalog\ProductRepository::paginatedForAdmin()}
      * returns). `$buyerAvailable` is supplied by the caller because the admin
      * list resolves it for a WHOLE page in one batched seller read rather than
-     * per row.
+     * per row. The row is a PRODUCT, so only the product's own status feeds
+     * {@see self::sellable()} (an archived product's every variant is
+     * ineligible; an individual inactive variant is caught by the lookup and
+     * the write path, which see the variant).
      *
      * @param array<string,mixed> $row
      */
@@ -109,7 +140,38 @@ final class DraftLineEligibility
     {
         $sellerUuid = isset($row['seller_uuid']) ? (string) $row['seller_uuid'] : null;
 
-        return self::reason((string) ($row['type'] ?? 'physical'), $sellerUuid, $buyerAvailable, $partitioning);
+        return self::reason(
+            (string) ($row['type'] ?? 'physical'),
+            $sellerUuid,
+            $buyerAvailable,
+            self::sellable((string) ($row['status'] ?? ''), null),
+            $partitioning
+        );
+    }
+
+    /**
+     * Variant-level projection entry point (the admin scan lookup): a RAW
+     * variant row plus its RAW live product row. `$buyerAvailable` is supplied
+     * by the caller for the same batching reason as {@see self::forProductRow()}.
+     *
+     * @param array<string,mixed> $variant
+     * @param array<string,mixed> $product
+     */
+    public static function forVariantRow(
+        array $variant,
+        array $product,
+        bool $buyerAvailable,
+        bool $partitioning
+    ): ?string {
+        $sellerUuid = isset($product['seller_uuid']) ? (string) $product['seller_uuid'] : null;
+
+        return self::reason(
+            (string) ($product['type'] ?? 'physical'),
+            $sellerUuid,
+            $buyerAvailable,
+            self::sellable((string) ($product['status'] ?? ''), (string) ($variant['status'] ?? '')),
+            $partitioning
+        );
     }
 
     /**
@@ -117,10 +179,19 @@ final class DraftLineEligibility
      * {@see PurchasableLineResolver::resolveSelections()}. `$buyerAvailable` is
      * hard-coded true because the resolver threw otherwise -- the draft
      * service translates that throw into the SAME `unavailable` reason, so the
-     * two surfaces still agree.
+     * two surfaces still agree. The product/variant statuses ride the resolved
+     * line, so an archived product or inactive variant is refused here (on
+     * line add/update and again at finalize) rather than in the shared
+     * resolver, leaving storefront cart/checkout untouched.
      */
     public static function forResolvedLine(ResolvedLine $line, bool $partitioning): ?string
     {
-        return self::reason($line->type, $line->sellerUuid, true, $partitioning);
+        return self::reason(
+            $line->type,
+            $line->sellerUuid,
+            true,
+            self::sellable($line->productStatus, $line->variantStatus),
+            $partitioning
+        );
     }
 }

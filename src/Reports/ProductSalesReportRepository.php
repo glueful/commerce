@@ -51,6 +51,22 @@ use Glueful\Extensions\Commerce\Orders\OrderScope;
  * updates these columns after insert, so they always reflect the order-time
  * snapshot even if the live catalog product/variant is later renamed.
  *
+ * Cost (cost/barcode/write-off design §7) follows the same two branches,
+ * from the immutable `commerce_order_lines.unit_cost` snapshot. The sales
+ * branch sums `unit_cost * quantity` over lines with a known cost
+ * (`sold_cost_minor`) and `quantity` over lines whose cost is NULL
+ * (`sold_quantity_without_cost`); the refund branch does the same with the
+ * refund line's quantity (`refunded_cost_minor`,
+ * `refunded_quantity_without_cost`), so a refund reverses its cost in the
+ * refund's window. Every new column sits at the same position in both
+ * branches (`UNION ALL` is positional). Unknown cost is never summed as 0:
+ * `cost_minor = sold_cost - refunded_cost` is the known part, or null when
+ * no unit in the row has a known cost; `gross_margin_minor = revenue -
+ * attributed_refunded - cost_minor` is null whenever either unknown count is
+ * above 0. The two unknown counts are reported separately, never netted.
+ * Integer arithmetic only (minor units, no division) so the SQL stays
+ * portable across SQLite, MySQL and PostgreSQL.
+ *
  * Sort: `revenue` orders by the OUTER `SUM(revenue_minor) DESC`; `quantity`
  * orders by the OUTER `SUM(quantity) DESC`. Ties ALWAYS break
  * `variant_uuid ASC` -- unconditional, not merely a value-tie fallback --
@@ -75,7 +91,11 @@ final class ProductSalesReportRepository
      *         quantity: int,
      *         revenue_minor: int,
      *         attributed_refunded_minor: int,
-     *         attributed_refunded_quantity: int
+     *         attributed_refunded_quantity: int,
+     *         cost_minor: int|null,
+     *         gross_margin_minor: int|null,
+     *         sold_quantity_without_cost: int,
+     *         refunded_quantity_without_cost: int
      *     }>,
      *     total: int
      * }
@@ -116,7 +136,11 @@ final class ProductSalesReportRepository
                 . 'SUM(quantity) AS quantity, '
                 . 'SUM(revenue_minor) AS revenue_minor, '
                 . 'SUM(attributed_refunded_minor) AS attributed_refunded_minor, '
-                . 'SUM(attributed_refunded_quantity) AS attributed_refunded_quantity '
+                . 'SUM(attributed_refunded_quantity) AS attributed_refunded_quantity, '
+                . 'SUM(sold_cost_minor) AS sold_cost_minor, '
+                . 'SUM(sold_quantity_without_cost) AS sold_quantity_without_cost, '
+                . 'SUM(refunded_cost_minor) AS refunded_cost_minor, '
+                . 'SUM(refunded_quantity_without_cost) AS refunded_quantity_without_cost '
                 . 'FROM (' . $activitySql . ') activity '
                 . 'GROUP BY variant_uuid '
                 . "ORDER BY {$sortColumn} DESC, variant_uuid ASC "
@@ -147,7 +171,11 @@ final class ProductSalesReportRepository
             . 'SUM(ol.quantity) AS quantity, '
             . 'SUM(ol.line_total) AS revenue_minor, '
             . '0 AS attributed_refunded_minor, '
-            . '0 AS attributed_refunded_quantity '
+            . '0 AS attributed_refunded_quantity, '
+            . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * ol.quantity ELSE 0 END) AS sold_cost_minor, '
+            . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN ol.quantity ELSE 0 END) AS sold_quantity_without_cost, '
+            . '0 AS refunded_cost_minor, '
+            . '0 AS refunded_quantity_without_cost '
             . 'FROM commerce_order_lines ol '
             . 'JOIN ' . $this->reportOrdersDerivedTableSql() . ' ro ON ol.order_uuid = ro.order_uuid '
             . 'WHERE ro.status IN (' . self::REVENUE_STATUSES . ') '
@@ -168,7 +196,12 @@ final class ProductSalesReportRepository
             . '0 AS quantity, '
             . '0 AS revenue_minor, '
             . 'SUM(rl.amount) AS attributed_refunded_minor, '
-            . 'SUM(rl.quantity) AS attributed_refunded_quantity '
+            . 'SUM(rl.quantity) AS attributed_refunded_quantity, '
+            . '0 AS sold_cost_minor, '
+            . '0 AS sold_quantity_without_cost, '
+            . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * rl.quantity ELSE 0 END) '
+            . 'AS refunded_cost_minor, '
+            . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN rl.quantity ELSE 0 END) AS refunded_quantity_without_cost '
             . 'FROM commerce_refund_lines rl '
             . 'JOIN commerce_refunds r ON rl.refund_uuid = r.uuid '
             . 'JOIN commerce_order_lines ol ON rl.order_line_uuid = ol.uuid AND ol.order_uuid = r.order_uuid '
@@ -214,19 +247,47 @@ final class ProductSalesReportRepository
      *     quantity: int,
      *     revenue_minor: int,
      *     attributed_refunded_minor: int,
-     *     attributed_refunded_quantity: int
+     *     attributed_refunded_quantity: int,
+     *     cost_minor: int|null,
+     *     gross_margin_minor: int|null,
+     *     sold_quantity_without_cost: int,
+     *     refunded_quantity_without_cost: int
      * }
      */
     private function projectRow(array $row): array
     {
+        $quantity = (int) $row['quantity'];
+        $revenue = (int) $row['revenue_minor'];
+        $refunded = (int) $row['attributed_refunded_minor'];
+        $refundedQuantity = (int) $row['attributed_refunded_quantity'];
+        $soldWithoutCost = (int) $row['sold_quantity_without_cost'];
+        $refundedWithoutCost = (int) $row['refunded_quantity_without_cost'];
+
+        // Units whose cost is known, per branch. When neither branch has one,
+        // the row's cost is unknown (null), not a zero cost.
+        $costedUnits = ($quantity - $soldWithoutCost) + ($refundedQuantity - $refundedWithoutCost);
+        $cost = $costedUnits > 0
+            ? (int) $row['sold_cost_minor'] - (int) $row['refunded_cost_minor']
+            : null;
+
+        // Any unknown unit, on either branch, withholds the margin. The two
+        // counts are never netted against each other.
+        $margin = $cost !== null && $soldWithoutCost === 0 && $refundedWithoutCost === 0
+            ? $revenue - $refunded - $cost
+            : null;
+
         return [
             'variant_uuid' => (string) $row['variant_uuid'],
             'sku' => (string) $row['sku'],
             'product_name' => (string) $row['product_name'],
-            'quantity' => (int) $row['quantity'],
-            'revenue_minor' => (int) $row['revenue_minor'],
-            'attributed_refunded_minor' => (int) $row['attributed_refunded_minor'],
-            'attributed_refunded_quantity' => (int) $row['attributed_refunded_quantity'],
+            'quantity' => $quantity,
+            'revenue_minor' => $revenue,
+            'attributed_refunded_minor' => $refunded,
+            'attributed_refunded_quantity' => $refundedQuantity,
+            'cost_minor' => $cost,
+            'gross_margin_minor' => $margin,
+            'sold_quantity_without_cost' => $soldWithoutCost,
+            'refunded_quantity_without_cost' => $refundedWithoutCost,
         ];
     }
 }

@@ -521,6 +521,10 @@ final class CartService
                 'commission_kind' => $resolved->commissionKind,
                 'commission_bps' => $resolved->commissionBps,
                 'commission_fixed' => $resolved->commissionFixed,
+                // Cost snapshot (design spec §5.2): persisted verbatim as the order
+                // line's `unit_cost`. Internal -- StorefrontCartProjection's allowlist
+                // drops it, so no cart or quote response ever carries it.
+                'unit_cost' => $resolved->unitCost,
             ];
         }
 

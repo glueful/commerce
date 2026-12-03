@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+**Theme: cost, write-offs and scanning.** Variants carry a private cost price and a public
+barcode; cost is frozen onto order lines and stock movements as it is written; manual stock
+adjustments take a validated reason (with write-offs and a note); an admin scan lookup feeds
+walk-in draft orders; and the product sales report gains cost and gross margin. Cost never
+reaches a shopper. Migration 025 is additive.
+
+### Upgrade notes
+- **Run migration 025.** It adds nullable columns and one index only, with no backfill: orders
+  and stock movements written before it have unknown cost (`NULL`), which reports treat as
+  unknown, never as zero.
+- **Stock adjustment reasons are validated.** The admin and seller adjust endpoints and
+  `commerce:stock:adjust` used to accept any string as `reason`. They now accept only the
+  built-in manual reasons — `adjustment`, `manual`, `count_correction`, `received`, `found`,
+  `returned_to_supplier`, `damaged`, `expired`, `spoiled`, `lost`, `theft`, `internal_use` — plus
+  any reasons the app registers under `commerce.stock.adjustment_reasons`. Any other reason is a
+  422 on `reason`, and so is a system reason (`order`, `release`, `refund_restock`, `transfer_in`,
+  `transfer_out`). Direction-bound reasons need a delta of the right sign (422 on `delta`).
+  Register app-specific reasons in config before upgrading if your callers send them. Existing
+  movement rows keep their reasons.
+- **An invalid `commerce.stock.adjustment_reasons` stops adjustments.** Outside production it
+  fails boot. In production boot only logs it, and every manual adjustment (admin, seller, CLI)
+  is then refused and writes nothing until it is fixed: the endpoints answer 500, the CLI prints
+  the error naming the key and exits with a failure.
+- **`commerce:stock:adjust` takes a strict integer `delta`.** A value such as `2.5` or `abc` is
+  refused instead of being cast. A negative delta needs `--` before it
+  (`commerce:stock:adjust <uuid> --reason=damaged -- -2`).
+- **Admin draft orders refuse archived products and inactive variants.** An `archived` product,
+  or a variant whose status is not `active`, is now `unavailable` on the admin product list's
+  `admin_draft_eligible` flag, when adding or updating a draft line (422), and at finalize (a 409
+  per-line conflict). Draft-status products stay eligible. Storefront cart and checkout are
+  unchanged.
+- **Reassigning a product clears its variants' cost** (adoption or transfer); see Changed.
+- `StockAdjustmentData` gains `note` and `unit_cost`, and its `reason` is limited to 24
+  characters (an over-long reason used to reach the database and fail as a 500).
+- Direct PHP callers of `StockRepository::recordMovement()` / `restock()` that write a system
+  reason (`order`, `release`, `refund_restock`, `transfer_in`, `transfer_out`) must now pass the
+  movement's cost explicitly (`MovementCost::of()` / `MovementCost::ofLine()`; `of(null)` for
+  unknown); omitting it throws a `LogicException`. Other reasons default to the variant's current
+  cost as before.
+
 ### Added
 - Variant `cost_price` (private, minor units, nullable) and `barcode` (public, printable ASCII,
   up to 64 characters) columns, via migration 025. The operator sets them through the admin
@@ -9,10 +49,58 @@
   `PATCH /commerce/seller/{sellerUuid}/variants/{variantUuid}`, which accepts only those two keys
   and checks ownership under the product lock. Seller catalog responses include both fields; the
   storefront shows `barcode` and never `cost_price`.
+  - `cost_price` is an integer `>= 0`; `null` clears it and an omitted key keeps it. Entering a
+    cost is optional for sellers. The operator can read every cost a seller enters; a seller sees
+    only their own.
+  - `barcode` is trimmed and must be 1–64 printable ASCII characters with no spaces; `''`
+    clears it. No GTIN check digit is enforced, so in-store codes work, and barcodes are not
+    unique (two marketplace sellers can share a GTIN).
+- **Order line cost snapshot.** Each order line stores `unit_cost`, the variant's cost when the
+  order is placed or an admin draft is finalized (a draft line's value is advisory until
+  finalize replaces it). It is written once: later cost edits, refunds and restocks never change
+  it, and it is `NULL` when the variant had no cost, never 0. It covers the variant only, not
+  add-ons. Admin order lines show it; storefront responses, seller webhook payloads and the lines
+  handed to a `ShippingRateProvider` never carry it.
+- **Stock movement cost and note.** Movements store `unit_cost` and `note`. `order`, `release`
+  and `refund_restock` movements carry their line's snapshot; a transfer reads each variant's
+  cost once and both movements of the pair carry it; manual adjustments carry the variant's
+  current cost, or, for `received`, an explicit receipt `unit_cost`, which never changes the
+  variant's `cost_price`. The admin and seller adjust endpoints accept `note` (trimmed, at most
+  255 characters) and `unit_cost` (only with `received`, `>= 0`); `commerce:stock:adjust` gains
+  `--note` and `--unit-cost`. The seller `stock.adjusted` webhook keeps its shape.
+- **Stock adjustment reasons and write-offs.** A built-in table of manual reasons, each bound
+  to a direction (`increase`, `decrease` or `either`), with `damaged`, `expired`, `spoiled`,
+  `lost`, `theft` and `internal_use` as write-offs. `commerce.stock.adjustment_reasons` adds
+  app reasons: a `[a-z0-9_]` name of at most 24 characters that does not reuse a system or
+  built-in reason, a required `direction`, and an optional `write_off` allowed only with
+  `decrease`. A delta of 0 is still accepted for `either` reasons.
+- **Movements endpoint additions.** `GET /commerce/admin/stock/movements` rows add `unit_cost`
+  and `note`, and a `write_off=1` filter returns only write-off reasons (built-in plus
+  configured), combined with the other filters. Under an invalid reason config the plain list
+  still works and `write_off=1` fails closed.
+- **Admin scan lookup.** `GET /commerce/admin/variants/lookup?code=` (route `variants.lookup`,
+  the admin product list's permission) matches barcodes in the tenant first and SKUs only when
+  no barcode matches. It returns `{matched_on, items}`; a miss is a 200 with no items. Items
+  carry the variant and product identifiers, `product_name`, `product_status`, `sku`,
+  `barcode`, `price`, `currency`, `status`, `quantity` (`null` when untracked) and the admin
+  draft eligibility pair, never cost. Archived products and inactive variants are returned, marked
+  ineligible (`unavailable`).
+- **Cost and gross margin in the product sales report.** `GET /commerce/admin/reports/products`
+  rows (per variant) add `cost_minor`, `gross_margin_minor`, `sold_quantity_without_cost` and
+  `refunded_quantity_without_cost`. `cost_minor` is the known cost of units sold minus the known
+  cost of units refunded in the window (a refund reverses cost in the refund's window), or `null`
+  when no unit in the row has a known cost. `gross_margin_minor` is `revenue_minor −
+  attributed_refunded_minor − cost_minor`, or `null` whenever either unknown count is above 0.
+  The two unknown counts are never netted against each other.
 
 ### Changed
 - Moving a product to a new owner (adoption or transfer) clears every variant's `cost_price`,
   because a cost is private to the product's owner. The barcode is kept.
+- Manual stock adjustments validate `reason`, its direction, `unit_cost` and `note` (see Upgrade
+  notes); the rules run in `InventoryService::adjustAt()`, so the admin endpoint, the seller
+  endpoint and the CLI enforce the same ones, and a refusal writes nothing.
+- Admin draft orders apply one sellable rule on every surface: archived products and non-active
+  variants are `unavailable` (see Upgrade notes).
 
 ## [1.16.1] - 2026-12-03 — Security fixes
 

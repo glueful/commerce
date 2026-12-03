@@ -754,9 +754,96 @@ final class AdminOrderDraftApiTest extends CommerceTestCase
         self::assertSame(DraftLineEligibility::UNAVAILABLE, $this->json($response)['error']['details']['reason']);
     }
 
+    public function testAnArchivedProductIsRejectedAsUnavailable(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-ARCH-1', 900);
+        $this->setProductStatusForVariant($variantUuid, 'archived');
+        $uuid = $this->createDraft();
+
+        $response = $this->controller()->storeLine(
+            $this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]),
+            $uuid
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $this->json($response)['error']['details']['reason']);
+        self::assertSame([], $this->linesFor($uuid));
+        self::assertSame(0, (int) $this->orderRow($uuid)['draft_revision']);
+    }
+
+    public function testAnInactiveVariantIsRejectedAsUnavailable(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-INACT-1', 900);
+        $this->connection->table('commerce_variants')
+            ->where('uuid', '=', $variantUuid)
+            ->update(['status' => 'inactive']);
+        $uuid = $this->createDraft();
+
+        $response = $this->controller()->storeLine(
+            $this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]),
+            $uuid
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $this->json($response)['error']['details']['reason']);
+        self::assertSame([], $this->linesFor($uuid));
+    }
+
+    public function testUpdatingALineWhoseProductWasArchivedIsRejectedAsUnavailable(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-ARCH-2', 900);
+        $uuid = $this->createDraft();
+        $lineUuid = (string) $this->json($this->controller()->storeLine(
+            $this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]),
+            $uuid
+        ))['data']['lines'][0]['uuid'];
+        $revision = (int) $this->orderRow($uuid)['draft_revision'];
+
+        $this->setProductStatusForVariant($variantUuid, 'archived');
+
+        $response = $this->controller()->updateLine($this->request('PATCH', ['quantity' => 2]), $uuid, $lineUuid);
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $this->json($response)['error']['details']['reason']);
+        self::assertSame($revision, (int) $this->orderRow($uuid)['draft_revision']);
+    }
+
+    public function testADraftStatusProductStaysEligibleOnBothSurfaces(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-DRAFTSTATUS-1', 900);
+        $this->setProductStatusForVariant($variantUuid, 'draft');
+
+        $rows = $this->json($this->productController()->index(
+            new AdminProductListQuery(),
+            Request::create('/commerce/admin/products', 'GET')
+        ))['data'];
+        self::assertTrue($rows[0]['admin_draft_eligible']);
+        self::assertNull($rows[0]['admin_draft_ineligible_reason']);
+
+        $response = $this->controller()->storeLine(
+            $this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]),
+            $this->createDraft()
+        );
+        self::assertSame(201, $response->getStatusCode());
+    }
+
     // -----------------------------------------------------------------
     // eligibility parity: product search <-> line endpoint
     // -----------------------------------------------------------------
+
+    public function testAdminProductSearchFlagsAnArchivedProductUnavailableAsTheLineEndpointDoes(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-ELIG-ARCH', 100);
+        $this->setProductStatusForVariant($variantUuid, 'archived');
+
+        $rows = $this->json($this->productController()->index(
+            new AdminProductListQuery(),
+            Request::create('/commerce/admin/products', 'GET')
+        ))['data'];
+
+        self::assertFalse($rows[0]['admin_draft_eligible']);
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $rows[0]['admin_draft_ineligible_reason']);
+    }
 
     public function testAdminProductSearchPublishesTheSameClosedEligibilityTheLineEndpointEnforces(): void
     {
@@ -1406,6 +1493,15 @@ final class AdminOrderDraftApiTest extends CommerceTestCase
         }
 
         return $variantUuid;
+    }
+
+    private function setProductStatusForVariant(string $variantUuid, string $status): void
+    {
+        $variant = $this->connection->table('commerce_variants')->where('uuid', '=', $variantUuid)->first();
+        self::assertNotNull($variant);
+        $this->connection->table('commerce_products')
+            ->where('uuid', '=', (string) $variant['product_uuid'])
+            ->update(['status' => $status]);
     }
 
     private function seedExternalProductWithDirectlyInsertedVariant(string $sku): string

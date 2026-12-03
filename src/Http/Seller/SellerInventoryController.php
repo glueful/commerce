@@ -40,10 +40,15 @@ final class SellerInventoryController
         return Response::success(['variant_uuid' => $variantUuid, 'quantity' => $quantity], 'Stock retrieved');
     }
 
-    #[ApiOperation(summary: "Adjust a variant's stock for this seller", tags: ['Commerce Seller'])]
+    #[ApiOperation(
+        summary: "Adjust a variant's stock for this seller",
+        description: 'The same reason, direction, `unit_cost` (only with `received`; never changes the '
+            . 'variant\'s `cost_price`) and `note` rules as the admin adjust endpoint.',
+        tags: ['Commerce Seller']
+    )]
     #[ApiResponse(200, description: 'Stock adjusted')]
     #[ApiResponse(404, description: 'Variant not found for this seller')]
-    #[ApiResponse(422, description: 'Validation failed')]
+    #[ApiResponse(422, description: 'Validation failed (reason, delta, unit_cost or note)')]
     public function adjust(
         StockAdjustmentData $input,
         Request $request,
@@ -57,7 +62,9 @@ final class SellerInventoryController
                 $variantUuid,
                 $input->delta,
                 $input->reason,
-                $input->reference_uuid
+                $input->reference_uuid,
+                $input->note,
+                $input->unit_cost
             );
 
             return Response::success(['variant_uuid' => $variantUuid, 'quantity' => $quantity], 'Stock adjusted');

@@ -119,13 +119,21 @@ final class CancellationAuthorityInventoryTest extends TestCase
      */
     public function testTheSetOfStockReleaseSitesIsExactlyTheGuardedCancellationAuthorities(): void
     {
+        // The stock-reason registry declares `release` as a reserved system reason so manual
+        // adjustments cannot claim it; it never writes a movement, so it is not a release site.
+        $registry = ['Inventory/StockReasons.php'];
+
         $found = [];
         foreach ($this->sourceFiles() as $absolute) {
             if (!str_contains((string) file_get_contents($absolute), "'release'")) {
                 continue;
             }
 
-            $found[] = str_replace($this->srcRoot() . '/', '', $absolute);
+            $relative = str_replace($this->srcRoot() . '/', '', $absolute);
+            if (in_array($relative, $registry, true)) {
+                continue;
+            }
+            $found[] = $relative;
         }
         sort($found);
 

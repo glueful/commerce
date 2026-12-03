@@ -262,7 +262,7 @@ final class SellerSurfaceTest extends CommerceRouterTestCase
             'ownerUserZ02',
             'POST',
             "/commerce/seller/{$seller['uuid']}/variants/{$variantUuid}/stock/adjust",
-            ['delta' => 7, 'reason' => 'restock']
+            ['delta' => 7, 'reason' => 'received']
         ));
 
         self::assertSame(200, $response->getStatusCode());
@@ -273,7 +273,7 @@ final class SellerSurfaceTest extends CommerceRouterTestCase
             ->orderBy('id', 'DESC')
             ->first();
         self::assertSame(7, (int) $movement['delta']);
-        self::assertSame('restock', $movement['reason']);
+        self::assertSame('received', $movement['reason']);
     }
 
     public function testInventoryAdjustOnAnotherSellersVariantIsNotFound(): void

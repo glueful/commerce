@@ -489,6 +489,39 @@ final class DraftFinalizationTest extends CommerceTestCase
         self::assertNull($details['lines'][0]['current_unit_price']);
     }
 
+    public function testAProductArchivedAfterTheLineWasAddedIsATypedPerLineUnavailableConflict(): void
+    {
+        $productUuid = null;
+        $variantUuid = $this->seedPhysicalProduct('SKU-DRIFT-ARCH', 1000, productUuid: $productUuid);
+        $uuid = $this->createDraft();
+        $this->addLine($uuid, $variantUuid, 1);
+
+        $this->connection->table('commerce_products')
+            ->where('uuid', '=', (string) $productUuid)
+            ->update(['status' => 'archived']);
+
+        $details = $this->json($this->finalize($uuid, self::KEY, 1))['error']['details'];
+
+        self::assertSame(DraftConflictException::LINE_CONFLICTS, $details['conflict']);
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $details['lines'][0]['reason']);
+    }
+
+    public function testAVariantDeactivatedAfterTheLineWasAddedIsATypedPerLineUnavailableConflict(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-DRIFT-INACT', 1000);
+        $uuid = $this->createDraft();
+        $this->addLine($uuid, $variantUuid, 1);
+
+        $this->connection->table('commerce_variants')
+            ->where('uuid', '=', $variantUuid)
+            ->update(['status' => 'inactive']);
+
+        $details = $this->json($this->finalize($uuid, self::KEY, 1))['error']['details'];
+
+        self::assertSame(DraftConflictException::LINE_CONFLICTS, $details['conflict']);
+        self::assertSame(DraftLineEligibility::UNAVAILABLE, $details['lines'][0]['reason']);
+    }
+
     public function testAProductThatBecameDigitalIsATypedPerLineDigitalConflict(): void
     {
         $productUuid = null;

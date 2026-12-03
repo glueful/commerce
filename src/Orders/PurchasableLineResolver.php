@@ -262,6 +262,9 @@ final class PurchasableLineResolver
             commissionFixed: isset($product['commission_fixed']) ? (int) $product['commission_fixed'] : null,
             isDigital: $type === 'digital',
             sellerUuid: isset($product['seller_uuid']) ? (string) $product['seller_uuid'] : null,
+            unitCost: isset($variant['cost_price']) ? (int) $variant['cost_price'] : null,
+            productStatus: (string) ($product['status'] ?? ''),
+            variantStatus: (string) ($variant['status'] ?? ''),
         );
     }
 }

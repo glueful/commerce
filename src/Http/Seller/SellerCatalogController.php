@@ -153,8 +153,9 @@ final class SellerCatalogController
     #[ApiOperation(
         summary: "Set the cost price and barcode of a variant owned by this seller",
         description: 'Accepts only cost_price and barcode; any other key is a 422 naming it. '
-            . 'An explicit null clears a field, an omitted key keeps it. The platform operator can read '
-            . 'the cost a seller enters (it feeds margin reports); shoppers never see it.',
+            . 'An explicit null clears a field, an omitted key keeps it. Entering a cost is optional. The '
+            . 'platform operator can read the cost a seller enters (it feeds margin reports); other sellers '
+            . 'and shoppers never see it. Moving the product to a new owner clears its variants\' cost.',
         tags: ['Commerce Seller']
     )]
     #[ApiRequestBody(schema: SellerUpdateVariantData::class)]

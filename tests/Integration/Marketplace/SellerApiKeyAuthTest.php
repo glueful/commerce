@@ -238,7 +238,7 @@ final class SellerApiKeyAuthTest extends CommerceRouterTestCase
             ['commerce.seller.inventory.write'],
             'POST',
             "/commerce/seller/{$seller['uuid']}/variants/{$variant}/stock/adjust",
-            ['delta' => 1, 'reason' => 'role reduction test']
+            ['delta' => 1, 'reason' => 'adjustment']
         );
 
         // seller_staff holds inventory.write -- the request reaches the handler.

@@ -127,9 +127,12 @@ final class AdminProductController
      * skipped. That is the same master-off fast path the repository documents, not
      * an independent judgement about availability.
      *
-     * (Product `status` is deliberately NOT part of buyer availability -- see
-     * `ProductRepository::findBuyerAvailableByUuid()` -- so a `draft`-status
-     * product stays addable here exactly as it is addable to a cart.)
+     * Product `status` is deliberately NOT part of buyer availability -- see
+     * `ProductRepository::findBuyerAvailableByUuid()`. It enters eligibility
+     * through the shared {@see DraftLineEligibility::sellable()} rule instead
+     * (applied inside `forProductRow()`): an `archived` product is reported
+     * `unavailable`, the same reason the scan lookup and the draft line endpoint
+     * give it, while a `draft`-status product stays addable.
      *
      * @param list<array<string,mixed>> $items
      * @return list<array<string,mixed>>

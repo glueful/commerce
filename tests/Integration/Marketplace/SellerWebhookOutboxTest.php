@@ -414,6 +414,42 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
     // (checkout decrement, cancel/refund/expiry restock) never does.
     // -----------------------------------------------------------------
 
+    /**
+     * Cost/barcode/write-off plan, Task 8 (spec §5.4): a receipt with a note and a
+     * `unit_cost` still emits the closed `stock.adjusted` shape -- no note, no cost.
+     */
+    public function testSellerWebhookStockAdjustedShapeIsUnchanged(): void
+    {
+        $this->activateMarketplace();
+        $this->seedSeller('sellerAAAA01', 'Seller A');
+        $this->seedEndpoint('sellerAAAA01', ['stock.adjusted']);
+        $product = $this->seedProduct('stock-shape', 2000, 'sellerAAAA01', 10);
+        $variantUuid = (string) $product['variants'][0]['uuid'];
+
+        $this->inventoryService()->adjustAt(
+            $this->context,
+            $variantUuid,
+            4,
+            'received',
+            'refShape0001',
+            null,
+            'pallet from supplier',
+            250
+        );
+
+        $payload = $this->payloadOf($this->latestEventOfType($this->eventsFor('sellerAAAA01'), 'stock.adjusted'));
+        self::assertSame(
+            [
+                'event', 'seller_uuid', 'product_uuid', 'variant_uuid', 'sku', 'delta',
+                'quantity_after', 'reason', 'reference', 'occurred_at',
+            ],
+            array_keys($payload)
+        );
+        self::assertSame('received', $payload['reason']);
+        self::assertSame(4, $payload['delta']);
+        self::assertSame(14, $payload['quantity_after']);
+    }
+
     public function testDirectAdjustCapturesStockAdjustedButOtherStockMovementsNeverDo(): void
     {
         $this->activateMarketplace();
@@ -422,7 +458,7 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
         $product = $this->seedProduct('stock-x', 2000, 'sellerAAAA01', 100);
         $variantUuid = (string) $product['variants'][0]['uuid'];
 
-        $this->inventoryService()->adjust($this->context, $variantUuid, -5, 'shrinkage');
+        $this->inventoryService()->adjust($this->context, $variantUuid, -5, 'lost');
 
         $events = $this->eventsFor('sellerAAAA01');
         self::assertCount(1, $events, 'direct adjust() must capture exactly one stock.adjusted event');
@@ -430,7 +466,7 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
         $payload = $this->payloadOf($events[0]);
         self::assertSame(-5, $payload['delta']);
         self::assertSame(95, $payload['quantity_after']);
-        self::assertSame('shrinkage', $payload['reason']);
+        self::assertSame('lost', $payload['reason']);
 
         // Checkout decrement -- StockRepository::decrement() directly, never InventoryService::adjust().
         $token = $this->cartWithLines([[$product, 1]]);
@@ -684,7 +720,7 @@ final class SellerWebhookOutboxTest extends CommerceTestCase
         QueryLoggingPdoStatement::$queries = [];
 
         // commerce.marketplace.enabled defaults to false -- no activateMarketplace() call.
-        $quantityAfter = $this->inventoryService()->adjust($this->context, $variantUuid, -5, 'shrinkage');
+        $quantityAfter = $this->inventoryService()->adjust($this->context, $variantUuid, -5, 'lost');
         self::assertSame(95, $quantityAfter);
 
         $payloadReads = array_values(array_filter(

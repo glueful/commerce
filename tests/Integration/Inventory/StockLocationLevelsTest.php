@@ -215,7 +215,7 @@ final class StockLocationLevelsTest extends CommerceTestCase
         self::assertSame(0, $this->levelRowCount('lvlnosuchrow'));
 
         // Same ledger, adjustment and refusal semantics through InventoryService::adjust().
-        self::assertSame(7, $this->inventory->adjust($this->context, self::VARIANT, 5, 'restock'));
+        self::assertSame(7, $this->inventory->adjust($this->context, self::VARIANT, 5, 'received'));
         $this->expectException(ValidationException::class);
         $this->inventory->adjust($this->context, self::VARIANT, -8);
     }
@@ -413,17 +413,17 @@ final class StockLocationLevelsTest extends CommerceTestCase
 
         self::assertSame(
             ['quantity' => 5, 'location_quantity' => 5, 'location_uuid' => $this->main()],
-            $this->inventory->adjustAt($this->context, self::VARIANT, 5, 'restock')
+            $this->inventory->adjustAt($this->context, self::VARIANT, 5, 'received')
         );
         self::assertSame(
             ['quantity' => 8, 'location_quantity' => 3, 'location_uuid' => $wh1],
-            $this->inventory->adjustAt($this->context, self::VARIANT, 3, 'restock', 'lvlref000001', $wh1)
+            $this->inventory->adjustAt($this->context, self::VARIANT, 3, 'received', 'lvlref000001', $wh1)
         );
         self::assertSame(
             ['quantity' => 7, 'location_quantity' => 2, 'location_uuid' => $wh1],
             $this->inventory->adjustAt($this->context, self::VARIANT, -1, 'adjustment', null, $wh1)
         );
-        self::assertSame(7, $this->inventory->adjust($this->context, self::VARIANT, 0, 'count', null, $wh1));
+        self::assertSame(7, $this->inventory->adjust($this->context, self::VARIANT, 0, 'count_correction', null, $wh1));
 
         $movements = $this->connection->table('commerce_stock_movements')
             ->where('variant_uuid', '=', self::VARIANT)

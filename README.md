@@ -54,7 +54,9 @@ Base path: `/commerce`. Public routes are rate-limited (config-driven).
   `attributes` (`attribute-slug:value-slug` pairs, AND, max 5)
 - `GET /products/{slug}` — enriched: variants, media, categories, tags,
   attributes, add-ons, rating, grouped children / external payload.
-  Field-allowlisted; internal columns never leave this surface.
+  Field-allowlisted; internal columns never leave this surface. Variants
+  include their `barcode`; a variant's cost never appears on any storefront
+  response (catalog, cart, checkout or orders).
 - `GET /categories` — public category tree (allowlisted fields only)
 - `POST /products/{slug}/reviews` — public submit, always lands `pending`
 - `GET /products/{slug}/reviews` — approved only, paginated
@@ -79,7 +81,11 @@ Base path: `/commerce/admin`, authenticated with `commerce:read` or
 literal (escaped) substring filters.
 
 - Products: list (`status`/`q`/`type` filters), show, create, update, soft
-  delete (tombstone keeps its slug reserved), variants, grouped children
+  delete (tombstone keeps its slug reserved), variants, grouped children.
+  Variants carry an optional private `cost_price` and a public `barcode`
+  (see Cost and Margin, Barcodes and Scan Lookup).
+- Scan lookup: `GET /variants/lookup?code=` resolves a scanned barcode (or SKU)
+  to variants ready for a draft order (see Barcodes and Scan Lookup)
 - Bulk: `POST /products/bulk-status`, `POST /variants/bulk-price`,
   `POST /reviews/bulk` — cap 100, per-item outcomes `{applied, failed}`
 - Catalog breadth: categories (tree + show + CRUD), tags (list/show/create/
@@ -87,7 +93,10 @@ literal (escaped) substring filters.
   detach), add-ons
 - Reviews: list, show, create, approve, spam, delete
 - Stock: adjust a variant (optionally at a `location_uuid`) and write a movement
-  ledger row; `GET /stock/movements` history (variant/location/reason/date filters)
+  ledger row, with a validated `reason`, an optional `note` and, for `received`,
+  an optional receipt `unit_cost` (see Stock Adjustment Reasons);
+  `GET /stock/movements` history (variant/location/reason/date filters, plus
+  `write_off=1`); each row carries the movement's `unit_cost` snapshot and `note`
 - Stock locations: list, show, create, revision-guarded update, make default,
   archive/unarchive; every tenant gets a lazily created default location (`MAIN`)
   and legacy stock is adopted into it on first touch. The default, and a
@@ -113,7 +122,7 @@ literal (escaped) substring filters.
   `LOCK IN SHARE MODE` on MySQL (MySQL 5.7 and 8.x both accept it).
 - Discounts: list, show, create, update, guarded delete (409 while redeemed)
 - Orders: list, show, cancel, mark paid, fulfill, notes (add + list),
-  invoice data
+  invoice data. Admin order lines include the line's `unit_cost` snapshot.
 - Refunds: issue per order (idempotency-key required), per-order list,
   cross-order list (`status`/`order`/`from`/`to`) and show
 - Digital delivery: variant downloads CRUD, grant revoke,
@@ -122,7 +131,8 @@ literal (escaped) substring filters.
 - Shipping: zones (+locations, +methods), classes; Tax: rate tables — full
   CRUD, consumed by the delegating shipping/tax providers
 - Reports: `GET /reports/sales`, `/reports/products`, `/reports/customers`
-  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds, optional `?location_uuid`)
+  (day/week/month windows), `/reports/stock` (low/out-of-stock thresholds, optional `?location_uuid`).
+  `/reports/products` rows include cost and gross margin (see Cost and Margin).
 
 Every route action carries OpenAPI annotations; a CI test walks the full route
 manifest and fails on any unannotated action.
@@ -180,6 +190,17 @@ under `/commerce/admin/marketplace/...` (sellers, memberships, adoption and
 transfer, commission and reserve policy, chargebacks, manual holds, payouts,
 debt forgiveness). Marketplace tables are tenancy-adopted and
 `commerce:diagnose`-covered exactly like the core tables.
+
+**Seller costs.** A seller may enter a `cost_price` and `barcode` when creating
+a variant, and change or clear them through
+`PATCH /commerce/seller/{sellerUuid}/variants/{variantUuid}`, which accepts only
+those two keys (any other key is a 422 naming it). Entering a cost is optional;
+a variant without one counts as unknown cost in reports, never as zero. The
+platform operator can read every cost a seller enters (admin reads are not
+filtered by seller); a seller sees only the costs of their own variants. When a
+product moves to a new owner (adoption or transfer), every variant's
+`cost_price` is cleared so the new owner never sees the previous owner's cost;
+the barcode is kept, and past order lines keep their own cost snapshots.
 
 Requires `glueful/framework` ≥ 1.95.0 (its query-builder row locks and `RowLock`). Provider payouts and dispute ingestion
 additionally need a `PayoutCollector` implementation (e.g. `glueful/payvia`
@@ -240,6 +261,9 @@ return [
         ],
     ],
 
+    // App-defined manual stock-adjustment reasons; see Stock Adjustment Reasons.
+    'stock' => ['adjustment_reasons' => []],
+
     'reports' => [
         // Low-stock report threshold (0..100000); per-request ?threshold= override.
         'low_stock_threshold' => (int) env('COMMERCE_REPORTS_LOW_STOCK_THRESHOLD', 2),
@@ -257,6 +281,118 @@ timeout, claim lease — validated strictly greater than the timeout — respons
 cap, consecutive-failure disable threshold, secret rotation overlap, retention,
 sweep batching). All defaults are operational tuning only; no marketplace
 behavior turns on without the master switch.
+
+## Cost and Margin
+
+A variant may carry a `cost_price`: integer minor units in the variant's
+currency, `>= 0`; `null` (or never setting it) means unknown, which is never
+treated as zero. Admins set it on variant create and `PATCH`, where an explicit
+`null` clears it and an omitted key keeps it; sellers set it on their own
+variants (see Marketplace). Bulk price updates leave it alone.
+
+Cost is frozen as facts, never recomputed:
+
+- **Order lines** get a `unit_cost` snapshot of the variant's cost when the
+  order is placed, or when an admin draft is finalized (a draft line carries an
+  advisory value until then, replaced at finalize). After that, cost edits,
+  refunds and restocks never change it. It is the variant's cost only, not
+  add-ons. It appears on admin order lines only: never on storefront responses,
+  seller webhook payloads, or the lines handed to a `ShippingRateProvider`.
+- **Stock movements** get a `unit_cost` too. `order`, `release` and
+  `refund_restock` movements carry their order line's snapshot; a transfer reads
+  each variant's cost once and both movements of the pair carry it; a manual
+  adjustment carries the variant's current cost, except a `received` adjustment
+  with an explicit receipt `unit_cost`, which is stored on the movement and
+  never changes the variant's `cost_price` (how receipts move the standing cost
+  is the app's valuation method).
+
+`GET /commerce/admin/reports/products` rows (one per variant) add:
+
+| Key | Meaning |
+| --- | --- |
+| `cost_minor` | Known cost of units sold in the window minus known cost of units refunded in it; `null` when no unit in the row has a known cost |
+| `sold_quantity_without_cost` | Units sold in the window whose line has no cost snapshot |
+| `refunded_quantity_without_cost` | Units refunded in the window whose line has no cost snapshot |
+| `gross_margin_minor` | `revenue_minor − attributed_refunded_minor − cost_minor`; `null` whenever either unknown count is above 0 |
+
+Refunds reverse cost in the refund's window, the same window their amount lands
+in. The two unknown counts are reported separately and never netted: an
+unknown-cost sale of 3 and an unknown-cost refund of 3 report 3 and 3, and no
+margin. Orders and movements written before migration 025 have unknown cost
+(no backfill).
+
+## Stock Adjustment Reasons
+
+Manual adjustments (the admin and seller adjust endpoints and
+`commerce:stock:adjust`) accept only these reasons, each bound to a direction:
+
+| Reason | Direction | Write-off |
+| --- | --- | --- |
+| `adjustment` (default for the endpoints), `manual` (default for the CLI), `count_correction` | either | |
+| `received` (may carry a receipt `unit_cost`), `found` | increase | |
+| `returned_to_supplier` | decrease | |
+| `damaged`, `expired`, `spoiled`, `lost`, `theft`, `internal_use` | decrease | yes |
+
+`order`, `release`, `refund_restock`, `transfer_in` and `transfer_out` are
+system reasons, written only by Commerce itself. An unknown or system reason is
+a 422 on `reason`; a direction-bound reason with a delta of the wrong sign is a
+422 on `delta` (`either` reasons still accept a delta of 0); `unit_cost` is
+accepted only with `received` and must be `>= 0`, else a 422 on `unit_cost`.
+`note` is optional free text, trimmed (blank becomes `null`), at most 255
+characters. A refused adjustment writes nothing. The seller `stock.adjusted`
+webhook keeps its shape (no note, no cost).
+
+Apps add their own reasons under `commerce.stock.adjustment_reasons`:
+
+```php
+'stock' => [
+    'adjustment_reasons' => [
+        'sample' => ['direction' => 'decrease', 'write_off' => true],
+        'recount' => ['direction' => 'either'],
+    ],
+],
+```
+
+A name is `[a-z0-9_]`, at most 24 characters, and may not reuse a system or
+built-in reason. `direction` is required (`increase`, `decrease` or `either`);
+`write_off` is optional, defaults to `false`, and is allowed only with
+`decrease`. An invalid entry fails boot outside production with an error naming
+the key (`commerce.stock.adjustment_reasons.<name>`). In production boot only
+logs it, and every manual adjustment (admin, seller and CLI) is then refused
+and writes nothing until the config is fixed: the endpoints answer 500 (the
+message is logged, not shown), and the CLI prints the message and exits with a
+failure. `GET /stock/movements` keeps working; only its `write_off=1` filter
+fails closed.
+
+`GET /commerce/admin/stock/movements?write_off=1` returns only write-off
+reasons (built-in plus configured `write_off: true`), combined with the other
+filters.
+
+## Barcodes and Scan Lookup
+
+A variant may carry one `barcode`: trimmed, 1–64 printable ASCII characters
+with no spaces; an empty string clears it. There is no GTIN check digit, so
+in-store and internal codes work. Barcodes are not unique: on a marketplace two
+sellers can sell the same item under the same GTIN. The barcode is public and
+appears on storefront variant reads.
+
+`GET /commerce/admin/variants/lookup?code=` (the same permission as the admin
+product list) matches `code` exactly against barcodes in the tenant, then, only
+when no barcode matches, against SKUs. It returns
+`{matched_on: "barcode" | "sku" | null, items: [...]}`; a miss is a 200 with no
+items, and several matches all come back for the till to choose. Each item
+carries `variant_uuid`, `product_uuid`, `product_name`, `product_status`, `sku`,
+`barcode`, `price`, `currency`, `status`, `quantity` (`null` for untracked
+stock), `admin_draft_eligible` and `admin_draft_ineligible_reason`
+(`digital | marketplace | unavailable`), and never cost. Variants of deleted
+products are not matched. Archived products and inactive variants are returned
+but ineligible (`unavailable`), so a scan says "archived" rather than "unknown
+code".
+
+Admin draft orders apply the same rule everywhere: an archived product, or a
+variant whose status is not `active`, is `unavailable` on the admin product
+list, in the lookup, when adding or updating a draft line (422), and at
+finalize (a 409 per-line conflict). Draft-status products stay eligible.
 
 ## Digital Delivery
 
@@ -291,7 +427,9 @@ merged. Nothing moves when it refuses.
 
 - `commerce:orders:expire`
 - `commerce:carts:prune`
-- `commerce:stock:adjust <variant-uuid> <delta> [--reason=]`
+- `commerce:stock:adjust <variant-uuid> <delta> [--reason=manual] [--note=] [--unit-cost=]`
+  — same reason rules as the endpoints; `delta` must be a whole number, and a
+  negative one needs `--` before it (`commerce:stock:adjust <uuid> --reason=damaged -- -2`)
 - `commerce:downloads:backfill`
 - `commerce:customers:link-guests`
 - `commerce:tenancy:adopt`
