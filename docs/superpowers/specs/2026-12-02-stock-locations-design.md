@@ -282,8 +282,9 @@ Initialization protocol:
      unchanged default is not replayed (R25). What still slips through needs two `makeDefault`s
      inside the window (the default moved, the other session adopted at the new one, and the
      default moved back to the plain-read one before the re-read): the claim then goes to the
-     plain-read default, which holds nothing, and the sale is refused as out of stock; a retry
-     sells.
+     plain-read default, which holds nothing, and the sale is refused as out of stock (nothing
+     is written). The stock now sits at the other location, so a retry refuses too, exactly as
+     for any levelled variant whose stock is not at the default.
    - A variant whose levels step 1 already sees does not adopt, so nothing is checked: the claim
      is at the plain-read default, which on MySQL may be the snapshot's previous default (R6,
      §7.6).
