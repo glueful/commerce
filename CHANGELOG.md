@@ -120,10 +120,14 @@ gained optional trailing location parameters.
   locks; the database detects it and the losing write is replayed by its outermost transaction, so
   nothing is lost or adopted twice (proven on the MySQL 5.7 and 8.0 test lanes). PostgreSQL has no
   gap locks.
-- MySQL: migration 005 now names its redemption unique index explicitly on MySQL only
-  (`commerce_discount_redemptions_buyer_unique`). The generated name exceeded MySQL's 64-character
-  identifier limit, so 005 failed there. PostgreSQL and SQLite keep the generated name their
-  existing installs have, so fresh and upgraded installs match.
+- MySQL: new migration `004_PrecreateDiscountRedemptionsOnMysql` creates
+  `commerce_discount_redemptions` before 005 on MySQL only, with its buyer unique index named
+  `commerce_discount_redemptions_buyer_unique`; 005 then skips the table there. 005 generated a
+  name over MySQL's 64-character identifier limit, so it failed on MySQL. Released migrations
+  001-023 are unchanged byte for byte, so the receipts of existing installs still match and schema
+  readiness (`migrate:verify`, `extensions:enable`) stays Ready after upgrading. On PostgreSQL and
+  SQLite the new migration does nothing (it still gets a receipt), and the table keeps the
+  generated index name existing installs have.
 - Migration 024 works on MySQL: it names its levels unique index explicitly
   (`commerce_stock_levels_tenant_variant_location_unique`) on every engine, because the generated
   name is over MySQL's 64-character identifier limit.

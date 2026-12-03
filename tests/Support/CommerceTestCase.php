@@ -24,6 +24,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceInventoryTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceCartTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceOrderTables::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\PrecreateDiscountRedemptionsOnMysql::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceDiscountTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceRefundTables::class,
         \Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceCatalogBreadthTables::class,

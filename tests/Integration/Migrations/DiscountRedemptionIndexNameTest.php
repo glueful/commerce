@@ -6,23 +6,30 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Migrations;
 
 use Glueful\Database\Connection;
 use Glueful\Database\Schema\Builders\SchemaBuilder;
+use Glueful\Database\Schema\Interfaces\TableBuilderInterface;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceDiscountTables;
+use Glueful\Extensions\Commerce\Database\Migrations\PrecreateDiscountRedemptionsOnMysql;
 use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
 use PHPUnit\Framework\TestCase;
 
 /**
- * R23: migration 005 is released, so only MySQL (where the generated 72-character
- * name made 005 fail, so no install has it) gets the explicit short name for the
- * redemption buyer unique index. PostgreSQL keeps the generated name its existing
- * installs have, truncated to 63 characters. SQLite stores no name for it at all
- * (the builder inlines the constraint as `UNIQUE (...)` in CREATE TABLE), so this
- * runs on the server lanes only.
+ * R23 / final review C1: migration 005 is released and ships byte for byte as
+ * released, so it still lets the builder generate the redemption buyer unique
+ * index's 72-character name. On MySQL (where that name is over the limit, so 005
+ * failed and no install has it) migration 004_PrecreateDiscountRedemptionsOnMysql
+ * creates the table first with the explicit short name, and 005's `hasTable`
+ * guard skips it. PostgreSQL keeps the generated name its existing installs have,
+ * truncated to 63 characters. SQLite stores no name for it at all (the builder
+ * inlines the constraint as `UNIQUE (...)` in CREATE TABLE), so this runs on the
+ * server lanes only.
  *
  * It never drops or recreates the shared `commerce_discount_redemptions` (R5):
  * another suite may be using the lane database. Instead it
- * - runs migration 005 against a recording schema builder (the lane connection's
- *   own SQL generator, nothing executed) and checks the CREATE TABLE it would
- *   send, so a regression in 005 is caught even on a long-lived lane; and
+ * - runs 004_Precreate... then 005, in their migration order, against a recording
+ *   schema builder (the lane connection's own SQL generator, nothing executed;
+ *   a table counts as existing once a recorded migration created it) and checks
+ *   the CREATE TABLE they would send, so a regression is caught even on a
+ *   long-lived lane; and
  * - reads the index names of the lane's existing table, so the engine's real
  *   naming (PostgreSQL's 63-character truncation) is checked too. A lane
  *   database migrated by a build between f49d660 and R23 has the explicit name
@@ -41,7 +48,8 @@ final class DiscountRedemptionIndexNameTest extends TestCase
         $connection = ServerLane::migratedConnection();
 
         $ddl = implode("\n", $this->recordedDdl($connection));
-        self::assertStringContainsString(self::TABLE, $ddl, 'the recorder saw 005 create the table');
+        self::assertSame(1, substr_count($ddl, 'CREATE TABLE'), 'exactly one of the two creates the table');
+        self::assertStringContainsString(self::TABLE, $ddl);
         if ($driver === 'mysql') {
             self::assertStringContainsString(self::EXPLICIT, $ddl);
             self::assertStringNotContainsString(self::GENERATED, $ddl);
@@ -73,8 +81,11 @@ final class DiscountRedemptionIndexNameTest extends TestCase
     }
 
     /**
-     * The DDL migration 005 would send on `$connection`'s engine, recorded by a
-     * schema builder that reports no table as existing and executes nothing.
+     * The DDL that 004_Precreate... and then 005 would send for the redemptions
+     * table on `$connection`'s engine on a fresh database, recorded by a schema
+     * builder that executes nothing: a table exists only once a recorded
+     * migration created it. 005's discounts table is left out (not this test's
+     * concern).
      *
      * @return list<string>
      */
@@ -83,20 +94,35 @@ final class DiscountRedemptionIndexNameTest extends TestCase
         $recorder = new class ($connection, $connection->getSchemaBuilder()->getSqlGenerator()) extends SchemaBuilder {
             /** @var list<string> */
             public array $recorded = [];
+            /** @var array<string, true> */
+            private array $created = [];
+            private ?string $creating = null;
 
             public function hasTable(string $table): bool
             {
-                return false;
+                return isset($this->created[$table]);
+            }
+
+            public function createTable(string $name, ?callable $callback = null): TableBuilderInterface|SchemaBuilder
+            {
+                $this->created[$name] = true;
+                $this->creating = $name;
+
+                return parent::createTable($name, $callback);
             }
 
             public function execute(): array
             {
-                array_push($this->recorded, ...array_values($this->preview()));
+                if ($this->creating === 'commerce_discount_redemptions') {
+                    array_push($this->recorded, ...array_values($this->preview()));
+                }
+                $this->creating = null;
                 $this->reset();
 
                 return [];
             }
         };
+        (new PrecreateDiscountRedemptionsOnMysql())->up($recorder);
         (new CreateCommerceDiscountTables())->up($recorder);
 
         return $recorder->recorded;

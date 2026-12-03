@@ -25,6 +25,7 @@ use Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceCatalogTables;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceDiscountTables;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceInventoryTables;
 use Glueful\Extensions\Commerce\Database\Migrations\CreateCommerceOrderTables;
+use Glueful\Extensions\Commerce\Database\Migrations\PrecreateDiscountRedemptionsOnMysql;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Http\Admin\AdminDiscountController;
@@ -331,6 +332,7 @@ final class ServiceProviderWiringTest extends CommerceTestCase
             CreateCommerceInventoryTables::class,
             CreateCommerceCartTables::class,
             CreateCommerceOrderTables::class,
+            PrecreateDiscountRedemptionsOnMysql::class,
             CreateCommerceDiscountTables::class,
             ] as $migration
         ) {

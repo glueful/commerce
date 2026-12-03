@@ -37,14 +37,7 @@ final class CreateCommerceDiscountTables implements MigrationInterface
         }
 
         if (!$schema->hasTable('commerce_discount_redemptions')) {
-            // The generated name of the buyer unique index is 72 characters, over MySQL's
-            // 64-character identifier limit, so 005 never succeeded on MySQL: name it
-            // explicitly there only. PostgreSQL (which truncates the generated name to 63
-            // characters) and SQLite keep the generated name every existing install has.
-            $buyerUniqueName = $schema->getConnection()->getDriverName() === 'mysql'
-                ? 'commerce_discount_redemptions_buyer_unique'
-                : null;
-            $schema->createTable('commerce_discount_redemptions', function ($table) use ($buyerUniqueName): void {
+            $schema->createTable('commerce_discount_redemptions', function ($table): void {
                 $table->bigInteger('id')->primary()->autoIncrement();
                 $table->string('uuid', 12);
                 $table->string('tenant_uuid', 12)->default('');
@@ -55,7 +48,7 @@ final class CreateCommerceDiscountTables implements MigrationInterface
                 $table->timestamp('created_at')->default('CURRENT_TIMESTAMP');
 
                 $table->unique('uuid');
-                $table->unique(['tenant_uuid', 'discount_uuid', 'buyer_key'], $buyerUniqueName);
+                $table->unique(['tenant_uuid', 'discount_uuid', 'buyer_key']);
             });
         }
     }
