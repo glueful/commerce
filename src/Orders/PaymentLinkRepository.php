@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Query\RowLock;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
-use Glueful\Extensions\Commerce\Support\RowLockSql;
 
 /**
  * Owns ALL access to `commerce_payment_links` (payment-links Task 5, design
@@ -601,7 +601,7 @@ SQL,
      */
     private function lockClause(ApplicationContext $context): string
     {
-        return RowLockSql::forUpdate(db($context)->getDriverName());
+        return RowLock::clause(db($context)->getDriverName(), RowLock::UPDATE);
     }
 
     /** The UTC hour `$now` falls in, floored -- the fixed rate window's identity. */

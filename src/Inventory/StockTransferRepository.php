@@ -6,7 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
-use Glueful\Extensions\Commerce\Support\RowLockSql;
+use Glueful\Database\Query\RowLock;
 
 /**
  * Owns ALL access to `commerce_stock_transfers`, the transfer idempotency
@@ -115,7 +115,7 @@ final class StockTransferRepository
         string $idempotencyKey,
         bool $forUpdate
     ): ?array {
-        $lock = $forUpdate ? RowLockSql::forUpdate(db($context)->getDriverName()) : '';
+        $lock = $forUpdate ? RowLock::clause(db($context)->getDriverName(), RowLock::UPDATE) : '';
 
         $row = db($context)->table(self::TABLE)->executeRawFirst(
             'SELECT * FROM ' . self::TABLE . " WHERE tenant_uuid = ? AND idempotency_key = ?{$lock}",

@@ -181,7 +181,7 @@ transfer, commission and reserve policy, chargebacks, manual holds, payouts,
 debt forgiveness). Marketplace tables are tenancy-adopted and
 `commerce:diagnose`-covered exactly like the core tables.
 
-Requires `glueful/framework` ≥ 1.71.0. Provider payouts and dispute ingestion
+Requires `glueful/framework` ≥ 1.95.0 (its query-builder row locks and `RowLock`). Provider payouts and dispute ingestion
 additionally need a `PayoutCollector` implementation (e.g. `glueful/payvia`
 ≥ 2.1.0); without one, payouts stay manual.
 
