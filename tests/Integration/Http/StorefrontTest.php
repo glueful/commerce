@@ -15,8 +15,12 @@ use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
+use Glueful\Extensions\Commerce\Http\DTOs\AddCartLineData;
+use Glueful\Extensions\Commerce\Http\DTOs\ApplyDiscountData;
 use Glueful\Extensions\Commerce\Http\DTOs\CheckoutPlaceData;
+use Glueful\Extensions\Commerce\Http\DTOs\CheckoutQuoteData;
 use Glueful\Extensions\Commerce\Http\DTOs\OrderListQuery;
+use Glueful\Extensions\Commerce\Http\DTOs\UpdateCartLineData;
 use Glueful\Extensions\Commerce\Http\Storefront\CartController;
 use Glueful\Extensions\Commerce\Http\Storefront\CheckoutController;
 use Glueful\Extensions\Commerce\Http\Storefront\OrderController;
@@ -50,6 +54,91 @@ final class StorefrontTest extends CommerceTestCase
         $show->headers->set('X-Cart-Token', (string) $body['data']['token']);
 
         self::assertSame(200, $this->cartController()->show($show)->getStatusCode());
+    }
+
+    private const PUBLIC_CART_KEYS = [
+        'uuid', 'user_uuid', 'discount_code', 'status', 'expires_at', 'created_at', 'updated_at',
+    ];
+
+    private const PUBLIC_LINE_KEYS = [
+        'line_uuid', 'product_uuid', 'variant_uuid', 'unit_price', 'currency', 'quantity', 'sku',
+        'product_name', 'option_values', 'type', 'addons', 'shipping_class', 'tax_class',
+    ];
+
+    public function testCartResponsesExposeOnlyTheStorefrontCartShape(): void
+    {
+        $controller = $this->cartController();
+        $created = $this->json($controller->create(Request::create('/commerce/cart', 'POST')));
+        self::assertSame(self::PUBLIC_CART_KEYS, array_keys($created['data']['cart']));
+
+        [$token] = $this->seedCartWithLine('SHAPE-1', 5, 1, 1000);
+        $show = Request::create('/commerce/cart', 'GET');
+        $show->headers->set('X-Cart-Token', $token);
+        $body = $this->json($controller->show($show));
+
+        // The cart row's internals (`id`, `tenant_uuid`, the token's lookup hash) and the
+        // marketplace commission policy riding the priced lines are not storefront data.
+        self::assertSame(self::PUBLIC_CART_KEYS, array_keys($body['data']['cart']));
+        self::assertCount(1, $body['data']['lines']);
+        self::assertSame(self::PUBLIC_LINE_KEYS, array_keys($body['data']['lines'][0]));
+    }
+
+    public function testEveryCartMutationReturnsTheStorefrontShape(): void
+    {
+        $controller = $this->cartController();
+        [$token, $variantUuid] = $this->seedCartWithLine('SHAPE-3', 10, 1, 1000);
+        $this->connection->table('commerce_discounts')->insert([
+            'uuid' => 'discshape3',
+            'code' => 'SHAPE3',
+            'type' => 'percentage',
+            'value' => 10,
+            'usage_limit' => null,
+            'once_per_buyer' => 0,
+            'usage_count' => 0,
+            'status' => 'active',
+        ]);
+        $request = static function (string $method) use ($token): Request {
+            $request = Request::create('/commerce/cart', $method);
+            $request->headers->set('X-Cart-Token', $token);
+
+            return $request;
+        };
+        $assertShape = function (\Symfony\Component\HttpFoundation\Response $response, string $step): array {
+            self::assertSame(200, $response->getStatusCode(), $step);
+            $body = $this->json($response);
+            self::assertSame(self::PUBLIC_CART_KEYS, array_keys($body['data']['cart']), $step);
+            foreach ($body['data']['lines'] as $line) {
+                self::assertSame(self::PUBLIC_LINE_KEYS, array_keys($line), $step);
+            }
+
+            return $body;
+        };
+
+        $body = $assertShape(
+            $controller->addLine(new AddCartLineData($variantUuid, 1), $request('POST')),
+            'addLine'
+        );
+        $lineUuid = (string) $body['data']['lines'][0]['line_uuid'];
+        $assertShape(
+            $controller->updateLine(new UpdateCartLineData(3), $request('PATCH'), $lineUuid),
+            'updateLine'
+        );
+        $assertShape($controller->applyDiscount(new ApplyDiscountData('SHAPE3'), $request('POST')), 'applyDiscount');
+        $assertShape($controller->removeDiscount($request('DELETE')), 'removeDiscount');
+        $body = $assertShape($controller->removeLine($request('DELETE'), $lineUuid), 'removeLine');
+        self::assertSame([], $body['data']['lines']);
+    }
+
+    public function testCheckoutQuoteLinesExposeOnlyTheStorefrontLineShape(): void
+    {
+        [$token] = $this->seedCartWithLine('SHAPE-2', 5, 1, 1000);
+        $request = Request::create('/commerce/checkout/quote', 'POST');
+        $request->headers->set('X-Cart-Token', $token);
+
+        $body = $this->json($this->checkoutController()->quote(new CheckoutQuoteData(['country' => 'US']), $request));
+
+        self::assertSame(['totals', 'shipping_options', 'lines'], array_keys($body['data']));
+        self::assertSame(self::PUBLIC_LINE_KEYS, array_keys($body['data']['lines'][0]));
     }
 
     public function testOrderLookupIsEnumerationSafe(): void

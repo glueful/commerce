@@ -73,6 +73,41 @@ final class CatalogService
 {
     private const PURCHASABLE_TYPES = ['physical', 'digital'];
 
+    /**
+     * The only `commerce_products` columns a product PATCH may write (the fields
+     * {@see \Glueful\Extensions\Commerce\Http\DTOs\UpdateProductData} documents).
+     * Everything else in a patch body is dropped before validation: identity
+     * (`id`, `uuid`, `tenant_uuid`), bookkeeping (`catalog_revision`, timestamps,
+     * `deleted_at`, ratings) and unknown keys. `seller_uuid` and the commission
+     * fields are handled explicitly before this filter runs.
+     */
+    private const PRODUCT_PATCH_FIELDS = [
+        'slug',
+        'name',
+        'description',
+        'type',
+        'status',
+        'options',
+        'metadata',
+        'tax_class',
+    ];
+
+    /**
+     * The only `commerce_variants` columns a variant PATCH may write (the fields
+     * {@see \Glueful\Extensions\Commerce\Http\DTOs\UpdateVariantData} documents).
+     * Identity (`id`, `uuid`, `tenant_uuid`, the parent `product_uuid`),
+     * `position`, timestamps and unknown keys are dropped before validation.
+     */
+    private const VARIANT_PATCH_FIELDS = [
+        'sku',
+        'option_values',
+        'price',
+        'compare_at_price',
+        'currency',
+        'status',
+        'shipping_class_uuid',
+    ];
+
     public function __construct(
         private ProductRepository $products,
         private VariantRepository $variants,
@@ -495,7 +530,10 @@ final class CatalogService
             $this->commissionPolicy->setProduct($context, $tenant, $productUuid, $commission, $actorUuid);
         }
 
-        $remaining = CommissionPolicyResolver::withoutFields($changes);
+        $remaining = array_intersect_key(
+            CommissionPolicyResolver::withoutFields($changes),
+            array_flip(self::PRODUCT_PATCH_FIELDS)
+        );
         if ($commission === null || $remaining !== []) {
             $this->applyGuardedProductPatch($context, $tenant, $productUuid, $remaining);
         }
@@ -1161,6 +1199,7 @@ final class CatalogService
      */
     public function updateVariant(ApplicationContext $context, string $variantUuid, array $changes): void
     {
+        $changes = array_intersect_key($changes, array_flip(self::VARIANT_PATCH_FIELDS));
         $tenant = $this->tenants->tenantUuid($context);
         $storeCurrency = $this->storeCurrency($context);
 

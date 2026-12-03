@@ -8,9 +8,9 @@ locking-read requirement)
 
 ## 1. Intent and why
 
-PrimeTech eLog (an inventory + POS product being rebuilt from WordPress/WooCommerce/ATUM onto
-Glueful) needs tenants that run **more than one stock-holding place**: several shops, a
-warehouse plus shops, or warehouse-only businesses (wholesalers, distributors). Today Commerce
+Inventory and point-of-sale applications built on Commerce need tenants that run **more than
+one stock-holding place**: several shops, a warehouse plus shops, or warehouse-only businesses
+(wholesalers, distributors). Today Commerce
 holds exactly one quantity per variant per tenant (`commerce_stock`, unique
 `(tenant_uuid, variant_uuid)`), so a tenant cannot know or protect how much is in each place.
 
@@ -38,9 +38,9 @@ benefit from the same primitive.
 - Nested locations (zones, shelves, bins).
 - Batch/lot numbers and expiry dates (FEFO). Planned later as an extra key on the level row.
 - In-transit stock. Transfers are immediate; multi-step dispatch/receive documents are the
-  app's job (eLog keeps the transfer document; it calls Commerce's transfer at receive time).
+  app's job (the app keeps the transfer document and calls Commerce's transfer at receive time).
 - Storefront allocation across locations. Storefront checkout claims from the default location.
-- Per-location prices, per-location reorder points, cost price. (Reorder points live in eLog.)
+- Per-location prices, per-location reorder points, cost price. (Reorder points are the consuming app's.)
 - Marketplace seller per-location stock. Seller endpoints and the seller `stock.adjusted`
   webhook (`SellerWebhookPayloadProjector::stockAdjusted`) are unchanged and keep reporting
   the variant total; seller adjustments act on the default location.
@@ -51,7 +51,7 @@ benefit from the same primitive.
 - Any change in behavior or response shape for an install that never creates a second
   location. New response fields are additive only.
 - Any production stock write that bypasses `StockRepository` (the single write chokepoint stays
-  the only writer of both tables). Importers (eLog's WooCommerce/ATUM import included) must load
+  the only writer of both tables). Importers (an app's import from another platform included) must load
   opening stock through `InventoryService`, never by inserting `commerce_stock` rows.
 - The tenant total drifting from the sum of its location levels without diagnostics reporting
   it — and, when it does drift, ever selling more than **either** the location level or the
@@ -121,7 +121,7 @@ tracked variants and are created on first increment at a location.
 | `request_hash` string(64) | sha256 of the canonicalized request (from, to, sorted lines) |
 | `from_location_uuid`, `to_location_uuid` | |
 | `lines` json | `[{variant_uuid, quantity}]` as applied |
-| `reference` string(64) nullable | caller's document id (e.g. eLog transfer note), informational |
+| `reference` string(64) nullable | caller's document id (e.g. the app's transfer note), informational |
 | `created_at` | |
 
 Same key + same hash → replay: return the stored transfer, move nothing. Same key + different
@@ -505,7 +505,7 @@ but no default location.
 - Backfill old orders/lines with the default location (§9 step 5).
 - Archive is reversible; drain by transfer-out; no per-write location locks (§6.1, §7.6).
 - Deadlocks between multi-line operations are left to the framework retry (§7.6).
-- Read-only movement history endpoint included (eLog needs the inventory log ATUM had).
+- Read-only movement history endpoint included (inventory apps need a movement log).
 - Stock report location filter excludes variants never stocked there.
 - Adoption refuses when both tenants have locations.
 - `StockAdjusted` stays undispatched; seller webhook unchanged.
