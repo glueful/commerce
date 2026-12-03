@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-03 — Counter sales
+
+**Theme: selling at the counter.** Shelf prices can include tax, operators can discount a draft
+on the spot with a recorded reason, a till-only install can switch the storefront off, and
+order events wait for the caller's transaction to commit. Two migrations (026, 027), both
+additive.
+
 ### Upgrade notes
 - A listener on `OrderPlaced` or `OrderFulfilled` that throws no longer reaches the code that
   called checkout, finalize or fulfill. The transaction manager logs it instead, as it already
