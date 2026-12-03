@@ -288,6 +288,14 @@ automatically, as above.
 Archived products and inactive variants are included but marked ineligible: a scan should say
 "this item is archived", not "unknown code".
 
+**Draft eligibility (owner decision, 2026-12-03).** The same rule applies to every admin draft
+surface, not only the lookup: an `archived` product, or a variant whose status is not `active`, is
+`unavailable` on the admin product list's `admin_draft_eligible` flag, in the lookup, when adding
+or updating a draft line (422 `unavailable`) and at finalize (409 per-line conflict `unavailable`).
+Draft-status products stay eligible. The rule lives in `DraftLineEligibility::sellable()`, not in
+the shared line resolver, so storefront cart and checkout are unchanged. This is a behaviour change,
+listed in the CHANGELOG's Upgrade notes.
+
 Permission: the same permission as the admin product list. Rate limiting follows the admin group.
 
 ## 6. Schema (migration 025)
@@ -348,6 +356,9 @@ branches:
 against each other: an unknown-cost sale of 3 units and an unknown-cost refund of 3 units report
 3 and 3 (6 uncertain units), never a net 0. `cost_minor` is still returned (the known part) so a UI can show
 "cost known for N of M units"; only the margin is withheld.
+
+`cost_minor` is `null` (not `0`) when no unit in the row, sold or refunded, has a known cost: a row
+made only of unknown-cost units has unknown cost, not zero cost (owner decision, 2026-12-03).
 
 A refund whose sale falls outside the window reverses its cost in the refund's window, exactly as
 its amount already lands there, so revenue, refunds and cost always describe the same activity.

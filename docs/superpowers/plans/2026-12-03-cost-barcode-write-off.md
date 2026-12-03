@@ -278,7 +278,9 @@ Assert on the raw JSON string (`assertStringNotContainsString('"cost_price"', $r
 
 > **Checkpoint B review outcome (2026-12-03):** the independent review found that reassignment kept `cost_price`, so a new owner saw the previous owner's cost. Owner decision: clear it. `SellerAttributionService::assign()` now calls `VariantRepository::clearCostForProduct()` after the owner write, under the same lock, only when the owner actually changes. Tests: `SellerReassignmentCostTest` (5; the three clearing tests fail with the call removed). Spec §5.1 and CHANGELOG `[Unreleased]` updated. T12 adds to those `[Unreleased]` entries rather than writing them from scratch.
 
-### Task 5: Order-line cost snapshot
+### Task 5: Order-line cost snapshot — DONE
+
+> **Done note:** `ResolvedLine::$unitCost` is filled by `PurchasableLineResolver` and reaches the order line through checkout (`pricedLines()` → `orderLineRow()`), draft line writes (advisory) and draft finalize (authoritative, the last write). `AdminOrderController::linesProjection()` adds `unit_cost`; the storefront, `StorefrontOrderProjection` and seller webhook line shapes are unchanged. Deviation: the leak review found the priced lines also go to `ShippingRateProvider::quote()` (possibly third-party code), so a new `Shipping\ShippingQuoteLines::forProvider()` strips `unit_cost` before every quote call (checkout, checkout quote, draft recalculate, draft finalize). Tests: `LineCostSnapshotTest`, `CostLeakOrderTest`.
 
 **Depends on:** T1, T2, P1
 **Files:**
@@ -310,7 +312,9 @@ testAdminOrderLinesShowUnitCost();
 ```
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS; then `tests/Integration/Orders tests/Integration/Cart tests/Integration/Http tests/Integration/Marketplace` → PASS.
 
-### Task 6: `StockReasons` resolver and `commerce.stock.adjustment_reasons`
+### Task 6: `StockReasons` resolver and `commerce.stock.adjustment_reasons` — DONE
+
+> **Done note:** `StockReasons` (built-in table, system set, write-off set, `fromConfig()` / `fromContext()`) and `StockReasonConfigurationException` (message names `commerce.stock.adjustment_reasons.<name>`), the `stock.adjustment_reasons` config key, and a shared container factory. Deviation: the boot-time check calls the same builder (`StockReasons::fromContext()`) directly (through the provider's `stockReasonsFromConfig()`) instead of resolving the container service; outside production it rethrows, in production it only logs. Tests: `StockReasonsTest`, `StockReasonsBootTest`.
 
 **Depends on:** — (parallel with T1–T5)
 **Files:**
@@ -341,7 +345,9 @@ testValidConfigBoots();
 (The production-mode refusal of the three adjustment entry points is tested in T8, where they gain validation.)
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS; `tests/Integration/ServiceProviderWiringTest.php` → PASS.
 
-### Task 7: Movement cost snapshot and note
+### Task 7: Movement cost snapshot and note — DONE
+
+> **Done note:** `MovementCost` (`fromVariant()`, `of()`, plus `ofLine()` for an order-line row, which keeps a missing/NULL snapshot unknown and casts driver string types). `recordMovement()` / `restock()` write `unit_cost` and `note`; order, release (admin cancel, expiry) and refund-restock movements pass the line's snapshot; draft finalize passes the resolved cost. Transfers read every variant's cost in one `StockRepository::costPrices()` query per transfer and give both movements of each pair the same value. Tests: `MovementCostTest`.
 
 **Depends on:** T1, T5
 **Files:**
@@ -367,7 +373,9 @@ testSystemMovementsWriteNoNote();
 ```
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS; `tests/Integration/Inventory tests/Integration/Orders` → PASS.
 
-### Task 8: Manual adjustments — validation, note, receipt cost (admin, seller, CLI)
+### Task 8: Manual adjustments — validation, note, receipt cost (admin, seller, CLI) — DONE
+
+> **Done note:** `InventoryService::adjustAt()` validates reason (system → "reserved for Commerce", unknown), direction, `unit_cost` (only `received`, `>= 0`) and `note` (trimmed, blank → null, max 255) before any write; admin, seller and CLI pass `note` / `unit_cost` through; `StockAdjustmentData` gains both fields and `reason` `max:24`. Deviations: `StockReasons` is resolved per adjustment from the container (falling back to config), not injected into `InventoryService`, so an invalid production config keeps failing closed instead of breaking construction; under invalid config the HTTP endpoints answer 500 (the exception is not mapped; the message is logged, not shown) and the CLI prints the message and exits FAILURE. Existing tests that adjusted with ad-hoc reasons were moved to valid reasons. **Checkpoint C review fixes:** a system-reason movement written without an explicit cost is now a `LogicException` in `recordMovement()` (the variant's current cost is the wrong source for those), and the CLI parses `delta` (and `--unit-cost`) as strict integers instead of casting. Tests: `AdjustmentReasonTest`, `StockAdjustEndpointsTest`, `StockAdjustCommandTest`, `AdjustmentConfigFailClosedTest` (shared cases in `tests/Support/StockAdjustmentCases.php`).
 
 **Depends on:** T6, T7
 **Files:**
@@ -399,7 +407,9 @@ Plus `testSellerReceiptCostOnAnotherSellersVariantIs404AndWritesNothing()` (Revi
 **Production fail-closed** (`tests/Integration/Inventory/AdjustmentConfigFailClosedTest.php`): with the app environment set to `production` and an invalid `commerce.stock.adjustment_reasons` (e.g. `write_off: true` on an `either` reason), boot completes, then a valid-looking `adjustment` through **each** entry point (admin endpoint, seller endpoint on an owned variant, CLI) is refused with the config error naming the key. Each case asserts that nothing was written: no movement row, unchanged total and location level, and no `stock.adjusted` outbox row. Fixing the config, with no restart beyond rebuilding the container, lets the same adjustment succeed.
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS; then `tests/Integration/Inventory tests/Integration/Http tests/Integration/Marketplace tests/Integration/Console` → PASS. Existing tests that adjust with ad-hoc reasons are updated to valid ones; list each change in the commit message.
 
-### Task 9: Movements endpoint — cost, note, write-off filter
+### Task 9: Movements endpoint — cost, note, write-off filter — DONE
+
+> **Done note:** rows add `unit_cost` and `note`; `StockMovementListQuery::$write_off` filters to `StockReasons::writeOffReasons()`, ANDed with the other filters (an empty set is always-false, not an error). Deviation: the reason set is resolved lazily, only when `write_off=1` is asked for, so an invalid reason config leaves the plain history readable and fails only the write-off filter closed. Tests: `StockMovementsEndpointTest`.
 
 **Depends on:** T6, T7
 **Files:**
@@ -413,7 +423,9 @@ Plus `testSellerReceiptCostOnAnotherSellersVariantIs404AndWritesNothing()` (Revi
 
 **══ Checkpoint C** — focus in the table.
 
-### Task 10: Admin scan lookup
+### Task 10: Admin scan lookup — DONE
+
+> **Done note:** `VariantRepository::findByBarcode()`, `AdminVariantLookupController::lookup()`, `VariantLookupQuery` (trimmed, 1–64, whitespace-only 422) and the `variants.lookup` catalog entry (`view`, domain `products`). Items are a closed projection that also carries `product_status` (not in the original list) so a till can say why an item is ineligible; `quantity` is `null` for untracked stock; variants of tombstoned products are not matches. Route inventory: the pinned admin route manifest gains one entry through `tests/fixtures/admin_route_inventory_1_17_variant_lookup_additions.json`, and `AdminRouteCatalogTest` counts one more route. Eligibility: see the checkpoint D outcome below. Tests: `VariantLookupTest`.
 
 **Depends on:** T2
 **Files:**
@@ -429,7 +441,11 @@ Plus `testSellerReceiptCostOnAnotherSellersVariantIs404AndWritesNothing()` (Revi
 - [ ] **Step 1: Failing tests:** barcode hit; SKU fallback only when there is no barcode match; a miss → 200 `{matched_on: null, items: []}`; two sellers sharing a GTIN → two items (Review Focus 10); another tenant's barcode never matches; an archived product / inactive variant comes back with `admin_draft_eligible = false`; a digital product → ineligible `digital`; a blank `code` → 422; the response never contains `cost_price`.
 - [ ] **Step 2–4:** run → FAIL → implement → PASS; route parity and catalog tests → PASS.
 
-### Task 11: Product sales report — cost and gross margin
+### Task 11: Product sales report — cost and gross margin — DONE
+
+> **Done note:** both `UNION ALL` branches gained the four cost columns in the same positions; `projectRow()` derives `cost_minor`, `gross_margin_minor` and the two unknown counts. Deviation: `cost_minor` is `null` (not 0) when no unit in the row, sold or refunded, has a known cost (spec §7 updated). The `products` report `ApiOperation` description and PHPStan row shapes are updated. Tests: `ProductSalesCostReportTest`.
+>
+> **Checkpoint D review outcome (2026-12-03):** the lookup marked archived products and inactive variants ineligible, but the admin draft line endpoints still accepted them. Owner decision: one sellable rule on every admin draft surface — `DraftLineEligibility::sellable()` (archived product or non-`active` variant → `unavailable`) feeds the admin product list flag, the lookup, draft line add/update (422) and finalize (409 per-line conflict). Draft-status products stay eligible; the shared resolver (storefront cart/checkout) is untouched, so `ResolvedLine` carries `productStatus` / `variantStatus` for the draft path. Spec §5.6 updated; listed in the CHANGELOG Upgrade notes.
 
 **Depends on:** T5
 **Files:**
@@ -457,7 +473,9 @@ testHistoricalLinesWithoutCostAreUnknownNotZero();
 
 **══ Checkpoint D** — focus in the table.
 
-### Task 12: Documentation and CHANGELOG
+### Task 12: Documentation and CHANGELOG — DONE
+
+> **Done note:** README gains the seller-cost paragraph in Marketplace, new sections Cost and Margin, Stock Adjustment Reasons and Barcodes and Scan Lookup, the `stock.adjustment_reasons` config key, and updated Storefront/Admin API bullets and the `commerce:stock:adjust` signature. CHANGELOG `[Unreleased]` extended (theme, Upgrade notes, Added, Changed) rather than rewritten; every claim checked against `src/`. ApiOperation descriptions reviewed for the new and changed endpoints (stock adjust, movements, lookup, seller variant PATCH, seller adjust, products report). `HttpDocumentationTest` passes.
 
 **Depends on:** T1–T11
 **Files:** `README.md`, `CHANGELOG.md`, the `ApiOperation`/`ApiResponse` descriptions touched above.
@@ -470,7 +488,9 @@ testHistoricalLinesWithoutCostAreUnknownNotZero();
 - [ ] **CHANGELOG `[Unreleased]`:** Added (cost price, snapshots, reasons + notes + write-off filter, barcode + lookup, report cost/margin, seller variant PATCH if confirmed); Changed (reason validation; `StockAdjustmentData` fields); **Upgrade Notes** (accepted reasons, the `commerce.stock.adjustment_reasons` key, migration 025 is additive with no backfill, historical cost is unknown).
 - [ ] **Docs walk:** `vendor/bin/phpunit tests/Integration/Http/HttpDocumentationTest.php` → PASS (every new route documented).
 
-### Task 13: Final verification — three lanes
+### Task 13: Final verification — three lanes — DONE
+
+> **Done note (2026-12-03):** phpcs clean; PHPStan (cleared cache) no errors. SQLite 4078 tests / 25066 assertions / 199 skipped (baseline 197 + the two server-only tests added in T1 and T3). MySQL 4078 / 26038 / 144 skipped. PostgreSQL 4078 / 27494 / 1 skipped. Skips match the baseline on both server lanes. `CostBarcodeMigrationTest` passed in all three runs; `idx_commerce_variants_tenant_barcode` (tenant_uuid, barcode) present on MySQL. Leak sweep: the only `cost_price` mention under `src/Http/Storefront` is the `ProductController` allowlist docblock. Before T13, `ResolvedLine`'s new `productStatus`/`variantStatus` were moved to the end with `'active'` defaults, keeping the "appended and optional" rule.
 
 **Depends on:** T12
 
