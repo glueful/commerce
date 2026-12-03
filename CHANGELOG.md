@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-03 — Framework row locks
+
+**Theme: locking reads come from the framework.** Commerce takes its row locks through the
+framework's query builder and `RowLock`, and needs `glueful/framework` ^1.95.0.
+
+### Changed
+- **Locking reads use the framework's row locks.** Requires `glueful/framework` ^1.95.0. The
+  idempotency-key lookups in `DraftAttemptRepository` and `RefundRepository` (and the refund-lines
+  read) are now one query-builder query with `lockForUpdate()`, in place of a builder query plus
+  a separate raw `FOR UPDATE` copy. The other locking reads append the framework's
+  `RowLock::clause()`. Every read takes the same lock as before on PostgreSQL, MySQL and SQLite.
+
+### Removed
+- **`Glueful\Extensions\Commerce\Support\RowLockSql`.** Its rules now live in the framework as
+  `Glueful\Database\Query\RowLock` (`RowLock::clause($driver, $mode)`, `RowLock::locksRows()`),
+  and the query builder has `lockForUpdate()` / `sharedLock()`.
+
 ## [1.15.0] - 2026-12-02 — Stock locations
 
 **Theme: stock lives in more than one place, and moving it between them is a first-class, idempotent operation.**

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Extensions\Commerce\Support\RowLockSql;
+use Glueful\Database\Query\RowLock;
 use Glueful\Helpers\Utils;
 
 /**
@@ -202,6 +202,6 @@ SQL;
     /** ` FOR UPDATE` on pgsql/mysql; SQLite already serializes writers. */
     private function lockClause(ApplicationContext $context): string
     {
-        return RowLockSql::forUpdate(db($context)->getDriverName());
+        return RowLock::clause(db($context)->getDriverName(), RowLock::UPDATE);
     }
 }

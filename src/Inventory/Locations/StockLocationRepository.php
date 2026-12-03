@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory\Locations;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Extensions\Commerce\Support\RowLockSql;
+use Glueful\Database\Query\RowLock;
 
 /**
  * Owns all access to `commerce_stock_locations` (stock locations spec §6.1).
@@ -14,14 +14,14 @@ use Glueful\Extensions\Commerce\Support\RowLockSql;
  */
 final class StockLocationRepository
 {
-    /** Exclusive locking read: ` FOR UPDATE` on pgsql and mysql ({@see RowLockSql}). */
-    public const LOCK_UPDATE = RowLockSql::UPDATE;
+    /** Exclusive locking read: ` FOR UPDATE` on pgsql and mysql ({@see RowLock}). */
+    public const LOCK_UPDATE = RowLock::UPDATE;
 
     /**
      * Shared locking read: ` FOR SHARE` on pgsql, ` LOCK IN SHARE MODE` on mysql
-     * (accepted by MySQL 5.7 and 8.x; MySQL's ` FOR SHARE` needs 8.0+; {@see RowLockSql}).
+     * (accepted by MySQL 5.7 and 8.x; MySQL's ` FOR SHARE` needs 8.0+; {@see RowLock}).
      */
-    public const LOCK_SHARE = RowLockSql::SHARE;
+    public const LOCK_SHARE = RowLock::SHARE;
 
     /**
      * @return array<string,mixed>|null
@@ -96,13 +96,13 @@ final class StockLocationRepository
     /**
      * The locking-read suffix for `$driver`: empty on SQLite (it serializes
      * writers) and on any other driver; see {@see self::LOCK_UPDATE} and
-     * {@see self::LOCK_SHARE} for pgsql/mysql. Decided by {@see RowLockSql::suffix()}.
+     * {@see self::LOCK_SHARE} for pgsql/mysql. Decided by the framework's {@see RowLock::clause()}.
      *
      * @param self::LOCK_*|null $mode
      */
     public static function lockSuffix(string $driver, ?string $mode): string
     {
-        return RowLockSql::suffix($driver, $mode);
+        return RowLock::clause($driver, $mode);
     }
 
     /**

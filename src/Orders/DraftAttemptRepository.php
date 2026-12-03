@@ -7,7 +7,6 @@ namespace Glueful\Extensions\Commerce\Orders;
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
-use Glueful\Extensions\Commerce\Support\RowLockSql;
 
 /**
  * Owns ALL access to `commerce_order_draft_attempts` (admin-order-creation
@@ -142,17 +141,15 @@ final class DraftAttemptRepository
         string $idempotencyKey,
         bool $forUpdate = false
     ): ?array {
-        if (!$forUpdate || !RowLockSql::locksRows(db($context)->getDriverName())) {
-            return db($context)->table(self::TABLE)
-                ->where('tenant_uuid', '=', $tenant)
-                ->where('idempotency_key', '=', $idempotencyKey)
-                ->first();
+        $query = db($context)->table(self::TABLE)
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('idempotency_key', '=', $idempotencyKey);
+        if ($forUpdate) {
+            // FOR UPDATE on pgsql/mysql; no clause on SQLite, which serializes writers.
+            $query->lockForUpdate();
         }
 
-        return db($context)->table(self::TABLE)->executeRawFirst(
-            'SELECT * FROM ' . self::TABLE . ' WHERE tenant_uuid = ? AND idempotency_key = ? FOR UPDATE',
-            [$tenant, $idempotencyKey]
-        );
+        return $query->first();
     }
 
     /**
