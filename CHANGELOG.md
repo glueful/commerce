@@ -152,9 +152,11 @@ gained optional trailing location parameters.
   after the transaction's snapshot), the sale is replayed from a fresh transaction, at most up to
   the framework's transaction retry limit, and sells from the new default instead of reporting the
   item out of stock. The same replay covers another session adopting the variant inside that
-  window (on MySQL: any time after the snapshot; on PostgreSQL: only once the sale has started
-  adopting, so a default change plus another session's first write to that variant, both landing
-  between the default read and this sale, can still report it out of stock). For an already
+  window at a default that has since changed (on MySQL: any time after the snapshot; on
+  PostgreSQL: only once the sale has started adopting, so a default change plus another session's
+  first write to that variant, both landing between the default read and this sale, can still
+  report it out of stock). A sale that only waited behind another first sale of the same variant
+  at an unchanged default is not replayed. For an already
   adopted variant, under MySQL REPEATABLE READ a sale may come from the previous default, which is
   allowed (a sale ordered before the default change).
 

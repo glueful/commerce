@@ -207,6 +207,62 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
     }
 
     /**
+     * R25 (final review 2, Recommendation 2): the other way round. Another session's first
+     * sale of the same legacy variant adopts it at the UNCHANGED default inside this
+     * checkout's window (an interceptor runs it right before the claim's adoption locks the
+     * total row, after the plain "has levels?" check said no). The locking re-check finds
+     * levels, reads the default under the shared lock, sees it is still the plain-read
+     * default and goes on: no replay (one plain default read), and the claim sells from the
+     * level the other session's adoption created.
+     */
+    public function testCheckoutDoesNotReplayWhenAnotherFirstSaleAdoptsAtTheUnchangedDefault(): void
+    {
+        $tenant = 'r25salechk01';
+        $this->bootLane($tenant);
+
+        try {
+            $variant = $this->seedPurchasable($tenant, 'r25chkprd001', 'r25chkvar001');
+            $this->seedLegacyStock($tenant, $variant, 5);
+            $main = $this->resolver->defaultFor($this->serverContext, $tenant);
+            $this->createLocation('WH1');
+
+            $carts = $this->carts($tenant);
+            ['cart' => $cart, 'token' => $token] = $carts->create($this->serverContext);
+            $carts->addLine($this->serverContext, $cart, $variant, 2);
+
+            $fired = false;
+            QueryExecutor::addQueryInterceptorCallback(
+                function (string $sql) use ($tenant, $variant, &$fired): void {
+                    if ($fired || stripos($sql, 'SELECT quantity, tracked FROM commerce_stock WHERE') === false) {
+                        return;
+                    }
+                    $fired = true;
+                    $this->sellElsewhere($tenant, $variant, 1);
+                }
+            );
+            // Records every plain default read from here on (the hook itself does nothing).
+            $this->defaultReads->afterNextPlainRead(static function (): void {
+            });
+            $placed = $this->checkout($tenant)->placeOrder(
+                $this->serverContext,
+                (string) $token,
+                ['email' => 'buyer@example.com', 'user_uuid' => null],
+                ['shipping' => ['country' => 'US'], 'billing' => ['country' => 'US']],
+                'std'
+            );
+
+            self::assertTrue($fired, 'the other session must have adopted inside the window');
+            self::assertSame([$main], $this->defaultReads->plainReads, 'one attempt: nothing was replayed');
+            self::assertSame([$main => 2], $this->levelsOf($tenant, $variant), 'adopted at main (5), sold 1 + 2 there');
+            self::assertSame(2, $this->stock->quantity($this->serverContext, $tenant, $variant));
+            self::assertSame($main, $this->lineLocation((string) $placed['order']['uuid']));
+        } finally {
+            QueryExecutor::clearQueryInterceptors();
+            $this->purgeOrderTenant($tenant);
+        }
+    }
+
+    /**
      * The replay terminates: it is bounded by the outermost frame's RetryBudget
      * (the framework default, 3 attempts in all). Here the default moves after
      * EVERY attempt's plain read, so every attempt refuses before writing; the
@@ -281,6 +337,16 @@ final class NullLocationSaleServerLaneTest extends CommerceTestCase
         $other = new Connection($this->laneConfig());
         (new StockRepository(null, new StockLocationResolver(new StockLocationRepository())))
             ->increment($this->laneContext($other), $tenant, $variant, $quantity);
+    }
+
+    /** Another session sells `$quantity` at the default (adopting the variant there) and commits. */
+    private function sellElsewhere(string $tenant, string $variant, int $quantity): void
+    {
+        $other = new Connection($this->laneConfig());
+        self::assertTrue(
+            (new StockRepository(null, new StockLocationResolver(new StockLocationRepository())))
+                ->decrement($this->laneContext($other), $tenant, $variant, $quantity)
+        );
     }
 
     private function seedPurchasable(string $tenant, string $product, string $variant): string

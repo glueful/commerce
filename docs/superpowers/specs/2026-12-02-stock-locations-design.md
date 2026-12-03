@@ -264,20 +264,26 @@ Initialization protocol:
      `makeDefault` committed in its own window, and the outermost frame's `RetryBudget` caps the
      attempts (the framework default is 3 in all); the last `SerializationFailureException` then
      reaches the caller with nothing written.
-   - (R7) Another adopter of the same legacy variant committing inside that window is caught
-     too, as far as the engine lets the claim see it: when adoption's cheap check (step 1) found
-     no level rows but its locking re-check (step 3) finds some, the claim throws the same
-     retryable failure before writing, and the replay sees the levels at step 1 and claims at a
-     freshly read default. On MySQL REPEATABLE READ step 1 reads the transaction's snapshot,
+   - (R7, narrowed by R25) Another adopter of the same legacy variant committing inside that
+     window is caught too, as far as the engine lets the claim see it: when adoption's cheap
+     check (step 1) found no level rows but its locking re-check (step 3) finds some, the claim
+     reads the default with the shared lock (the same S(default) step 4 takes on this path,
+     after the total row and the level range) and, only when it differs from the plain-read
+     default, throws the same retryable failure before writing; the replay sees the levels at
+     step 1 and claims at a freshly read default. At an unchanged default the claim goes on and
+     claims from the level the other adopter created. On MySQL REPEATABLE READ step 1 reads the transaction's snapshot,
      which is no later than the plain default read, so every adoption committed after that read
      is caught. On PostgreSQL READ COMMITTED step 1 is a fresh statement: only an adoption
      committing after it (the claim then waits for it on the total row) is caught. If both a
      `makeDefault` and another session's adoption at the new default commit between the plain
      read and the claim's step 1, the claim sees an adopted variant and claims at the old
      default; when that holds nothing, the sale is refused as out of stock (residual, PostgreSQL
-     only). The check also replays a claim that merely waited behind a concurrent first sale of
-     the same variant at an unchanged default: at most one extra attempt per variant, since the
-     replay sees the levels at step 1.
+     only). A claim that merely waited behind a concurrent first sale of the same variant at an
+     unchanged default is not replayed (R25). What still slips through needs two `makeDefault`s
+     inside the window (the default moved, the other session adopted at the new one, and the
+     default moved back to the plain-read one before the re-read): the claim then goes to the
+     plain-read default, which holds nothing, and the sale is refused as out of stock; a retry
+     sells.
    - A variant whose levels step 1 already sees does not adopt, so nothing is checked: the claim
      is at the plain-read default, which on MySQL may be the snapshot's previous default (R6,
      §7.6).
@@ -363,15 +369,16 @@ production assertions must not change.
   change, and claims at an archived location are allowed (R6). Checkout and a finalize without a
   draft location claim at the default they read by a plain read; for a variant that still needs
   adopting, a default moved since that read is replayed rather than split (§7.3 step 5, R24), and
-  so is an adoption by another session that the claim's locking re-check finds (R7; complete on
-  MySQL, partial on PostgreSQL, see §7.3 step 5).
+  so is an adoption by another session that the claim's locking re-check finds at a default that
+  has since moved (R7/R25; complete on MySQL, partial on PostgreSQL, see §7.3 step 5).
 - Lock order: a receipt's location row (shared) before any level row, level row(s) before the
   total row. Adoption (§7.3) inverts both: it locks the total row `FOR UPDATE` first, then reads
   the variant's (empty) level range with a locking read, then share-locks the default row. A
   `null`-location receipt or adjustment has already share-locked the default before any stock row
   (R20), and its adoption reuses that lock and never resolves the default a second time; an
-  explicit-location write or a claim that adopts takes the default's shared lock after the total
-  row. So a transaction that waits for the default row can hold a stock row (the cycle cases
+  explicit-location write, a claim that adopts, and a plain-default claim whose locking re-check
+  finds another session's fresh adoption (R25) take the default's shared lock after the total
+  row and the level range, in that order. So a transaction that waits for the default row can hold a stock row (the cycle cases
   below). Location lifecycle operations (`archive`, `unarchive`,
   `update`) lock one location row and never wait on a stock or level row afterwards; `makeDefault`
   locks the target and then the current default. A multi-statement transaction that already
