@@ -212,10 +212,9 @@ final class InventoryService
             $quantityAfter = $this->stock->quantity($context, $tenant, $variantUuid);
             $locationQuantity = $this->stock->quantity($context, $tenant, $variantUuid, $location);
 
-            // The outbox capture (which may register an afterCommit callback directly with
-            // the transaction manager) comes after every business refusal above. The
-            // stock.changed callbacks of the decrement/increment are scope-held
-            // (StockWriteScope::afterCommit), so a failure after them drops them too.
+            // The outbox capture comes after every business refusal above. Its queue-hint
+            // callback and the stock.changed callbacks of the decrement/increment are all
+            // scope-held (StockWriteScope::afterCommit), so a failure after them drops them.
             $this->captureStockAdjusted($context, $tenant, $variantUuid, $delta, $quantityAfter, $reason, $reference);
 
             return [
