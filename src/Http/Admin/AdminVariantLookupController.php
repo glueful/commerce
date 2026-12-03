@@ -22,9 +22,11 @@ use Symfony\Component\HttpFoundation\Request;
  * Admin scan lookup (cost/barcode/write-off Task 10, design spec §5.6):
  * `GET /commerce/admin/variants/lookup?code=` resolves a scanned code for a walk-in sale.
  *
- *  1. exact `barcode` match within the tenant (a list: barcodes are not unique, so two
- *     sellers sharing one GTIN both come back and the till chooses);
- *  2. only when no barcode matched, exact `sku` match (a shelf label printing the SKU);
+ *  1. exact, case-sensitive `barcode` match within the tenant (a list, at most
+ *     {@see VariantRepository::BARCODE_LOOKUP_LIMIT}: barcodes are not unique, so two sellers
+ *     sharing one GTIN both come back and the till chooses);
+ *  2. only when no barcode matched, exact, case-sensitive `sku` match (a shelf label printing
+ *     the SKU);
  *  3. `{matched_on: 'barcode'|'sku'|null, items: [...]}`; a miss is a 200 with no items.
  *
  * Variants of tombstoned (deleted) products are not matches, as on the admin product list.
@@ -60,7 +62,8 @@ final class AdminVariantLookupController
 
     #[ApiOperation(
         summary: 'Look up variants by a scanned code',
-        description: 'Exact barcode match within the tenant; when no barcode matches, exact SKU match. '
+        description: 'Exact, case-sensitive barcode match within the tenant (at most 50 items); when no '
+            . 'barcode matches, exact, case-sensitive SKU match. '
             . 'Returns `matched_on` (`barcode`, `sku` or null) and `items`; a miss is 200 with no items. '
             . 'Each item is `{variant_uuid, product_uuid, product_name, product_status, sku, barcode, price, '
             . 'currency, status, quantity, admin_draft_eligible, admin_draft_ineligible_reason}`; `quantity` is '
@@ -79,6 +82,11 @@ final class AdminVariantLookupController
 
         if ($items === []) {
             $bySku = $this->variants->findBySku($this->context, $tenant, $query->code);
+            // Exact, like the barcode match: MySQL's collation would also find a SKU differing
+            // only in case.
+            if ($bySku !== null && (string) $bySku['sku'] !== $query->code) {
+                $bySku = null;
+            }
             $items = $bySku === null ? [] : $this->project($tenant, [$bySku]);
             $matchedOn = $items === [] ? null : 'sku';
         }

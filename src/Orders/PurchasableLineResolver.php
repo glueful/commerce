@@ -100,6 +100,15 @@ final class PurchasableLineResolver
     ): ResolvedLine {
         [$variant, $product] = $this->loadVariantAndProduct($context, $tenant, $variantUuid);
 
+        // Status (1.17.1): a cart line whose product was archived, or whose variant was
+        // deactivated, after it was added is no longer available at view, quote or checkout
+        // -- the same rule cart-add applies. The admin draft path reports status through
+        // DraftLineEligibility instead, so the check lives on this cart/checkout entry only.
+        $productStatus = (string) ($product['status'] ?? '');
+        if (!DraftLineEligibility::sellable($productStatus, (string) ($variant['status'] ?? ''))) {
+            throw ValidationException::forField('variant_uuid', 'This product is no longer available.');
+        }
+
         return $this->build(
             $context,
             $tenant,

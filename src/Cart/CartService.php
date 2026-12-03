@@ -11,6 +11,7 @@ use Glueful\Extensions\Commerce\Catalog\VariantRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
 use Glueful\Extensions\Commerce\Discounts\DiscountService;
 use Glueful\Extensions\Commerce\Inventory\StockRepository;
+use Glueful\Extensions\Commerce\Orders\DraftLineEligibility;
 use Glueful\Extensions\Commerce\Orders\PurchasableLineResolver;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
@@ -578,6 +579,10 @@ final class CartService
      * `onboarding` is rejected with the SAME stable "no longer available"
      * error a tombstoned product produces, even when the line already
      * existed in the cart from before the seller was suspended.
+     *
+     * Status (1.17.1): a variant of an `archived` product, or a variant whose own status is
+     * not `active`, gets the same "no longer available" error -- the rule admin drafts apply
+     * ({@see DraftLineEligibility::sellable()}). A `draft`-status product stays purchasable.
      */
     private function assertVariantCanSupply(
         ApplicationContext $context,
@@ -591,7 +596,10 @@ final class CartService
         }
 
         $product = $this->products->findBuyerAvailableByUuid($context, $tenant, (string) $variant['product_uuid']);
-        if ($product === null) {
+        if (
+            $product === null
+            || !DraftLineEligibility::sellable((string) ($product['status'] ?? ''), (string) ($variant['status'] ?? ''))
+        ) {
             throw ValidationException::forField('variant_uuid', 'This product is no longer available.');
         }
 

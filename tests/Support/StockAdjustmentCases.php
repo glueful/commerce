@@ -43,6 +43,8 @@ trait StockAdjustmentCases
             'legacy manual decrease' => [-2, 'manual', null, null, null],
             'spoiled with a note' => [-2, 'spoiled', '  fridge failure  ', null, null],
             'blank note becomes null' => [-1, 'lost', '   ', null, null],
+            // The 255 limit applies to the trimmed note.
+            'padded 255-character note' => [-1, 'lost', '  ' . str_repeat('n', 255) . '  ', null, null],
             'received with a receipt cost' => [10, 'received', null, 250, null],
             'configured reason in its direction' => [-1, 'sample', null, null, null],
         ];
