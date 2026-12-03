@@ -671,6 +671,8 @@ SQL,
      * as {@see self::restock()} takes it: `null` for a line claimed before
      * locations existed (or with no stored location), else the uuid as a string.
      *
+     * @internal Commerce's own order-line restock paths only; not part of the public API.
+     *
      * @param array<string,mixed> $line an order line row
      */
     public static function lineLocation(array $line): ?string
