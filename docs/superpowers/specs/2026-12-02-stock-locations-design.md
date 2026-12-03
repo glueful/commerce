@@ -210,8 +210,8 @@ then fails.
 lazily (name "Main", code `MAIN`, kind `store`) if the tenant has none — insert relying on the
 `(tenant_uuid, default_marker)` unique, duplicate handled per §7.0. Called from `ensureRow` and
 from every claim that resolves `null`; receipts, `null`-location adjustments and adoption use
-`freshDefaultFor`, the same lookup with a shared row lock (§7.3, §7.6). Per-request memoization only (the default can change
-between requests); inside adoption (§7.3) it is always re-resolved under the lock.
+`freshDefaultFor`, the same lookup with a shared row lock (§7.3, §7.6). Nothing is memoized
+(R5): every call reads the default afresh, since it can change at any time.
 
 `ensureRow` creates the default-location level row (quantity 0) for a tracked variant in the
 same transaction as the `commerce_stock` row, so variants created after this release never need
@@ -285,10 +285,12 @@ Initialization protocol:
      an explicit location it chose (the opening balance belongs at the default regardless), so it
      needs no check.
 
-This takes the total-row lock **before** a level row, the reverse of §7.6's normal order; it
-cannot deadlock against a normal writer because an un-adopted variant has no level rows for
-another writer to hold. All concurrent adopters serialize on the total row and exactly one
-inserts.
+This takes the total-row lock **before** a level row, the reverse of §7.6's normal order. An
+un-adopted variant has no level rows for another writer to hold, but adoption can still be part
+of a deadlock: on InnoDB, two first adoptions whose level rows fall in the same index gap, and
+the three-party gap-lock cycle with product creation and `makeDefault` (R8). §7.6 describes both
+and how they are detected and replayed. All concurrent adopters serialize on the total row
+and exactly one inserts.
 
 A variant that **has** level rows but whose sum ≠ total is drift: not auto-corrected, reported
 by diagnostics (§10), and bounded per the §7.1 stock contract.
@@ -382,7 +384,10 @@ production assertions must not change.
   legacy variant locked with its locking read of its (empty) level range; that adopter's own
   shared request for the default then queues behind a waiting `makeDefault`, which waits for
   product creation's shared lock: a three-party cycle (product creation → adopter → `makeDefault`
-  → product creation). PostgreSQL has no gap locks, so this one is InnoDB only. Such deadlocks are detected
+  → product creation). Two first adoptions of different legacy variants whose (empty) level
+  ranges fall in the same index gap can also deadlock: gap locks are compatible, so both locking
+  range reads succeed, and then each one's level insert waits for the other's gap lock.
+  PostgreSQL has no gap locks, so these two are InnoDB only. Such deadlocks are detected
   by the database and retryable, and are replayed by the outermost transaction like the other
   accepted windows above. Diagnostics still report any non-zero level on an archived location.
 
