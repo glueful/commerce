@@ -109,9 +109,9 @@ gained optional trailing location parameters.
   still claims from whatever is the default when it is finalized. `default_marker` is a `smallint`.
 - MySQL: the level backfill uses `RAND()` inside `INSERT ... SELECT`; replicated setups need
   `binlog_format=ROW` (the MySQL 8 default).
-- MySQL/MariaDB: the shared row locks stock writes take on location rows use
-  `LOCK IN SHARE MODE`, which MySQL 5.7, MySQL 8.x and MariaDB all accept (MySQL's `FOR SHARE`
-  spelling needs 8.0+). PostgreSQL uses `FOR SHARE`.
+- MySQL: the shared row locks stock writes take on location rows use `LOCK IN SHARE MODE`, which
+  MySQL 5.7 and 8.x both accept (MySQL's `FOR SHARE` spelling needs 8.0+). PostgreSQL uses
+  `FOR SHARE`.
 - Rolling 024 back (`down()`) drops every location, level and transfer, so the per-location split
   and the transfer history are lost; `commerce_stock.quantity` stays the authoritative total and
   single-location behaviour is unchanged.

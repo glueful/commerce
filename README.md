@@ -110,7 +110,7 @@ literal (escaped) substring filters.
   stock that no location can sell, a sale by old code leaves drift warnings.
   `commerce:diagnose` reports any total/level drift. On replicated MySQL the
   backfill needs `binlog_format=ROW` (the MySQL 8 default). Shared row locks use
-  `LOCK IN SHARE MODE` on MySQL/MariaDB (5.7, 8.x and MariaDB all accept it).
+  `LOCK IN SHARE MODE` on MySQL (MySQL 5.7 and 8.x both accept it).
 - Discounts: list, show, create, update, guarded delete (409 while redeemed)
 - Orders: list, show, cancel, mark paid, fulfill, notes (add + list),
   invoice data

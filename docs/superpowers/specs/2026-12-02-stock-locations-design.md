@@ -343,7 +343,7 @@ production assertions must not change.
 - Archive vs. receipt is closed by a location-row lock (1.15.0, A9). A receipt at an explicit
   location (increment / incrementChecked, adjust with a positive delta, transfer-in, restock to a
   line's location) reads that location row with a **shared** lock (`FOR SHARE` on PostgreSQL,
-  `LOCK IN SHARE MODE` on MySQL/MariaDB) when it checks the location is active, and holds it to
+  `LOCK IN SHARE MODE` on MySQL 5.7 and 8.x) when it checks the location is active, and holds it to
   commit. `archive` takes the row `FOR UPDATE` **before** its "holds no stock" check. So either
   the archive waits for an in-flight receipt and then sees its stock (archive refused, stock
   received), or the receipt waits for an in-flight archive and then reads the row archived

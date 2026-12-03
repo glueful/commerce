@@ -13,8 +13,8 @@ use Psr\Container\ContainerInterface;
 
 /**
  * Locking-read SQL per driver (stock locations A10). MySQL's ` FOR SHARE`
- * needs 8.0+, so the shared lock is ` LOCK IN SHARE MODE` there (MySQL 5.7,
- * 8.x and MariaDB); pgsql keeps ` FOR SHARE`; SQLite takes no suffix.
+ * needs 8.0+, so the shared lock is ` LOCK IN SHARE MODE` there (MySQL 5.7
+ * and 8.x); pgsql keeps ` FOR SHARE`; SQLite takes no suffix.
  *
  * No MySQL server is available to the suite, so the repository's real reads
  * run against SQLite through a connection that REPORTS another driver name:

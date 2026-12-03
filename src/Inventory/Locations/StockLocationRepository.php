@@ -18,7 +18,7 @@ final class StockLocationRepository
 
     /**
      * Shared locking read: ` FOR SHARE` on pgsql, ` LOCK IN SHARE MODE` on mysql
-     * (accepted by MySQL 5.7, 8.x and MariaDB; MySQL's ` FOR SHARE` needs 8.0+).
+     * (accepted by MySQL 5.7 and 8.x; MySQL's ` FOR SHARE` needs 8.0+).
      */
     public const LOCK_SHARE = 'share';
 
