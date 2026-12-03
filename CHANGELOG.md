@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+- Variant `cost_price` (private, minor units, nullable) and `barcode` (public, printable ASCII,
+  up to 64 characters) columns, via migration 025. The operator sets them through the admin
+  variant endpoints. A seller sets them when creating variants and through the new
+  `PATCH /commerce/seller/{sellerUuid}/variants/{variantUuid}`, which accepts only those two keys
+  and checks ownership under the product lock. Seller catalog responses include both fields; the
+  storefront shows `barcode` and never `cost_price`.
+
+### Changed
+- Moving a product to a new owner (adoption or transfer) clears every variant's `cost_price`,
+  because a cost is private to the product's owner. The barcode is kept.
+
 ## [1.16.1] - 2026-12-03 — Security fixes
 
 **Theme: write only what's documented, show only what's public.** Product, variant and

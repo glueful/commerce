@@ -25,6 +25,12 @@ final class CreateVariantData implements RequestData
         public readonly ?string $status = null,
         #[Rule('string')]
         public readonly ?string $shipping_class_uuid = null,
+        /** Private unit cost in minor units (admin/seller only; never shown to shoppers). */
+        #[Rule('integer')]
+        public readonly ?int $cost_price = null,
+        /** Scannable code (GTIN/UPC/EAN or an in-store code); public product data. */
+        #[Rule('string')]
+        public readonly ?string $barcode = null,
     ) {
     }
 }

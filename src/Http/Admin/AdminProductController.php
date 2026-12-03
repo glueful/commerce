@@ -486,6 +486,8 @@ final class AdminProductController
             'currency' => $input->currency,
             'status' => $input->status,
             'shipping_class_uuid' => $input->shipping_class_uuid,
+            'cost_price' => $input->cost_price,
+            'barcode' => $input->barcode,
         ], static fn (mixed $value): bool => $value !== null);
     }
 
@@ -500,6 +502,8 @@ final class AdminProductController
             'currency' => $input->currency,
             'status' => $input->status,
             'shipping_class_uuid' => $input->shipping_class_uuid,
+            'cost_price' => $input->cost_price,
+            'barcode' => $input->barcode,
         ], static fn (mixed $value): bool => $value !== null);
     }
 }

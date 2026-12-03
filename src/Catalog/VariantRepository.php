@@ -143,6 +143,20 @@ final class VariantRepository
         return $grouped;
     }
 
+    /**
+     * Clears `cost_price` on every variant of a product (design spec §5.1): a cost is private
+     * to the product's owner, so it is cleared when ownership moves. Only rows that carry a
+     * cost are touched.
+     */
+    public function clearCostForProduct(ApplicationContext $context, string $tenant, string $productUuid): void
+    {
+        db($context)->table('commerce_variants')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('product_uuid', '=', $productUuid)
+            ->whereNotNull('cost_price')
+            ->update(['cost_price' => null, 'updated_at' => db($context)->getDriver()->formatDateTime()]);
+    }
+
     /** @param array<string,mixed> $changes */
     public function update(ApplicationContext $context, string $tenant, string $uuid, array $changes): void
     {

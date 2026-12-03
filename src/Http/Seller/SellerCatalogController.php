@@ -10,6 +10,7 @@ use Glueful\Extensions\Commerce\Http\DTOs\AdminProductListQuery;
 use Glueful\Extensions\Commerce\Http\DTOs\CreateVariantData;
 use Glueful\Extensions\Commerce\Http\DTOs\ProductVariantData;
 use Glueful\Extensions\Commerce\Http\DTOs\SellerCreateProductData;
+use Glueful\Extensions\Commerce\Http\DTOs\SellerUpdateVariantData;
 use Glueful\Extensions\Commerce\Http\DTOs\UpdateProductData;
 use Glueful\Extensions\Commerce\Marketplace\CommissionPolicyResolver;
 use Glueful\Http\Response;
@@ -149,6 +150,30 @@ final class SellerCatalogController
         }
     }
 
+    #[ApiOperation(
+        summary: "Set the cost price and barcode of a variant owned by this seller",
+        description: 'Accepts only cost_price and barcode; any other key is a 422 naming it. '
+            . 'An explicit null clears a field, an omitted key keeps it. The platform operator can read '
+            . 'the cost a seller enters (it feeds margin reports); shoppers never see it.',
+        tags: ['Commerce Seller']
+    )]
+    #[ApiRequestBody(schema: SellerUpdateVariantData::class)]
+    #[ApiResponse(200, description: 'Variant updated')]
+    #[ApiResponse(404, description: 'Variant not found for this seller')]
+    #[ApiResponse(422, description: 'Validation failed')]
+    public function updateVariant(Request $request, string $sellerUuid, string $variantUuid): Response
+    {
+        try {
+            $this->catalog->updateSellerVariant($this->context, $sellerUuid, $variantUuid, $this->input($request));
+
+            $variant = $this->catalog->sellerVariant($this->context, $sellerUuid, $variantUuid);
+
+            return Response::success(SellerCatalogProjection::variant($variant), 'Variant updated');
+        } catch (ValidationException $e) {
+            return Response::validation($e->firstErrors());
+        }
+    }
+
     /**
      * Commission-field rejection (design spec §2.3, MV3 Task 4): a seller can
      * never set their own commission policy, on create OR update -- checked
@@ -202,6 +227,8 @@ final class SellerCatalogController
             'currency' => $input->currency,
             'status' => $input->status,
             'shipping_class_uuid' => $input->shipping_class_uuid,
+            'cost_price' => $input->cost_price,
+            'barcode' => $input->barcode,
         ], static fn (mixed $value): bool => $value !== null);
     }
 }

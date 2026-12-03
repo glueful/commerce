@@ -34,7 +34,7 @@ final class SellerCatalogShapeTest extends CommerceTestCase
 
     private const VARIANT_KEYS = [
         'uuid', 'product_uuid', 'sku', 'option_values', 'price', 'compare_at_price', 'currency', 'position',
-        'status', 'shipping_class_uuid', 'created_at', 'updated_at', 'shipping_class',
+        'status', 'shipping_class_uuid', 'created_at', 'updated_at', 'cost_price', 'barcode', 'shipping_class',
     ];
 
     private const NEVER = [

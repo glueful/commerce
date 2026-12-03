@@ -38,6 +38,12 @@ final class UpdateVariantData implements RequestData
         public readonly ?string $status = null,
         #[Rule('string')]
         public readonly ?string $shipping_class_uuid = null,
+        /** Private unit cost in minor units, >= 0; explicit null clears (admin/seller only). */
+        #[Rule('integer')]
+        public readonly ?int $cost_price = null,
+        /** Scannable code, trimmed; '' or null clears. */
+        #[Rule('string')]
+        public readonly ?string $barcode = null,
     ) {
     }
 }

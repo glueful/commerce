@@ -47,6 +47,10 @@ final class SellerCatalogProjection
         'shipping_class_uuid',
         'created_at',
         'updated_at',
+        // The seller's own private cost and the public barcode (spec §5.1): seller reads are
+        // already scoped to the seller's products.
+        'cost_price',
+        'barcode',
         'shipping_class',
     ];
 
