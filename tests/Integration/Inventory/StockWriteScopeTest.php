@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Database\Exceptions\DeadlockException;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Tests\Support\TransactionLogSpy;
@@ -766,6 +767,107 @@ final class StockWriteScopeTest extends TestCase
     private function rows(string $label): int
     {
         $statement = $this->connection->getPDO()->prepare('SELECT COUNT(*) FROM ws_probe WHERE label = ?');
+        $statement->execute([$label]);
+
+        return (int) $statement->fetchColumn();
+    }
+
+    /**
+     * F8: the shared duplicate-key shape. The duplicate is undone at the inner savepoint
+     * (with the inner work's other writes), handed to the handler, whose result is
+     * returned; the outer scope's own work commits and nothing is logged as a failure.
+     */
+    public function testRunCatchingDuplicateUndoesTheInnerWorkAndHandsTheViolationOver(): void
+    {
+        $this->createUniqueProbe();
+        $log = TransactionLogSpy::attach($this->connection);
+        $seen = null;
+
+        $result = StockWriteScope::run($this->context, function () use (&$seen): string {
+            $this->insertUnique('A');
+
+            return StockWriteScope::runCatchingDuplicate(
+                $this->context,
+                function (): string {
+                    $this->insert('inner');
+                    $this->insertUnique('A');
+
+                    return 'inserted';
+                },
+                static function (ConstraintViolationException $violation) use (&$seen): string {
+                    $seen = $violation;
+
+                    return 'duplicate';
+                }
+            );
+        });
+
+        self::assertSame('duplicate', $result);
+        self::assertInstanceOf(ConstraintViolationException::class, $seen);
+        self::assertSame(1, $this->uniqueRows('A'));
+        self::assertSame(0, $this->rows('inner'), 'the inner work is undone with the duplicate');
+        self::assertSame(0, $this->level());
+        self::assertSame([], $log->errors());
+    }
+
+    public function testRunCatchingDuplicateReturnsTheWritesResultWhenThereIsNoDuplicate(): void
+    {
+        $this->createUniqueProbe();
+
+        $result = StockWriteScope::run($this->context, fn (): string => StockWriteScope::runCatchingDuplicate(
+            $this->context,
+            function (): string {
+                $this->insertUnique('A');
+
+                return 'inserted';
+            },
+            static fn (): string => 'duplicate'
+        ));
+
+        self::assertSame('inserted', $result);
+        self::assertSame(1, $this->uniqueRows('A'));
+    }
+
+    public function testInsertOrFindWinnerReturnsNullTheWinnerOrRethrows(): void
+    {
+        $this->createUniqueProbe();
+        $winner = ['label' => 'A'];
+
+        $fresh = StockWriteScope::run($this->context, fn (): ?array => StockWriteScope::insertOrFindWinner(
+            $this->context,
+            fn () => $this->insertUnique('A'),
+            static fn (): ?array => $winner
+        ));
+        self::assertNull($fresh, 'inserted');
+
+        $raced = StockWriteScope::run($this->context, fn (): ?array => StockWriteScope::insertOrFindWinner(
+            $this->context,
+            fn () => $this->insertUnique('A'),
+            static fn (): ?array => $winner
+        ));
+        self::assertSame($winner, $raced, 'the duplicate resolves to the winner');
+
+        $this->expectException(ConstraintViolationException::class);
+        StockWriteScope::run($this->context, fn (): ?array => StockWriteScope::insertOrFindWinner(
+            $this->context,
+            fn () => $this->insertUnique('A'),
+            static fn (): ?array => null
+        ));
+    }
+
+    private function createUniqueProbe(): void
+    {
+        $this->connection->getPDO()->exec('CREATE TABLE ws_unique (label TEXT NOT NULL UNIQUE)');
+    }
+
+    private function insertUnique(string $label): void
+    {
+        $this->connection->table('ws_unique')->insert(['label' => $label]);
+    }
+
+    private function uniqueRows(string $label): int
+    {
+        $statement = $this->connection->getPDO()->prepare('SELECT COUNT(*) FROM ws_unique WHERE label = ?');
         $statement->execute([$label]);
 
         return (int) $statement->fetchColumn();

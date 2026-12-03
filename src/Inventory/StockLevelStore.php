@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Support\RowLockSql;
 use Glueful\Helpers\Utils;
 
@@ -146,15 +145,10 @@ SQL;
             $quantity,
             $now
         ): bool {
-            try {
-                StockWriteScope::run($context, function () use (
-                    $context,
-                    $tenant,
-                    $variantUuid,
-                    $locationUuid,
-                    $quantity,
-                    $now
-                ): void {
+            // Null once inserted; otherwise the concurrent winner's row, re-read locked.
+            return StockWriteScope::insertOrFindWinner(
+                $context,
+                function () use ($context, $tenant, $variantUuid, $locationUuid, $quantity, $now): void {
                     db($context)->table('commerce_stock_levels')->insert([
                         'uuid' => Utils::generateNanoID(),
                         'tenant_uuid' => $tenant,
@@ -164,19 +158,9 @@ SQL;
                         'created_at' => $now,
                         'updated_at' => $now,
                     ]);
-                });
-
-                return true;
-            } catch (ConstraintViolationException $violation) {
-                // Parent class on purpose: SQLite reports a duplicate as the bare
-                // constraint code (see DraftAttemptRepository). The inner savepoint is
-                // already rolled back.
-                if ($this->levelRow($context, $tenant, $variantUuid, $locationUuid, true) === null) {
-                    throw $violation;
-                }
-
-                return false;
-            }
+                },
+                fn (): ?array => $this->levelRow($context, $tenant, $variantUuid, $locationUuid, true)
+            ) === null;
         });
     }
 

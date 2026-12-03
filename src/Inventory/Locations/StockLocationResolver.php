@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Inventory\Locations;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Helpers\Utils;
 use Glueful\Validation\ValidationException;
@@ -93,26 +92,17 @@ final class StockLocationResolver
 
         /** @var array<string,mixed> */
         return StockWriteScope::run($context, function () use ($context, $tenant, $row, $shared): array {
-            try {
-                StockWriteScope::run($context, function () use ($context, $row): void {
+            // On a duplicate the concurrent winner is the default. Adoption keeps its
+            // shared lock here too, so concurrent adopters still do not block.
+            return StockWriteScope::insertOrFindWinner(
+                $context,
+                function () use ($context, $row): void {
                     $this->locations->insert($context, $row);
-                });
-
-                return $row;
-            } catch (ConstraintViolationException $violation) {
-                // Parent class on purpose: SQLite reports a duplicate as the bare
-                // constraint code (see DraftAttemptRepository). The inner savepoint is
-                // already rolled back; the concurrent winner is the default. Adoption
-                // keeps its shared lock here too, so concurrent adopters still do not block.
-                $winner = $shared
+                },
+                fn (): ?array => $shared
                     ? $this->locations->findDefaultForShare($context, $tenant)
-                    : $this->locations->findDefault($context, $tenant, forUpdate: true);
-                if ($winner === null) {
-                    throw $violation;
-                }
-
-                return $winner;
-            }
+                    : $this->locations->findDefault($context, $tenant, forUpdate: true)
+            ) ?? $row;
         });
     }
 

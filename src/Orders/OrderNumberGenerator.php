@@ -44,22 +44,23 @@ final class OrderNumberGenerator
     private function createOrIncrement(ApplicationContext $context, string $tenant): void
     {
         StockWriteScope::run($context, function () use ($context, $tenant): void {
-            try {
-                StockWriteScope::run($context, function () use ($context, $tenant): void {
+            StockWriteScope::runCatchingDuplicate(
+                $context,
+                function () use ($context, $tenant): void {
                     db($context)->table('commerce_sequences')->insert([
                         'tenant_uuid' => $tenant,
                         'name' => 'order',
                         'value' => 1,
                     ]);
-                });
-            } catch (ConstraintViolationException $violation) {
-                // Parent class on purpose: SQLite reports a duplicate as the bare
-                // constraint code (see DraftAttemptRepository). The UPDATE is a current
-                // read on every engine, so it finds the winner's committed row.
-                if ($this->incrementExisting($context, $tenant) === 0) {
-                    throw $violation;
+                },
+                function (ConstraintViolationException $violation) use ($context, $tenant): void {
+                    // The UPDATE is a current read on every engine, so it finds the
+                    // winner's committed row.
+                    if ($this->incrementExisting($context, $tenant) === 0) {
+                        throw $violation;
+                    }
                 }
-            }
+            );
         });
     }
 

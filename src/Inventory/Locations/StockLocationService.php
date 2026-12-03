@@ -45,10 +45,11 @@ final class StockLocationService
         $now = db($context)->getDriver()->formatDateTime();
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
-            try {
-                // Inner scope: a constraint failure is undone at its savepoint, so the
-                // confirming re-read below runs in a usable transaction (PostgreSQL too).
-                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $now, $fields): void {
+            // Inner scope: a constraint failure is undone at its savepoint, so the
+            // confirming re-read below runs in a usable transaction (PostgreSQL too).
+            StockWriteScope::runCatchingDuplicate(
+                $context,
+                function () use ($context, $tenant, $uuid, $now, $fields): void {
                     $this->locations->insert($context, $fields + [
                         'uuid' => $uuid,
                         'tenant_uuid' => $tenant,
@@ -58,10 +59,15 @@ final class StockLocationService
                         'created_at' => $now,
                         'updated_at' => $now,
                     ]);
-                });
-            } catch (ConstraintViolationException $violation) {
-                $this->refuseIfCodeTaken($context, $tenant, $uuid, (string) $fields['code'], $violation);
-            }
+                },
+                fn (ConstraintViolationException $violation) => $this->refuseIfCodeTaken(
+                    $context,
+                    $tenant,
+                    $uuid,
+                    (string) $fields['code'],
+                    $violation
+                )
+            );
         });
 
         return $this->require($context, $tenant, $uuid);
@@ -78,18 +84,17 @@ final class StockLocationService
         $changes = $this->validated($input, requireAll: false);
 
         StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $revision, $changes): void {
-            try {
-                /** @var bool $claimed */
-                $claimed = StockWriteScope::run(
-                    $context,
-                    fn (): bool => $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes)
-                );
-            } catch (ConstraintViolationException $violation) {
-                if (!isset($changes['code'])) {
-                    throw $violation;
+            /** @var bool $claimed */
+            $claimed = StockWriteScope::runCatchingDuplicate(
+                $context,
+                fn (): bool => $this->locations->updateGuarded($context, $tenant, $uuid, $revision, $changes),
+                function (ConstraintViolationException $violation) use ($context, $tenant, $uuid, $changes): never {
+                    if (!isset($changes['code'])) {
+                        throw $violation;
+                    }
+                    $this->refuseIfCodeTaken($context, $tenant, $uuid, (string) $changes['code'], $violation);
                 }
-                $this->refuseIfCodeTaken($context, $tenant, $uuid, (string) $changes['code'], $violation);
-            }
+            );
             if (!$claimed) {
                 StockWriteScope::refuse(
                     new StockLocationConflictException('Stock location was modified by another request.')
@@ -136,10 +141,11 @@ final class StockLocationService
             $current = $this->locations->findDefault($context, $tenant, forUpdate: true);
             $currentUuid = $current === null ? null : (string) $current['uuid'];
 
-            try {
-                // Inner scope: a constraint failure is undone at its savepoint, so the
-                // re-read below runs in a usable transaction (PostgreSQL included).
-                StockWriteScope::run($context, function () use ($context, $tenant, $uuid, $target, $current): void {
+            // Inner scope: a constraint failure is undone at its savepoint, so the
+            // re-read below runs in a usable transaction (PostgreSQL included).
+            StockWriteScope::runCatchingDuplicate(
+                $context,
+                function () use ($context, $tenant, $uuid, $target, $current): void {
                     if (
                         $current !== null
                         && !$this->locations->updateGuarded(
@@ -167,22 +173,21 @@ final class StockLocationService
                             new StockLocationConflictException('Stock location was modified by another request.')
                         );
                     }
-                });
-            } catch (ConstraintViolationException $violation) {
-                // Parent class on purpose: SQLite reports a unique violation as the bare
-                // constraint code, so the class cannot tell it from any other failure.
-                // Confirm instead: only another default appearing since our locked read
-                // (e.g. a concurrent lazy creation when the tenant had none) collides on
-                // the default-marker index. Anything else propagates unchanged.
-                $winner = $this->locations->findDefault($context, $tenant, forUpdate: true);
-                if ($winner === null || (string) $winner['uuid'] === $currentUuid) {
-                    throw $violation;
-                }
+                },
+                function (ConstraintViolationException $violation) use ($context, $tenant, $currentUuid): never {
+                    // Confirm the duplicate: only another default appearing since our locked
+                    // read (e.g. a concurrent lazy creation when the tenant had none) collides
+                    // on the default-marker index. Anything else propagates unchanged.
+                    $winner = $this->locations->findDefault($context, $tenant, forUpdate: true);
+                    if ($winner === null || (string) $winner['uuid'] === $currentUuid) {
+                        throw $violation;
+                    }
 
-                StockWriteScope::refuse(
-                    new StockLocationConflictException('Stock location was modified by another request.')
-                );
-            }
+                    StockWriteScope::refuse(
+                        new StockLocationConflictException('Stock location was modified by another request.')
+                    );
+                }
+            );
         });
     }
 

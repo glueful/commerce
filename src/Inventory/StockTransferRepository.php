@@ -64,14 +64,11 @@ final class StockTransferRepository
             $requestHash,
             $row
         ): ?array {
-            try {
-                StockWriteScope::run($context, function () use (
-                    $context,
-                    $tenant,
-                    $idempotencyKey,
-                    $requestHash,
-                    $row
-                ): void {
+            // A concurrent claim for this (tenant, key) can win the race: its row is then
+            // re-read with a locking read once the inner savepoint is rolled back.
+            $winner = StockWriteScope::insertOrFindWinner(
+                $context,
+                function () use ($context, $tenant, $idempotencyKey, $requestHash, $row): void {
                     db($context)->table(self::TABLE)->insert([
                         'uuid' => $row['uuid'],
                         'tenant_uuid' => $tenant,
@@ -82,19 +79,11 @@ final class StockTransferRepository
                         'lines' => json_encode($row['lines'], JSON_THROW_ON_ERROR),
                         'reference' => $row['reference'],
                     ]);
-                });
-            } catch (ConstraintViolationException $e) {
-                // A concurrent claim for this (tenant, key) won the race. The inner
-                // savepoint is already rolled back; re-read the winner with a locking read.
-                $winner = $this->findByKey($context, $tenant, $idempotencyKey, true);
-                if ($winner === null) {
-                    throw $e;
-                }
+                },
+                fn (): ?array => $this->findByKey($context, $tenant, $idempotencyKey, true)
+            );
 
-                return $this->resolve($winner, $requestHash);
-            }
-
-            return null;
+            return $winner === null ? null : $this->resolve($winner, $requestHash);
         });
         if ($raced !== null) {
             return $raced;

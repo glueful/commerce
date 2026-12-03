@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Orders\Refunds;
 
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Events\EventService;
 use Glueful\Extensions\Commerce\Events\RefundCompleted;
 use Glueful\Extensions\Commerce\Events\RefundFailed;
@@ -454,22 +453,13 @@ final class RefundService
         array $lines,
         string $idempotencyKey
     ): ?array {
-        try {
-            StockWriteScope::run($c, function () use ($c, $row, $lines): void {
+        return StockWriteScope::insertOrFindWinner(
+            $c,
+            function () use ($c, $row, $lines): void {
                 $this->refunds->insert($c, $row, $lines);
-            });
-
-            return null;
-        } catch (ConstraintViolationException $violation) {
-            // Parent class on purpose: SQLite reports a duplicate as the bare constraint
-            // code (see DraftAttemptRepository).
-            $winner = $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey, true);
-            if ($winner === null) {
-                throw $violation;
-            }
-
-            return $winner;
-        }
+            },
+            fn (): ?array => $this->refunds->findByIdempotencyKey($c, $tenant, $idempotencyKey, true)
+        );
     }
 
     /**

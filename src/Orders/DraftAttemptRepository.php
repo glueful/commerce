@@ -84,14 +84,14 @@ final class DraftAttemptRepository
             $fingerprint,
             $orderUuid
         ): ?array {
-            try {
-                StockWriteScope::run($context, function () use (
-                    $context,
-                    $tenant,
-                    $idempotencyKey,
-                    $fingerprint,
-                    $orderUuid
-                ): void {
+            // A concurrent claim for this (tenant, idempotency_key) can win the race
+            // between our lookup above and our own insert. The winner is then re-read and
+            // verified with a locking read (on MySQL REPEATABLE READ a plain read may not
+            // see a row committed after the snapshot); if it is genuinely not there, the
+            // violation is rethrown rather than a result silently fabricated.
+            $winner = StockWriteScope::insertOrFindWinner(
+                $context,
+                function () use ($context, $tenant, $idempotencyKey, $fingerprint, $orderUuid): void {
                     db($context)->table(self::TABLE)->insert([
                         'tenant_uuid' => $tenant,
                         'idempotency_key' => $idempotencyKey,
@@ -99,22 +99,11 @@ final class DraftAttemptRepository
                         'order_uuid' => $orderUuid,
                         'status' => 'pending',
                     ]);
-                });
-            } catch (ConstraintViolationException $e) {
-                // A concurrent claim for this (tenant, idempotency_key) won the race
-                // between our lookup above and our own insert. Re-read and verify the
-                // winner with a locking read (on MySQL REPEATABLE READ a plain read may
-                // not see a row committed after the snapshot) -- if it is genuinely not
-                // there, rethrow rather than silently fabricate a result.
-                $winner = $this->findByKey($context, $tenant, $idempotencyKey, true);
-                if ($winner === null) {
-                    throw $e;
-                }
+                },
+                fn (): ?array => $this->findByKey($context, $tenant, $idempotencyKey, true)
+            );
 
-                return $this->resolve($winner, $fingerprint);
-            }
-
-            return null;
+            return $winner === null ? null : $this->resolve($winner, $fingerprint);
         });
         if ($raced !== null) {
             return $raced;

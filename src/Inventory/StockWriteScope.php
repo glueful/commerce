@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
+use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Validation\ValidationException;
 use PDO;
 
@@ -157,6 +158,78 @@ final class StockWriteScope
     public static function refuse(\Throwable $refusal): never
     {
         throw new StockWriteAborted(new StockWriteRefusal($refusal));
+    }
+
+    /**
+     * The savepoint-guarded duplicate-key shape (A13): runs `$write` in a nested
+     * {@see run()}, so a unique violation is undone at that inner savepoint and
+     * the enclosing transaction stays usable (on PostgreSQL too), then hands the
+     * violation to `$onDuplicate`, which decides: return a value (say, a winner
+     * it re-read with a locking read), {@see refuse()}, or rethrow it. Nothing is
+     * logged as "Transaction failed", standalone or nested. Whatever else
+     * `$write` throws propagates unchanged.
+     *
+     * It catches `ConstraintViolationException`, the parent class, on purpose:
+     * SQLite reports a duplicate as the bare constraint code, so the subclass
+     * cannot tell it from any other constraint failure; `$onDuplicate` confirms it.
+     *
+     * Call it only from within a `run()` work callable: that outer scope owns
+     * the transaction, so a standalone caller's re-read also runs inside one.
+     *
+     * @template T
+     * @template U
+     * @param callable(): T $write
+     * @param callable(ConstraintViolationException): U $onDuplicate
+     * @return T|U
+     */
+    public static function runCatchingDuplicate(
+        ApplicationContext $context,
+        callable $write,
+        callable $onDuplicate
+    ): mixed {
+        try {
+            return self::run($context, $write);
+        } catch (ConstraintViolationException $violation) {
+            return $onDuplicate($violation);
+        }
+    }
+
+    /**
+     * {@see runCatchingDuplicate()} for an insert whose duplicate means a
+     * concurrent writer won: returns null once `$insert` succeeded, otherwise the
+     * winner `$findWinner` re-reads. That re-read must be a locking (current)
+     * read: on MySQL REPEATABLE READ a plain read may not see a row committed
+     * after the transaction's snapshot. When there is no winner the violation was
+     * something else and is rethrown.
+     *
+     * Call it only from within a `run()` work callable.
+     *
+     * @param callable(): mixed $insert
+     * @param callable(): (array<string,mixed>|null) $findWinner
+     * @return array<string,mixed>|null
+     */
+    public static function insertOrFindWinner(
+        ApplicationContext $context,
+        callable $insert,
+        callable $findWinner
+    ): ?array {
+        /** @var array<string,mixed>|null */
+        return self::runCatchingDuplicate(
+            $context,
+            static function () use ($insert): ?array {
+                $insert();
+
+                return null;
+            },
+            static function (ConstraintViolationException $violation) use ($findWinner): array {
+                $winner = $findWinner();
+                if ($winner === null) {
+                    throw $violation;
+                }
+
+                return $winner;
+            }
+        );
     }
 
     /**
