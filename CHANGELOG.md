@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-03 — Security fixes
+
+**Theme: write only what's documented, show only what's public.** Product, variant and
+discount updates stop writing arbitrary body keys (a marketplace seller could move a product
+into another tenant), and storefront cart/quote and seller catalog responses stop exposing row
+internals. Upgrading is recommended for every install; marketplace installs especially.
+
+### Upgrade notes
+- Clients that read `id` or `tenant_uuid` from cart, checkout-quote or seller catalog responses,
+  or the `commission_*` columns from seller catalog responses, no longer receive them. Use `uuid`.
+- PATCH bodies with keys outside the documented fields are no longer an error: the extra keys are
+  ignored. Discount `product_scope` can no longer be set through the API.
+
 ### Security
 - **Product and variant updates can no longer rewrite identity columns.** `PATCH` on a product
   (admin `/commerce/admin/products/{uuid}` and seller `/seller/{sellerUuid}/products/{uuid}`) and
