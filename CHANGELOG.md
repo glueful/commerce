@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-03 — Cost, write-offs and scanning
+
 **Theme: cost, write-offs and scanning.** Variants carry a private cost price and a public
 barcode; cost is frozen onto order lines and stock movements as it is written; manual stock
 adjustments take a validated reason (with write-offs and a note); an admin scan lookup feeds

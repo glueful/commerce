@@ -5,16 +5,15 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tests\Support;
 
 /**
- * The migrations Commerce has released (v1.0.0 through v1.16.1), with the SHA-256 of each file
+ * The migrations Commerce has released (v1.0.0 through v1.17.0), with the SHA-256 of each file
  * exactly as it shipped (001–023 taken from commit d63212f, identical to tag v1.14.0; 024 from
- * tag v1.15.0).
+ * tag v1.15.0; 025 as shipped in v1.17.0).
  *
  * The framework's schema readiness compares the checksum in each install's `migrations` receipt
  * with the SHA-256 of the shipped file; any difference makes Commerce Divergent (migrate:verify
  * exits 1, extensions:enable fails at verify-readiness) and there is no supported repair. So a
  * released migration file must never change by a single byte: a schema fix goes into a new
- * migration. 024 shipped in v1.15.0 (hash verified against that tag). 025 (1.17.0) is not
- * released yet and is not listed.
+ * migration. 024 shipped in v1.15.0 (hash verified against that tag); 025 shipped in v1.17.0.
  */
 final class ReleasedMigrations
 {
@@ -68,6 +67,8 @@ final class ReleasedMigrations
             => '6546ce84ca35146924c5feaee61ef2f4c60057753b97f27e054392dcfef61a32',
         '024_CreateStockLocations.php'
             => '6817427935947607bf8144140d1bbc429bcad245bc76c7e1956abe682115b0c8',
+        '025_AddCostBarcodeAndMovementDetail.php'
+            => '60d9e359a7784ebf68e92df6a57aaa80575c0938a03cf6b19366a71c5004c809',
     ];
 
     /** The extension's `migrations/` directory. */
