@@ -186,6 +186,30 @@ final class VariantLookupTest extends CommerceRouterTestCase
         }
     }
 
+    public function testPaddingAroundAFullLengthCodeIsTrimmedNotRefused(): void
+    {
+        $code = str_repeat('7', 64);
+        $this->seedVariant('scan-full', 'SCANFULL', $code);
+
+        $data = $this->json($this->lookup('  ' . $code . '  '))['data'];
+
+        self::assertSame('barcode', $data['matched_on']);
+        self::assertCount(1, $data['items']);
+    }
+
+    public function testABarcodeSharedByManyVariantsReturnsAtMostTheLimit(): void
+    {
+        $limit = VariantRepository::BARCODE_LOOKUP_LIMIT;
+        for ($i = 0; $i <= $limit; $i++) {
+            $this->seedVariant("scan-many-{$i}", "MANY-{$i}", '8888888888888');
+        }
+
+        $items = $this->json($this->lookup('8888888888888'))['data']['items'];
+
+        self::assertCount($limit, $items);
+        self::assertSame('MANY-0', $items[0]['sku'], 'the oldest variants come first');
+    }
+
     public function testResponseNeverContainsCostPrice(): void
     {
         $this->seedVariant('scan-cost', 'COSTSKU', '5555555555555', cost: 12345);

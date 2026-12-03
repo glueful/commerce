@@ -339,7 +339,7 @@ a 422 on `reason`; a direction-bound reason with a delta of the wrong sign is a
 422 on `delta` (`either` reasons still accept a delta of 0); `unit_cost` is
 accepted only with `received` and must be `>= 0`, else a 422 on `unit_cost`.
 `note` is optional free text, trimmed (blank becomes `null`), at most 255
-characters. A refused adjustment writes nothing. The seller `stock.adjusted`
+characters after trimming. A refused adjustment writes nothing. The seller `stock.adjusted`
 webhook keeps its shape (no note, no cost).
 
 Apps add their own reasons under `commerce.stock.adjustment_reasons`:
@@ -377,10 +377,12 @@ sellers can sell the same item under the same GTIN. The barcode is public and
 appears on storefront variant reads.
 
 `GET /commerce/admin/variants/lookup?code=` (the same permission as the admin
-product list) matches `code` exactly against barcodes in the tenant, then, only
-when no barcode matches, against SKUs. It returns
+product list) matches `code` (trimmed, at most 64 characters) exactly and
+case-sensitively against barcodes in the tenant, then, only when no barcode
+matches, against SKUs. It returns
 `{matched_on: "barcode" | "sku" | null, items: [...]}`; a miss is a 200 with no
-items, and several matches all come back for the till to choose. Each item
+items, and several matches come back for the till to choose (at most 50, oldest
+first). Each item
 carries `variant_uuid`, `product_uuid`, `product_name`, `product_status`, `sku`,
 `barcode`, `price`, `currency`, `status`, `quantity` (`null` for untracked
 stock), `admin_draft_eligible` and `admin_draft_ineligible_reason`

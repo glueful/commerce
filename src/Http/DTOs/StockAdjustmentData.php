@@ -10,7 +10,8 @@ use Glueful\Validation\Contracts\RequestData;
 
 /**
  * Body of the admin and seller stock-adjust endpoints. The reason, direction,
- * receipt-cost (`unit_cost`, only with `received`) and note rules are enforced in
+ * receipt-cost (`unit_cost`, only with `received`) and note (at most 255 characters once
+ * trimmed) rules are enforced in
  * {@see InventoryService::adjustAt()}
  * (cost/barcode/write-off spec §5.4), so the CLI gets them too.
  */
@@ -25,7 +26,8 @@ final class StockAdjustmentData implements RequestData
         public readonly ?string $reference_uuid = null,
         #[Rule('string')]
         public readonly ?string $location_uuid = null,
-        #[Rule('string|max:255')]
+        // No `max` here: the 255-character limit applies to the TRIMMED note, in adjustAt().
+        #[Rule('string')]
         public readonly ?string $note = null,
         #[Rule('integer')]
         public readonly ?int $unit_cost = null,

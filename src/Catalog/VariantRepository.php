@@ -8,6 +8,9 @@ use Glueful\Bootstrap\ApplicationContext;
 
 final class VariantRepository
 {
+    /** Most variants one barcode scan returns ({@see self::findByBarcode()}). */
+    public const BARCODE_LOOKUP_LIMIT = 50;
+
     /** @param array<string,mixed> $row */
     public function insert(ApplicationContext $context, array $row): void
     {
@@ -72,16 +75,26 @@ final class VariantRepository
      * Every variant of this tenant carrying exactly `$barcode` (admin scan lookup, design spec
      * §5.6), served by the `(tenant_uuid, barcode)` index from migration 025. A list, not a row:
      * barcodes are deliberately not unique, because two marketplace sellers can sell the same
-     * manufacturer item under one GTIN. Ordered by insertion so a till sees a stable order.
+     * manufacturer item under one GTIN. Ordered by insertion so a till sees a stable order, and
+     * capped at {@see self::BARCODE_LOOKUP_LIMIT} rows so a code shared by many variants cannot
+     * turn one scan into an unbounded read.
+     *
+     * The match is case-sensitive on every driver. MySQL's default collations compare
+     * case-insensitively, so there the indexed `=` is paired with a `BINARY` comparison: the index
+     * still narrows the rows and the binary predicate keeps only the exact code.
      *
      * @return list<array<string,mixed>>
      */
     public function findByBarcode(ApplicationContext $context, string $tenant, string $barcode): array
     {
-        $rows = db($context)->table('commerce_variants')
+        $query = db($context)->table('commerce_variants')
             ->where('tenant_uuid', '=', $tenant)
-            ->where('barcode', '=', $barcode)
-            ->orderBy('id', 'ASC')
+            ->where('barcode', '=', $barcode);
+        if (db($context)->getDriverName() === 'mysql') {
+            $query->whereRaw('BINARY barcode = ?', [$barcode]);
+        }
+        $rows = $query->orderBy('id', 'ASC')
+            ->limit(self::BARCODE_LOOKUP_LIMIT)
             ->get();
 
         return array_map(fn (array $row): array => $this->decodeJson($row), $rows);
