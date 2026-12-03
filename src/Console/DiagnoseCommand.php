@@ -40,6 +40,17 @@ final class DiagnoseCommand extends BaseCommand
         $this->line('Tenancy enabled: ' . ($report['tenancy']['enabled'] ? 'yes' : 'no'));
 
         $this->line('');
+        $this->line('<info>Catalog integrity</info>');
+        $catalogClean = $this->listFindings(
+            'variants_missing_stock',
+            'Variants with no stock row (reading their product fails)',
+            $report['database']['variants_missing_stock']
+        );
+        if ($catalogClean) {
+            $this->line('OK: every variant has a stock row.');
+        }
+
+        $this->line('');
         $this->line('<info>Stock locations</info>');
         $stock = $report['stock_locations'];
         $problems = [
@@ -48,26 +59,38 @@ final class DiagnoseCommand extends BaseCommand
             'stock_on_archived_locations' => 'Stock held at archived locations',
             'tenants_without_default' => 'Tenants with tracked stock but no default location',
         ];
-        $clean = true;
+        $stockClean = true;
         foreach ($problems as $key => $label) {
-            $count = count($stock[$key]);
-            if ($count === 0) {
-                continue;
-            }
-            $clean = false;
-            $this->line("<comment>{$label}: {$count}</comment>");
-            foreach (array_slice($stock[$key], 0, self::MAX_FINDINGS) as $finding) {
-                $this->line('  ' . $this->describe($key, $finding));
-            }
-            if ($count > self::MAX_FINDINGS) {
-                $this->line('  ... and ' . ($count - self::MAX_FINDINGS) . ' more');
-            }
+            $stockClean = $this->listFindings($key, $label, $stock[$key]) && $stockClean;
         }
-        if ($clean) {
+        if ($stockClean) {
             $this->line('OK: no stock location integrity problems found.');
         }
 
-        return ($input->getOption('strict') && !$clean) ? self::FAILURE : self::SUCCESS;
+        // B1: with --strict, any finding in any section fails.
+        return ($input->getOption('strict') && !($catalogClean && $stockClean)) ? self::FAILURE : self::SUCCESS;
+    }
+
+    /**
+     * Prints one finding list (capped at MAX_FINDINGS lines); true when it is empty.
+     *
+     * @param list<array<string,mixed>|string> $findings
+     */
+    private function listFindings(string $key, string $label, array $findings): bool
+    {
+        $count = count($findings);
+        if ($count === 0) {
+            return true;
+        }
+        $this->line("<comment>{$label}: {$count}</comment>");
+        foreach (array_slice($findings, 0, self::MAX_FINDINGS) as $finding) {
+            $this->line('  ' . $this->describe($key, $finding));
+        }
+        if ($count > self::MAX_FINDINGS) {
+            $this->line('  ... and ' . ($count - self::MAX_FINDINGS) . ' more');
+        }
+
+        return false;
     }
 
     /** @param array<string,mixed>|string $finding */
@@ -79,6 +102,12 @@ final class DiagnoseCommand extends BaseCommand
 
         $where = 'tenant=' . $this->tenant((string) $finding['tenant_uuid'])
             . ' variant=' . OutputFormatter::escape((string) $finding['variant_uuid']);
+
+        if ($key === 'variants_missing_stock') {
+            return 'tenant=' . $this->tenant((string) $finding['tenant_uuid'])
+                . ' product=' . OutputFormatter::escape((string) $finding['product_uuid'])
+                . ' variant=' . OutputFormatter::escape((string) $finding['variant_uuid']);
+        }
 
         if ($key === 'level_drift') {
             return "{$where} total={$finding['total']} levels_sum={$finding['levels_sum']}";

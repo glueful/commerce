@@ -39,9 +39,11 @@ gained optional trailing location parameters.
   admin draft orders take `stock_location_uuid` to claim from a chosen location.
 - **Diagnostics**: `commerce:diagnose` gains a "Stock locations" section (total vs. sum of levels,
   levels pointing at missing locations, non-zero levels on archived locations, tenants with stock
-  but no default); `--strict` makes any finding exit 1 (the default still exits 0). Tenancy adoption
-  is refused when both the sentinel store and the target tenant already have locations, archived
-  ones included.
+  but no default) and a "Catalog integrity" section listing variants with no stock row (the report
+  already computed `variants_missing_stock` but the command never printed it). `--strict` makes
+  any finding in either section exit 1 (the default still exits 0). Tenancy adoption is refused
+  when both the sentinel store and the target tenant already have locations, archived ones
+  included.
 
 ### Changed
 - **Additive response and query keys** (no existing key changes meaning): `stock.adjust` takes an

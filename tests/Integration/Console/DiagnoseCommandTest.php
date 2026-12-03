@@ -22,6 +22,7 @@ final class DiagnoseCommandTest extends CommerceTestCase
         self::assertSame(Command::SUCCESS, $exit);
         $out = $tester->getDisplay();
         self::assertStringContainsString('OK: no stock location integrity problems found.', $out);
+        self::assertStringContainsString('OK: every variant has a stock row.', $out);
         self::assertStringNotContainsString('variant=', $out);
         self::assertStringNotContainsString('tenant=', $out);
     }
@@ -116,6 +117,32 @@ final class DiagnoseCommandTest extends CommerceTestCase
         $tester = new CommandTester($this->command());
 
         self::assertSame(Command::FAILURE, $tester->execute(['--strict' => true]));
+        self::assertSame(Command::SUCCESS, $tester->execute([]));
+    }
+
+    /**
+     * F4 (B1 ruling: any finding in any section): a variant with no stock row is printed
+     * with its identity and fails --strict on its own, with no stock-location finding.
+     */
+    public function testVariantsMissingStockArePrintedAndFailStrict(): void
+    {
+        $this->connection->table('commerce_products')->insert([
+            'uuid' => 'diagprod0001', 'tenant_uuid' => 'tenantdiag01', 'slug' => 'diagprod0001',
+            'name' => 'Diag Product', 'type' => 'physical', 'status' => 'active',
+        ]);
+        $this->connection->table('commerce_variants')->insert([
+            'uuid' => 'diagvar00001', 'tenant_uuid' => 'tenantdiag01', 'product_uuid' => 'diagprod0001',
+            'sku' => 'diagvar00001', 'option_values' => '[]', 'price' => 500, 'currency' => 'USD',
+            'status' => 'active',
+        ]);
+
+        $tester = new CommandTester($this->command());
+
+        self::assertSame(Command::FAILURE, $tester->execute(['--strict' => true]));
+        $out = $tester->getDisplay();
+        self::assertStringContainsString('Variants with no stock row (reading their product fails): 1', $out);
+        self::assertStringContainsString('tenant=tenantdiag01 product=diagprod0001 variant=diagvar00001', $out);
+        self::assertStringContainsString('OK: no stock location integrity problems found.', $out);
         self::assertSame(Command::SUCCESS, $tester->execute([]));
     }
 

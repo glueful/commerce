@@ -278,8 +278,9 @@ php glueful commerce:tenancy:adopt --tenant=<tenant-uuid>
 ```
 
 The command runs in one transaction, refuses mixed tenant data, and rekeys all
-commerce tenant-owned tables including sequences. `commerce:diagnose` reports
-contract bindings and sentinel row counts so orphaned rows are visible.
+commerce tenant-owned tables including sequences. `commerce:diagnose` does not
+print sentinel row counts; `DiagnosticsReport::build()` returns them under
+`tenancy.sentinel_rows` for hosts that want to check for orphaned rows.
 
 Stock locations are per tenant, so adoption also refuses when both the sentinel
 store and the target tenant already have stock locations, archived ones
@@ -294,7 +295,7 @@ merged. Nothing moves when it refuses.
 - `commerce:downloads:backfill`
 - `commerce:customers:link-guests`
 - `commerce:tenancy:adopt`
-- `commerce:diagnose [--strict]` — reports bindings, sentinel rows and stock-location integrity findings; exits 0 by default even with findings, and `--strict` exits 1 on any finding (for cron or CI gates)
+- `commerce:diagnose [--strict]` — prints contract bindings and whether tenancy is enabled, then its findings: variants with no stock row, and stock-location integrity findings (total/level drift, levels at missing locations, stock at archived locations, tenants with stock but no default); exits 0 by default even with findings, and `--strict` exits 1 on any finding (for cron or CI gates)
 
 Marketplace (host-cron; all no-ops while the master switch is off):
 
