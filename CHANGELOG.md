@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-03 — Cart refuses archived products
+
+**Theme: what the shop hides, the cart refuses.** The storefront already hid archived products,
+but the cart and checkout still accepted their variants (and inactive variants) by uuid. They
+now refuse them with the same rule admin draft orders apply since 1.17.0. The release also
+tightens the 1.17.0 scan lookup and the adjustment note limit.
+
+### Upgrade notes
+- A shopper's cart line whose product is archived, or whose variant is not `active`, now gets
+  the "no longer available" 422 at cart view, quote and checkout, exactly as a deleted
+  product's line already did. Draft-status products remain purchasable.
+
+### Fixed
+- The storefront cart accepted a variant of an `archived` product, or a variant whose status is
+  not `active`, when the variant uuid was sent directly, and checkout ordered it. Adding the line
+  or changing its quantity is now a 422 on `variant_uuid`; a line that became unavailable after
+  it was added is a 422 on `lines.{n}` at cart view, quote and checkout, and no order is placed.
+- The admin scan lookup matched codes case-insensitively on MySQL (its default collations
+  ignore case), so a scan of `ABC-123` returned a variant whose barcode or SKU is `AbC-123`.
+  Barcode and SKU matches are now exact on every driver.
+- The scan lookup read every variant sharing a barcode. It now returns at most 50, oldest
+  first.
+- The 64-character limit on the lookup `code` and the 255-character limit on an adjustment
+  `note` were checked before trimming, so padding around a value of full length was a 422.
+  Both limits now apply to the trimmed value.
+
 ## [1.17.0] - 2026-12-03 — Cost, write-offs and scanning
 
 **Theme: cost, write-offs and scanning.** Variants carry a private cost price and a public
