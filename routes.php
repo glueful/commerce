@@ -60,79 +60,84 @@ $rate = static function (string $key, int $attempts, int $window = 60) use ($lim
     return 'rate_limit:' . max(1, $attempts) . ',' . max(1, $window);
 };
 
-$router->group(
-    ['prefix' => '/commerce', 'middleware' => $tenantMiddleware],
-    function (Router $router) use ($rate): void {
-    // Products currently have NO rate middleware; `catalog` (Layer 6 Global
-    // Constraints) is a new config key applied here for the first time, and
-    // also covers the public category tree below.
-    $catalogRate = $rate('catalog', 120);
+// Storefront (shopper-facing) routes: the catalog, cart, checkout, the customer's order and
+// download routes, and /commerce/account/*. Behind the `commerce.storefront.enabled` route
+// switch (default on); admin, marketplace and seller routes below are unaffected.
+$router->whenEnabled('commerce.storefront.enabled', function (Router $router) use ($rate, $tenantMiddleware): void {
+    $router->group(
+        ['prefix' => '/commerce', 'middleware' => $tenantMiddleware],
+        function (Router $router) use ($rate): void {
+        // Products currently have NO rate middleware; `catalog` (Layer 6 Global
+        // Constraints) is a new config key applied here for the first time, and
+        // also covers the public category tree below.
+        $catalogRate = $rate('catalog', 120);
 
-    $router->get('/products', [ProductController::class, 'index'])
-        ->middleware($catalogRate)
-        ->name('commerce.products.index');
-    $router->get('/products/{slug}', [ProductController::class, 'show'])
-        ->where('slug', '[a-z0-9-]+')
-        ->middleware($catalogRate)
-        ->name('commerce.products.show');
+        $router->get('/products', [ProductController::class, 'index'])
+            ->middleware($catalogRate)
+            ->name('commerce.products.index');
+        $router->get('/products/{slug}', [ProductController::class, 'show'])
+            ->where('slug', '[a-z0-9-]+')
+            ->middleware($catalogRate)
+            ->name('commerce.products.show');
 
-    $router->get('/categories', [CategoryController::class, 'index'])
-        ->middleware($catalogRate)
-        ->name('commerce.categories.index');
+        $router->get('/categories', [CategoryController::class, 'index'])
+            ->middleware($catalogRate)
+            ->name('commerce.categories.index');
 
-    // Public review submit + approved list (Layer 6 Global Constraints,
-    // storefront-reviews block): the POST uses the stricter `review_submit`
-    // key; the GET reuses `catalogRate` (same key the product/category reads
-    // above share).
-    $router->post('/products/{slug}/reviews', [ReviewController::class, 'store'])
-        ->where('slug', '[a-z0-9-]+')
-        ->middleware($rate('review_submit', 5))
-        ->name('commerce.products.reviews.store');
-    $router->get('/products/{slug}/reviews', [ReviewController::class, 'index'])
-        ->where('slug', '[a-z0-9-]+')
-        ->middleware($catalogRate)
-        ->name('commerce.products.reviews.index');
+        // Public review submit + approved list (Layer 6 Global Constraints,
+        // storefront-reviews block): the POST uses the stricter `review_submit`
+        // key; the GET reuses `catalogRate` (same key the product/category reads
+        // above share).
+        $router->post('/products/{slug}/reviews', [ReviewController::class, 'store'])
+            ->where('slug', '[a-z0-9-]+')
+            ->middleware($rate('review_submit', 5))
+            ->name('commerce.products.reviews.store');
+        $router->get('/products/{slug}/reviews', [ReviewController::class, 'index'])
+            ->where('slug', '[a-z0-9-]+')
+            ->middleware($catalogRate)
+            ->name('commerce.products.reviews.index');
 
-    $cartRate = $rate('cart', 60);
-    $checkoutRate = $rate('checkout', 30);
-    $orderRate = $rate('orders', 60);
+        $cartRate = $rate('cart', 60);
+        $checkoutRate = $rate('checkout', 30);
+        $orderRate = $rate('orders', 60);
 
-    $router->post('/cart', [CartController::class, 'create'])->middleware($cartRate);
-    $router->get('/cart', [CartController::class, 'show'])->middleware($cartRate);
-    $router->post('/cart/lines', [CartController::class, 'addLine'])->middleware($cartRate);
-    $router->patch('/cart/lines/{uuid}', [CartController::class, 'updateLine'])->middleware($cartRate);
-    $router->delete('/cart/lines/{uuid}', [CartController::class, 'removeLine'])->middleware($cartRate);
-    $router->post('/cart/discount', [CartController::class, 'applyDiscount'])->middleware($cartRate);
-    $router->delete('/cart/discount', [CartController::class, 'removeDiscount'])->middleware($cartRate);
+        $router->post('/cart', [CartController::class, 'create'])->middleware($cartRate);
+        $router->get('/cart', [CartController::class, 'show'])->middleware($cartRate);
+        $router->post('/cart/lines', [CartController::class, 'addLine'])->middleware($cartRate);
+        $router->patch('/cart/lines/{uuid}', [CartController::class, 'updateLine'])->middleware($cartRate);
+        $router->delete('/cart/lines/{uuid}', [CartController::class, 'removeLine'])->middleware($cartRate);
+        $router->post('/cart/discount', [CartController::class, 'applyDiscount'])->middleware($cartRate);
+        $router->delete('/cart/discount', [CartController::class, 'removeDiscount'])->middleware($cartRate);
 
-    $router->post('/checkout/quote', [CheckoutController::class, 'quote'])->middleware($checkoutRate);
-    $router->post('/checkout', [CheckoutController::class, 'place'])->middleware($checkoutRate);
+        $router->post('/checkout/quote', [CheckoutController::class, 'quote'])->middleware($checkoutRate);
+        $router->post('/checkout', [CheckoutController::class, 'place'])->middleware($checkoutRate);
 
-    $router->get('/orders/{number}', [OrderController::class, 'show'])->middleware($orderRate);
-    $router->post('/orders/{number}/payment', [OrderController::class, 'retryPayment'])->middleware($orderRate);
-    $router->get('/orders', [OrderController::class, 'mine'])->middleware(['auth', $orderRate]);
-    $router->get('/orders/{number}/downloads', [OrderController::class, 'downloads'])->middleware($orderRate);
-    $router->post('/orders/{number}/downloads/{grantUuid}/url', [OrderController::class, 'downloadUrl'])
-        ->middleware($orderRate);
+        $router->get('/orders/{number}', [OrderController::class, 'show'])->middleware($orderRate);
+        $router->post('/orders/{number}/payment', [OrderController::class, 'retryPayment'])->middleware($orderRate);
+        $router->get('/orders', [OrderController::class, 'mine'])->middleware(['auth', $orderRate]);
+        $router->get('/orders/{number}/downloads', [OrderController::class, 'downloads'])->middleware($orderRate);
+        $router->post('/orders/{number}/downloads/{grantUuid}/url', [OrderController::class, 'downloadUrl'])
+            ->middleware($orderRate);
 
-    $router->get('/downloads/{token}', [DownloadLinkController::class, 'show'])->middleware($rate('downloads', 60));
-    }
-);
+        $router->get('/downloads/{token}', [DownloadLinkController::class, 'show'])->middleware($rate('downloads', 60));
+        }
+    );
 
-$router->group([
-    'prefix' => '/commerce/account',
-    'middleware' => array_merge(['auth'], $tenantMiddleware),
-], function (Router $router): void {
-    $router->get('/addresses', [AccountAddressController::class, 'index']);
-    $router->post('/addresses', [AccountAddressController::class, 'store']);
-    $router->patch('/addresses/{uuid}', [AccountAddressController::class, 'update']);
-    $router->delete('/addresses/{uuid}', [AccountAddressController::class, 'destroy']);
-    $router->get('/wishlist', [AccountWishlistController::class, 'index']);
-    $router->post('/wishlist', [AccountWishlistController::class, 'store']);
-    $router->post('/wishlist/import', [AccountWishlistController::class, 'import']);
-    $router->delete('/wishlist/{productUuid}', [AccountWishlistController::class, 'destroy']);
-    // No guest-order claim route: Commerce cannot establish that an email is verified, so
-    // claiming is a service seam the calling application invokes with an email it verified.
+    $router->group([
+        'prefix' => '/commerce/account',
+        'middleware' => array_merge(['auth'], $tenantMiddleware),
+    ], function (Router $router): void {
+        $router->get('/addresses', [AccountAddressController::class, 'index']);
+        $router->post('/addresses', [AccountAddressController::class, 'store']);
+        $router->patch('/addresses/{uuid}', [AccountAddressController::class, 'update']);
+        $router->delete('/addresses/{uuid}', [AccountAddressController::class, 'destroy']);
+        $router->get('/wishlist', [AccountWishlistController::class, 'index']);
+        $router->post('/wishlist', [AccountWishlistController::class, 'store']);
+        $router->post('/wishlist/import', [AccountWishlistController::class, 'import']);
+        $router->delete('/wishlist/{productUuid}', [AccountWishlistController::class, 'destroy']);
+        // No guest-order claim route: Commerce cannot establish that an email is verified, so
+        // claiming is a service seam the calling application invokes with an email it verified.
+    });
 });
 
 // The non-marketplace admin surface is declared once in AdminRouteCatalog and mounted
@@ -148,17 +153,18 @@ AdminRouteCatalog::mount($router, AdminMountProfile::native(
 ));
 
 // Marketplace MV1 (design spec §2.1/§2.8): the WHOLE group registers ONLY when
-// the install master switch is on -- mirrors the `$tenantMiddleware` config
-// read above, never `MarketplaceMode::installEnabled()` (routes.php has no
+// the install master switch is on -- the `commerce.marketplace.enabled` route
+// switch, never `MarketplaceMode::installEnabled()` (routes.php has no
 // container-resolved instance to call it on, and the semantics are identical:
-// `commerce.marketplace.enabled` only, zero database reads). These are
+// `commerce.marketplace.enabled` only, zero database reads). As a route switch
+// its value is part of the cached route table's signature. These are
 // OPERATOR FOUNDATION surfaces (seller/membership CRUD) -- usable while a
 // workspace is INACTIVE (design spec §2.3) -- so, unlike future seller-member
 // surfaces, there is no additional `activeFor()`/per-workspace gate here.
 // Nested under the SAME `/commerce/admin` stack, preserving the identical
 // `auth -> optional tenant -> require_scope:commerce:read|write` composition
 // order the group above uses.
-$marketplaceEnabled = (bool) config($context, 'commerce.marketplace.enabled', false);
+$marketplaceEnabled = $router->routeSwitchEnabled('commerce.marketplace.enabled');
 
 if ($marketplaceEnabled) {
     $router->group([

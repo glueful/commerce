@@ -44,11 +44,21 @@ soft-binding seam pattern.
 Shipping and tax are contracts with delegating defaults: app-bound provider >
 DB-backed (when zone/rate rows exist) > config fallback. Line-level tax is
 available through the optional `LineTaxCalculator` contract; checkout dispatches
-it automatically when the bound calculator implements it.
+it automatically when the bound calculator implements it. Tax-inclusive prices use the optional
+`InclusiveTaxCalculator` contract (see Tax-Inclusive Prices).
 
 ## Storefront API
 
 Base path: `/commerce`. Public routes are rate-limited (config-driven).
+
+The storefront routes, everything in this section plus `/commerce/account/*`, can be switched
+off with `COMMERCE_STOREFRONT_ENABLED=false` (`commerce.storefront.enabled`, default `true`) for
+an install that sells only through admin draft orders or serves its own storefront API. They are
+then not registered, so requests get a `404`; the admin, marketplace and seller routes are
+unaffected. It is a framework route switch, so the change takes effect even with a cached route
+table (as does `COMMERCE_MARKETPLACE_ENABLED`). Order emails link customers to
+`/commerce/downloads/{token}` for digital items, so keep the storefront on if you sell digital
+products.
 
 - `GET /products` — paginated; filters: `category` (slug), `tag` (slug),
   `attributes` (`attribute-slug:value-slug` pairs, AND, max 5)
@@ -202,7 +212,7 @@ product moves to a new owner (adoption or transfer), every variant's
 `cost_price` is cleared so the new owner never sees the previous owner's cost;
 the barcode is kept, and past order lines keep their own cost snapshots.
 
-Requires `glueful/framework` ≥ 1.95.0 (its query-builder row locks and `RowLock`). Provider payouts and dispute ingestion
+Requires `glueful/framework` ≥ 1.96.0 (its query-builder row locks and `RowLock` from 1.95, and route switches from 1.96). Provider payouts and dispute ingestion
 additionally need a `PayoutCollector` implementation (e.g. `glueful/payvia`
 ≥ 2.1.0); without one, payouts stay manual.
 
@@ -214,7 +224,11 @@ return [
 
     // Config fallbacks — used only until DB zone/rate rows exist or an app
     // binds its own providers.
-    'tax' => ['flat_rate_bps' => (int) env('COMMERCE_TAX_BPS', 0)],
+    'tax' => [
+        'flat_rate_bps' => (int) env('COMMERCE_TAX_BPS', 0),
+        // Prices include tax (see Tax-Inclusive Prices).
+        'prices_include_tax' => (bool) env('COMMERCE_TAX_PRICES_INCLUDE_TAX', false),
+    ],
     'shipping' => [
         'methods' => [
             ['id' => 'standard', 'label' => 'Standard shipping', 'amount' => 500, 'free_over' => 5000],
@@ -222,6 +236,9 @@ return [
     ],
 
     'cart' => ['ttl_days' => (int) env('COMMERCE_CART_TTL_DAYS', 30)],
+
+    // Route switch: off removes the storefront routes (see Storefront API).
+    'storefront' => ['enabled' => (bool) env('COMMERCE_STOREFRONT_ENABLED', true)],
 
     'rate_limits' => [
         'cart' => [(int) env('COMMERCE_CART_RATE_LIMIT', 60), 60],
@@ -281,6 +298,91 @@ timeout, claim lease — validated strictly greater than the timeout — respons
 cap, consecutive-failure disable threshold, secret rotation overlap, retention,
 sweep batching). All defaults are operational tuning only; no marketplace
 behavior turns on without the master switch.
+
+## Tax-Inclusive Prices
+
+In much of the world, shelf prices include VAT or GST: a price of 12.00 means the customer pays
+12.00, of which 2.00 is 20% VAT. Set `COMMERCE_TAX_PRICES_INCLUDE_TAX=true`
+(`commerce.tax.prices_include_tax`, default `false`) and Commerce treats every price it is given
+as gross: variant prices, fixed-amount discounts and shipping rates. Tax is then extracted from
+what the customer pays instead of being added to it.
+
+| 20% VAT, a 12.00 item, 6.00 shipping | `tax_total` | `grand_total` |
+|---|---|---|
+| Off (default): tax added on top | 3.60 | 21.60 |
+| On: tax contained in the prices | 3.00 | 18.00 |
+
+- **Every pricing path follows it**: storefront checkout quote and placement, admin draft
+  re-pricing and draft finalization. A basket has one price in a shop.
+- **Per business.** It is read through `CommerceSettings`, so a host that binds a
+  `CommerceSettingsOverride` can set it per business at runtime. A draft takes the mode in force
+  when it is finalized.
+- **Frozen on the order.** `commerce_orders.prices_include_tax` records the mode the order's
+  totals were computed in, and the admin and storefront order responses, invoice data
+  (`order.prices_include_tax`) and payment-link views expose it. When it is `true`, `tax_total`
+  is already inside `grand_total`: show "includes VAT 3.00", not a tax line to add. Orders placed
+  before the setting existed read as `false`. Sales reports need no change: `grand_total −
+  tax_total` is revenue net of tax in both modes.
+- **Rounding.** The tax contained in a gross amount is `gross × rate / (1 + rate)`, rounded half
+  up like the exclusive rounding. The database rates calculator extracts per line (and from
+  shipping when a `shipping_taxable` rate matches), so the per-line `tax_amount` and its
+  breakdown keep their meaning; the flat-rate fallback extracts once from the total.
+- **Marketplace.** A seller's `attributed_total` does not add the tax again (the split still sums
+  to `grand_total`); `allocated_tax` is the seller's share of the contained tax. Commission is
+  taken on the line's price after discount and **net of the tax it contains**, so the platform
+  never takes commission on tax the seller must remit.
+
+**Custom tax calculators.** Extraction needs the calculator's rate, so it lives in the
+calculator: implement the optional `Contracts\InclusiveTaxCalculator` (`quoteInclusive()` and
+`quoteDetailedInclusive()`, the same shapes as `quote()` and `quoteDetailed()` but on gross
+amounts). The built-in calculators implement it. With the setting on and a bound calculator that
+does not, pricing fails closed with `Tax\TaxConfigurationException` rather than adding tax to a
+gross price, and `commerce:diagnose` reports `tax.status: misconfigured`.
+
+## Manual Draft Discounts
+
+At a counter or on the phone, an operator can take money off an admin draft order on the spot,
+with no discount code: "10% off this one", "call it 50". Each discount records who gave it and
+why.
+
+- **Line discount** (one per draft line): send `manual_discount` on
+  `POST /orders/drafts/{uuid}/lines` or `PATCH /orders/drafts/{uuid}/lines/{lineUuid}`.
+- **Order discount** (one per draft): send `manual_discount` on `PATCH /orders/drafts/{uuid}`.
+- Shape: `{"type": "amount" | "percentage", "value": int, "reason": "..."}`. An `amount` is minor
+  units (gross when prices include tax), a `percentage` is basis points (1 to 10000), and the
+  reason is required (1 to 255 characters). Sending it again replaces it; `null` removes it. The
+  actor is the authenticated admin, never a body field. A malformed discount is a 422 on
+  `manual_discount.type`, `.value` or `.reason`.
+
+**Stacking, in a fixed order.** Line discounts come first, each clamped to its line. A discount
+code then applies to what the lines have left. The order discount applies last, to what remains,
+so it is the operator's final word. Nothing goes below zero, and shipping is never reduced by a
+manual discount. The amounts are spread over the lines by largest remainder, so each line's
+`discount_amount` (its own discount plus its share of the code and order discount) is exact and
+tax is computed on what each line actually costs, in both tax modes.
+
+**Kept, recomputed, frozen.** A line discount stays through a quantity change or `recalculate`:
+a percentage follows the new price and an amount is clamped again. Removing a line removes its
+discount. Finalize applies the stored discounts to the authoritative prices and freezes each
+line's `discount_amount` with the order's `discount_total`; the discounts themselves stay on the
+order as the record of who gave what.
+
+**Audit.** Every set, replace and removal writes an internal `commerce_order_events` row,
+`draft_discount_set` or `draft_discount_cleared`, with the scope (`order` or the line uuid), the
+discount, the amount it took at that moment and the actor. The rows stay on the finalized order's
+trail.
+
+**Wire.** Admin order, draft and finalize responses carry `manual_discount`
+(`{type, value, reason, actor_uuid, at}` or `null`) on the order and on each line, plus each
+line's `discount_amount`. Invoice data lines carry `discount_minor`. The storefront wire carries
+none of it: the reason and actor are internal.
+
+**Who and how much.** Giving a manual discount needs the same `orders` `manage` authority as any
+other draft edit. To limit it, set `COMMERCE_ORDER_DRAFT_MANUAL_DISCOUNT_MAX_BPS`
+(`commerce.orders.draft_manual_discount_max_bps`, default `10000`, meaning no cap): the most that
+line and order discounts together may take, in basis points of the draft's merchandise. A request
+that sets a discount above it is a 422 on `manual_discount`, and finalize refuses a draft that is
+over it (for example after the cap was lowered). `0` turns manual discounts off.
 
 ## Cost and Margin
 

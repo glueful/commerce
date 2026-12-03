@@ -30,8 +30,19 @@ final class DiscountAllocation
      */
     public static function taxableLines(array $lines, ?array $discount, int $discountTotal): array
     {
-        $allocations = self::allocate($lines, $discount, $discountTotal);
+        return self::taxableLinesFor($lines, self::allocate($lines, $discount, $discountTotal));
+    }
 
+    /**
+     * The same taxable lines for allocations worked out elsewhere (manual draft discounts
+     * design §4: `DiscountPlan::taxAllocations()`).
+     *
+     * @param list<array<string,mixed>> $lines
+     * @param array<string,int> $allocations line_uuid => discount amount
+     * @return list<array{taxable_amount:int, tax_class:string, quantity:int, line_uuid:string}>
+     */
+    public static function taxableLinesFor(array $lines, array $allocations): array
+    {
         $taxableLines = [];
         foreach ($lines as $line) {
             $lineUuid = (string) $line['line_uuid'];

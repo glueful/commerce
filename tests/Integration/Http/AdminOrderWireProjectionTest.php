@@ -73,7 +73,10 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
         $item = $body['data'][0];
 
         $this->assertNoInternalColumns($item);
-        self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($item));
+        self::assertEqualsCanonicalizing(
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+            array_keys($item)
+        );
         self::assertSame('ordproj00001', $item['uuid']);
         self::assertSame(5000, (int) $item['grand_total']);
         self::assertSame('USD', $item['currency']);
@@ -165,7 +168,7 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
         self::assertArrayHasKey('events', $order);
         self::assertArrayHasKey('lines', $order);
         self::assertEqualsCanonicalizing(
-            array_merge(OrderProjection::FIELDS, ['events', 'lines', 'seller_orders']),
+            array_merge(OrderProjection::FIELDS, OrderProjection::DERIVED_FIELDS, ['events', 'lines', 'seller_orders']),
             array_keys($order)
         );
     }
@@ -201,7 +204,10 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
 
         self::assertSame(200, $response->getStatusCode());
         $this->assertNoInternalColumns($body['data']);
-        self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($body['data']));
+        self::assertEqualsCanonicalizing(
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+            array_keys($body['data'])
+        );
         self::assertSame('canceled', $body['data']['status']);
     }
 
@@ -217,7 +223,10 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
 
         self::assertSame(200, $response->getStatusCode());
         $this->assertNoInternalColumns($body['data']);
-        self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($body['data']));
+        self::assertEqualsCanonicalizing(
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+            array_keys($body['data'])
+        );
         self::assertSame('paid', $body['data']['status']);
     }
 
@@ -234,7 +243,10 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
 
         self::assertSame(200, $response->getStatusCode());
         $this->assertNoInternalColumns($body['data']);
-        self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($body['data']));
+        self::assertEqualsCanonicalizing(
+            [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+            array_keys($body['data'])
+        );
         self::assertSame('fulfilled', $body['data']['status']);
     }
 
@@ -265,7 +277,10 @@ final class AdminOrderWireProjectionTest extends CommerceTestCase
         self::assertNotEmpty($body['data']['orders']);
         foreach ($body['data']['orders'] as $order) {
             $this->assertNoInternalColumns($order);
-            self::assertEqualsCanonicalizing(OrderProjection::FIELDS, array_keys($order));
+            self::assertEqualsCanonicalizing(
+                [...OrderProjection::FIELDS, ...OrderProjection::DERIVED_FIELDS],
+                array_keys($order)
+            );
         }
     }
 

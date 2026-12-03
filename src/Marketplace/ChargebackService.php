@@ -305,7 +305,8 @@ final class ChargebackService
      * The FULL, historical-context-free auto-expand distribution (design spec
      * §2.5): for EVERY seller order on this order, `attributed_total` distributed
      * across its own lines via {@see LargestRemainder::distribute()}, weighted by
-     * `max(0, line_total - discount_amount + tax_amount)`. This is a PURE function
+     * `max(0, line_total - discount_amount + tax_amount)` (the `+ tax_amount` only on a
+     * tax-exclusive order: an inclusive line's price already contains it). This is a PURE function
      * of the order's own immutable structure -- it is what {@see self::autoExpandFull()}
      * posts VERBATIM for a full chargeback, AND it is the per-line CEILING
      * {@see self::postAttributedLines()}'s over-attribution cap subtracts prior
@@ -334,6 +335,15 @@ final class ChargebackService
     ): array {
         $sellerOrders = $this->sellerOrders->forOrder($c, $tenant, $orderUuid);
 
+        // A tax-inclusive order's line cash already contains its tax_amount; adding it again
+        // would overweight high-tax lines (tax-inclusive prices design §7).
+        $order = db($c)->table('commerce_orders')
+            ->select(['prices_include_tax'])
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('uuid', '=', $orderUuid)
+            ->first();
+        $taxIncluded = (bool) ($order['prices_include_tax'] ?? false);
+
         /** @var array<string,int> $ceilings */
         $ceilings = [];
 
@@ -353,7 +363,7 @@ final class ChargebackService
                 $weights[(string) $orderLine['uuid']] = max(
                     0,
                     (int) $orderLine['line_total'] - (int) $orderLine['discount_amount']
-                        + (int) $orderLine['tax_amount']
+                        + ($taxIncluded ? 0 : (int) $orderLine['tax_amount'])
                 );
             }
 

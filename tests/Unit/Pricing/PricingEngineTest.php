@@ -72,4 +72,14 @@ final class PricingEngineTest extends TestCase
 
         self::assertSame(4859, $totals->grandTotal);
     }
+
+    public function testIncludedTaxIsReportedButNotAddedToTheGrandTotal(): void
+    {
+        $shipping = new ShippingQuote('standard', 'Standard', 500);
+        $tax = new TaxQuote(750);
+        $totals = (new PricingEngine())->price($this->lines(), null, $shipping, $tax, true);
+
+        self::assertSame(750, $totals->taxTotal);
+        self::assertSame(4499, $totals->grandTotal, 'subtotal 3999 + shipping 500; the tax is inside them');
+    }
 }

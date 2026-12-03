@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "e812a78a38c0c6dd37aef5d8f8e3ffd1",
+    "content-hash": "b6b4b76b59d7e61d0fc4cf9e2fe302de",
     "packages": [
         {
             "name": "composer/semver",
@@ -420,16 +420,16 @@
         },
         {
             "name": "glueful/framework",
-            "version": "v1.95.0",
+            "version": "v1.96.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/glueful/framework.git",
-                "reference": "208630cf2f9095291b3b27638ef039499eaf157d"
+                "reference": "25bdab5aafb04fa65f02bf35879213b767def570"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/glueful/framework/zipball/208630cf2f9095291b3b27638ef039499eaf157d",
-                "reference": "208630cf2f9095291b3b27638ef039499eaf157d",
+                "url": "https://api.github.com/repos/glueful/framework/zipball/25bdab5aafb04fa65f02bf35879213b767def570",
+                "reference": "25bdab5aafb04fa65f02bf35879213b767def570",
                 "shasum": ""
             },
             "require": {
@@ -526,8 +526,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-12-03T02:35:30+00:00",
-            "published-time": "2026-12-03T02:41:31+00:00"
+            "time": "2026-12-03T14:22:05+00:00",
+            "published-time": "2026-12-03T14:23:34+00:00"
         },
         {
             "name": "graham-campbell/result-type",

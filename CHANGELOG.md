@@ -2,6 +2,93 @@
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-03 — Counter sales
+
+**Theme: selling at the counter.** Shelf prices can include tax, operators can discount a draft
+on the spot with a recorded reason, a till-only install can switch the storefront off, and
+order events wait for the caller's transaction to commit. Two migrations (026, 027), both
+additive.
+
+### Upgrade notes
+- A listener on `OrderPlaced` or `OrderFulfilled` that throws no longer reaches the code that
+  called checkout, finalize or fulfill. The transaction manager logs it instead, as it already
+  does for `OrderPaid`. The order had already committed, so the throw used to turn a successful
+  call into an error.
+- Code that calls these services inside its own transaction now sees the event, and any listener
+  side effects, only after that transaction commits.
+- Run migrations: `026_AddOrderPricesIncludeTax` adds `commerce_orders.prices_include_tax`
+  (not null, default `false`). Existing orders read as tax-exclusive, which is what they were.
+- Order responses (admin and storefront), invoice data (`order`) and payment-link views gain a
+  `prices_include_tax` boolean. Clients that pin the exact key set need to allow it.
+- `SellerAllocationCalculator::allocate()`, `CommissionCalculator::lineCommission()` and
+  `PricingEngine::price()` gain optional trailing parameters; existing calls behave as before.
+- Run migrations: `027_AddManualDraftDiscounts` adds five nullable `manual_discount_*` columns
+  (type, value, reason, actor, time) to `commerce_orders` and `commerce_order_lines`. Existing
+  rows read as having no manual discount.
+- Admin order responses (index, show, actions and embedded order lists) and draft responses gain
+  `manual_discount`. Admin, draft and finalize line rows gain `discount_amount` and
+  `manual_discount`, and invoice data lines gain `discount_minor`. Clients that pin the exact key
+  set need to allow them. `OrderProjection::DERIVED_FIELDS` lists the derived order keys.
+- Finalized draft orders now record each line's `discount_amount`, which was 0 on every
+  non-marketplace order before. Code that sums lines can use it.
+- `DraftOrderService::update()`, `addLine()`, `updateLine()` and `removeLine()` and
+  `TaxResolver::resolve()` gain optional trailing parameters; existing calls behave as before.
+
+### Added
+- **`commerce.storefront.enabled` (`COMMERCE_STOREFRONT_ENABLED`, default `true`) switches off
+  the storefront routes**: the catalog (`/commerce/products`, `/commerce/categories`, reviews),
+  cart, checkout, the customer's order and download routes, and `/commerce/account/*`. For
+  installs that sell only through admin draft orders or serve their own storefront API. The
+  admin, marketplace and seller routes are unaffected. Order emails link to
+  `/commerce/downloads/{token}` for digital items, so keep it on if you sell digital products.
+- **Tax-inclusive prices: `commerce.tax.prices_include_tax` (`COMMERCE_TAX_PRICES_INCLUDE_TAX`,
+  default `false`).** When on, variant prices, fixed discounts and shipping rates are gross and
+  tax is extracted from them instead of added: a 12.00 item at 20% VAT checks out at 12.00, of
+  which 2.00 is tax, not 14.40. It applies to storefront checkout (quote and placement), admin
+  draft re-pricing and draft finalization alike, and can be set per business through
+  `CommerceSettingsOverride`. The mode is frozen on each order (`prices_include_tax`). On a
+  marketplace order the seller split still sums to the grand total, and commission is taken net
+  of the tax each line contains.
+- **Manual draft discounts.** An operator can discount an admin draft line, or the whole draft,
+  by an amount or a percentage, with a required reason; the authenticated admin is recorded as
+  the actor. Send `manual_discount` on the draft and draft-line endpoints. Line discounts, a
+  discount code and the order discount stack in that order, nothing goes below zero, and each
+  line's `discount_amount` and the tax base reflect them. A line discount stays through quantity
+  changes (a percentage follows the price; an amount is clamped again). Every set and removal is
+  an internal `draft_discount_set` / `draft_discount_cleared` order event. Finalize applies them
+  to the authoritative prices and freezes the line amounts. The storefront wire exposes none of
+  it.
+- **`commerce.orders.draft_manual_discount_max_bps` (`COMMERCE_ORDER_DRAFT_MANUAL_DISCOUNT_MAX_BPS`,
+  default `10000`, no cap)** limits manual discounts, line and order together, as a share of the
+  draft's merchandise. Above it, setting a discount is a 422 and finalize refuses the draft.
+- **`Contracts\InclusiveTaxCalculator`**, an optional contract for extracting tax from gross
+  amounts. `FlatRateTaxCalculator`, `DbTaxCalculator` and `DelegatingTaxCalculator` implement
+  it. With the setting on and a bound calculator that does not, pricing fails closed with
+  `Tax\TaxConfigurationException` (no order is written), and `commerce:diagnose` reports it under
+  `tax`.
+
+### Changed
+- **Requires glueful/framework 1.96 or later.** Both Commerce route switches use the framework's
+  route switches (`declareRouteSwitch()` / `whenEnabled()`), so their values are part of the
+  cached route table's signature. `CommerceServiceProvider::ROUTE_SWITCHES` lists them.
+- **`OrderPlaced` and `OrderFulfilled` now fire after the outermost transaction commits**, as
+  `OrderPaid` already did. `CheckoutService::placeOrder()`, `DraftFinalizationService::finalize()`
+  and `OrderFulfillmentService::fulfill()` now register the event after commit. Before, they
+  dispatched it as soon as their own transaction returned. Called on their own, they behave as
+  before: the event fires before the call returns. Called inside a caller's transaction, the
+  event waits for that transaction to commit and is dropped if it rolls back. Before, listeners
+  heard about an order the caller could still roll back. This affects, for example, an
+  inventory/POS app that finalizes a draft and records its own rows in one transaction.
+
+### Fixed
+- **A percentage discount code over 100% no longer reports a `discount_total` larger than the
+  merchandise on an admin draft.** The draft's grand total was already right; the reported
+  discount now stops at the merchandise it applies to, as a fixed code's always did.
+- **Turning `COMMERCE_MARKETPLACE_ENABLED` off in `.env` now removes the marketplace and seller
+  routes under the route cache.** `routes.php` read the setting directly, and the route cache's
+  signature does not cover env values, so a cached route table kept serving them until the cache
+  was cleared.
+
 ## [1.17.1] - 2026-12-03 — Cart refuses archived products
 
 **Theme: what the shop hides, the cart refuses.** The storefront already hid archived products,

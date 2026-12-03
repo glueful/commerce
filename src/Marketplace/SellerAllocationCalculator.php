@@ -59,7 +59,12 @@ use Glueful\Extensions\Commerce\Support\LargestRemainder;
  *
  * **attributed_total_s** = `subtotal_s - allocated_discount_s +
  * allocated_shipping_s + allocated_tax_s` (`allocated_shipping_discount_s`
- * is NEVER subtracted -- §2.1).
+ * is NEVER subtracted -- §2.1). On a tax-inclusive order (`$taxIncluded`,
+ * tax-inclusive prices design §7) the tax is already inside the merchandise
+ * and shipping amounts, so it is not added again:
+ * `attributed_total_s = subtotal_s - allocated_discount_s + allocated_shipping_s`.
+ * `allocated_tax_s` is still the seller's share of the CONTAINED tax, worked
+ * out exactly as above, so `Σ allocated_tax_s = tax_total` holds in both modes.
  *
  * **Hard reconciliation (§2.5).** Every sum below is asserted to EXACTLY
  * equal its corresponding order-level total before the result is returned;
@@ -89,6 +94,7 @@ final class SellerAllocationCalculator
      * }> $lines
      * @param array{subtotal:int, discount_total:int, shipping_total:int, tax_total:int, grand_total:int} $totals
      * @param 'none'|'value'|'free_shipping' $discountKind
+     * @param bool $taxIncluded the order's frozen `prices_include_tax`
      * @return array<string, array{
      *     subtotal:int,
      *     allocated_discount:int,
@@ -99,8 +105,13 @@ final class SellerAllocationCalculator
      *     tax_attribution_method:string
      * }> keyed by seller_uuid, ascending
      */
-    public static function allocate(array $lines, array $totals, string $discountKind, ?TaxBreakdown $breakdown): array
-    {
+    public static function allocate(
+        array $lines,
+        array $totals,
+        string $discountKind,
+        ?TaxBreakdown $breakdown,
+        bool $taxIncluded = false
+    ): array {
         if (!in_array($discountKind, self::DISCOUNT_KINDS, true)) {
             throw new \InvalidArgumentException("SellerAllocationCalculator: unknown discount kind '{$discountKind}'.");
         }
@@ -163,7 +174,7 @@ final class SellerAllocationCalculator
             $attributedTotal[$sellerUuid] = $subtotalBySeller[$sellerUuid]
                 - $allocatedDiscount[$sellerUuid]
                 + $allocatedShipping[$sellerUuid]
-                + $allocatedTax[$sellerUuid];
+                + ($taxIncluded ? 0 : $allocatedTax[$sellerUuid]);
         }
 
         // ---- hard reconciliation (§2.5) ----

@@ -25,7 +25,9 @@ use Glueful\Validation\ValidationException;
  * allocated shipping and tax, so it is NOT the reserve basis.
  * `merchandise_after_discount = subtotal - allocated_discount` is asserted
  * (a hard {@see LedgerException}, never silently skipped) to equal
- * `attributed_total - allocated_shipping - allocated_tax` -- a mismatch
+ * `attributed_total - allocated_shipping - allocated_tax` (on a tax-inclusive
+ * order, whose `attributed_total` does not add the contained tax:
+ * `attributed_total - allocated_shipping`) -- a mismatch
  * means the seller order's own settlement-shape invariant has drifted, a
  * real bug worth failing loudly on. `reserve_base = max(0,
  * merchandise_after_discount - commission_amount)`; `allocated_shipping_discount`
@@ -89,7 +91,9 @@ final class ReserveService
      * @param array<string,mixed> $sellerOrder the full `commerce_seller_orders`
      *     row (design spec §2.2): `uuid`, `order_uuid`, `seller_uuid`, `currency`,
      *     `subtotal`, `allocated_discount`, `allocated_shipping`, `allocated_tax`,
-     *     `attributed_total`, `commission_amount`, `confirmed_at` are read.
+     *     `attributed_total`, `commission_amount`, `confirmed_at` are read, plus the
+     *     parent order's `prices_include_tax` (merged in by the ledger posting; absent
+     *     reads as false).
      *     `allocated_shipping_discount` is deliberately never read here (design
      *     spec §2.2: never subtracted from the reserve base).
      */
@@ -250,7 +254,10 @@ final class ReserveService
         $commissionAmount = (int) ($sellerOrder['commission_amount'] ?? 0);
 
         $merchandiseAfterDiscount = $subtotal - $allocatedDiscount;
-        $expected = $attributedTotal - $allocatedShipping - $allocatedTax;
+        // A tax-inclusive order's attributed_total already contains its tax (it was not
+        // added on top), so only an exclusive order's allocated_tax comes back out.
+        $taxIncluded = (bool) ($sellerOrder['prices_include_tax'] ?? false);
+        $expected = $attributedTotal - $allocatedShipping - ($taxIncluded ? 0 : $allocatedTax);
 
         if ($merchandiseAfterDiscount !== $expected) {
             throw new LedgerException(sprintf(

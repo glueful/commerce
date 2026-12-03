@@ -7,7 +7,6 @@ namespace Glueful\Extensions\Commerce\Orders;
 use Glueful\Auth\Contracts\UserProviderInterface;
 use Glueful\Auth\UserIdentity;
 use Glueful\Bootstrap\ApplicationContext;
-use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
@@ -16,13 +15,16 @@ use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
+use Glueful\Extensions\Commerce\Pricing\DiscountPlan;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscounts;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
-use Glueful\Extensions\Commerce\Pricing\TaxQuote;
 use Glueful\Extensions\Commerce\Shipping\ShippingQuoteLines;
 use Glueful\Extensions\Commerce\Support\CommerceSettings;
 use Glueful\Extensions\Commerce\Support\EmailNormalizer;
 use Glueful\Extensions\Commerce\Tax\DiscountAllocation;
+use Glueful\Extensions\Commerce\Tax\TaxResolver;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Helpers\Utils;
 use Glueful\Http\Exceptions\Client\NotFoundException;
@@ -123,6 +125,12 @@ final class DraftOrderService
         'shipping_total',
         'tax_total',
         'grand_total',
+        'prices_include_tax',
+        'manual_discount_type',
+        'manual_discount_value',
+        'manual_discount_reason',
+        'manual_discount_actor_uuid',
+        'manual_discount_at',
     ];
 
     private const MAX_CUSTOMER_NAME_LENGTH = 255;
@@ -306,18 +314,30 @@ final class DraftOrderService
      * address carries no `country`, and one with no server-quoted
      * `shipping_method`, before the attempt ledger or any mutation is touched.
      *
+     * MANUAL ORDER DISCOUNT (manual draft discounts design §6): `manual_discount` (an object, or
+     * null to remove it) sets the draft's one order discount, recorded with `$actorUuid`.
+     *
      * @param array<string,mixed> $input
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
-    public function update(ApplicationContext $context, string $uuid, array $input): array
+    public function update(ApplicationContext $context, string $uuid, array $input, ?string $actorUuid = null): array
     {
         $tenant = $this->tenants->tenantUuid($context);
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $input): array {
+        return db($context)->transaction(function () use ($context, $tenant, $uuid, $input, $actorUuid): array {
             $draft = $this->loadDraft($context, $tenant, $uuid);
             $expected = $this->expectedRevision($input, $draft);
             $changes = $this->customerChanges($input, $draft);
             $changes += $this->stockLocationChange($context, $tenant, $input);
+
+            $manual = ManualDiscount::fromRow($draft);
+            $audits = [];
+            if (array_key_exists('manual_discount', $input)) {
+                $previous = $manual;
+                $manual = ManualDiscount::fromInput($input['manual_discount']);
+                $changes += ManualDiscount::columns($manual, $actorUuid, $this->now($context));
+                $audits = $this->auditFor('order', $manual, $previous);
+            }
 
             $mode = array_key_exists('fulfillment_mode', $input)
                 ? $this->assertMode($input['fulfillment_mode'])
@@ -378,49 +398,88 @@ final class DraftOrderService
                 'user_uuid' => array_key_exists('user_uuid', $changes)
                     ? $changes['user_uuid']
                     : ($draft['user_uuid'] ?? null),
+                'manual_discount' => $manual,
             ];
 
-            return $this->commit($context, $tenant, $uuid, $expected, $changes, $state, $methodSupplied, $codeSupplied);
+            return $this->commit(
+                $context,
+                $tenant,
+                $uuid,
+                $expected,
+                $changes,
+                $state,
+                $methodSupplied,
+                $codeSupplied,
+                $audits,
+                $actorUuid
+            );
         });
     }
 
     /**
      * @param array<string,mixed> $input `variant_uuid`, `quantity`, optional
-     *     `addons` (raw selections), optional `expected_revision`
+     *     `addons` (raw selections), optional `manual_discount` (the line's own
+     *     discount, manual draft discounts design §6), optional `expected_revision`
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
-    public function addLine(ApplicationContext $context, string $uuid, array $input): array
+    public function addLine(ApplicationContext $context, string $uuid, array $input, ?string $actorUuid = null): array
     {
         $tenant = $this->tenants->tenantUuid($context);
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $input): array {
+        return db($context)->transaction(function () use ($context, $tenant, $uuid, $input, $actorUuid): array {
             $draft = $this->loadDraft($context, $tenant, $uuid);
             $expected = $this->expectedRevision($input, $draft);
 
             $variantUuid = $this->requiredString($input['variant_uuid'] ?? null, 'variant_uuid');
             $quantity = $this->assertQuantity($input['quantity'] ?? null);
             $selections = $this->assertSelections($input['addons'] ?? []);
+            $manual = ManualDiscount::fromInput($input['manual_discount'] ?? null);
 
             $resolved = $this->resolveEligible($context, $tenant, $variantUuid, $quantity, $selections);
 
-            db($context)->table('commerce_order_lines')->insert(
-                $this->lineRow(Utils::generateNanoID(), $uuid, $resolved)
-            );
+            $lineUuid = Utils::generateNanoID();
+            db($context)->table('commerce_order_lines')->insert(array_merge(
+                $this->lineRow($lineUuid, $uuid, $resolved),
+                $manual === null ? [] : ManualDiscount::columns($manual, $actorUuid, $this->now($context))
+            ));
 
-            return $this->commitState($context, $tenant, $uuid, $draft, $expected);
+            return $this->commitState(
+                $context,
+                $tenant,
+                $uuid,
+                $draft,
+                $expected,
+                $this->auditFor($lineUuid, $manual, null),
+                $actorUuid
+            );
         });
     }
 
     /**
+     * A line's manual discount stays through a quantity or addon change (manual draft discounts
+     * design §9 D3): a percentage follows the new extended price and an amount is re-clamped.
+     *
      * @param array<string,mixed> $input optional `quantity`, optional `addons`,
-     *     optional `expected_revision`
+     *     optional `manual_discount` (object, or null to remove), optional `expected_revision`
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
-    public function updateLine(ApplicationContext $context, string $uuid, string $lineUuid, array $input): array
-    {
+    public function updateLine(
+        ApplicationContext $context,
+        string $uuid,
+        string $lineUuid,
+        array $input,
+        ?string $actorUuid = null
+    ): array {
         $tenant = $this->tenants->tenantUuid($context);
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $lineUuid, $input): array {
+        return db($context)->transaction(function () use (
+            $context,
+            $tenant,
+            $uuid,
+            $lineUuid,
+            $input,
+            $actorUuid
+        ): array {
             $draft = $this->loadDraft($context, $tenant, $uuid);
             $expected = $this->expectedRevision($input, $draft);
             $line = $this->loadLine($context, $tenant, $uuid, $lineUuid);
@@ -431,6 +490,14 @@ final class DraftOrderService
             $selections = array_key_exists('addons', $input)
                 ? $this->assertSelections($input['addons'])
                 : $this->selectionsFromSnapshot($line['addons'] ?? []);
+
+            $changes = [];
+            $audits = [];
+            if (array_key_exists('manual_discount', $input)) {
+                $manual = ManualDiscount::fromInput($input['manual_discount']);
+                $changes = ManualDiscount::columns($manual, $actorUuid, $this->now($context));
+                $audits = $this->auditFor($lineUuid, $manual, ManualDiscount::fromRow($line));
+            }
 
             $resolved = $this->resolveEligible(
                 $context,
@@ -448,31 +515,54 @@ final class DraftOrderService
             db($context)->table('commerce_order_lines')
                 ->where('uuid', '=', $lineUuid)
                 ->where('order_uuid', '=', $uuid)
-                ->update($this->lineChanges($resolved));
+                ->update(array_merge($this->lineChanges($resolved), $changes));
 
-            return $this->commitState($context, $tenant, $uuid, $draft, $expected);
+            return $this->commitState($context, $tenant, $uuid, $draft, $expected, $audits, $actorUuid);
         });
     }
 
     /**
+     * Removing a line removes its manual discount, with a `draft_discount_cleared` audit row
+     * (manual draft discounts design §9 D3).
+     *
      * @param array<string,mixed> $input optional `expected_revision`
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
-    public function removeLine(ApplicationContext $context, string $uuid, string $lineUuid, array $input = []): array
-    {
+    public function removeLine(
+        ApplicationContext $context,
+        string $uuid,
+        string $lineUuid,
+        array $input = [],
+        ?string $actorUuid = null
+    ): array {
         $tenant = $this->tenants->tenantUuid($context);
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $lineUuid, $input): array {
+        return db($context)->transaction(function () use (
+            $context,
+            $tenant,
+            $uuid,
+            $lineUuid,
+            $input,
+            $actorUuid
+        ): array {
             $draft = $this->loadDraft($context, $tenant, $uuid);
             $expected = $this->expectedRevision($input, $draft);
-            $this->loadLine($context, $tenant, $uuid, $lineUuid);
+            $line = $this->loadLine($context, $tenant, $uuid, $lineUuid);
 
             db($context)->table('commerce_order_lines')
                 ->where('uuid', '=', $lineUuid)
                 ->where('order_uuid', '=', $uuid)
                 ->delete();
 
-            return $this->commitState($context, $tenant, $uuid, $draft, $expected);
+            return $this->commitState(
+                $context,
+                $tenant,
+                $uuid,
+                $draft,
+                $expected,
+                $this->auditFor($lineUuid, null, ManualDiscount::fromRow($line)),
+                $actorUuid
+            );
         });
     }
 
@@ -640,6 +730,7 @@ final class DraftOrderService
      * all of which change lines rather than the customer/mode block.
      *
      * @param array<string,mixed> $draft
+     * @param list<array{scope: string, discount: ?ManualDiscount, previous: ?ManualDiscount}> $audits
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
     private function commitState(
@@ -647,7 +738,9 @@ final class DraftOrderService
         string $tenant,
         string $uuid,
         array $draft,
-        int $expected
+        int $expected,
+        array $audits = [],
+        ?string $actorUuid = null
     ): array {
         return $this->commit($context, $tenant, $uuid, $expected, [], [
             'fulfillment_mode' => (string) $draft['fulfillment_mode'],
@@ -656,7 +749,8 @@ final class DraftOrderService
             'discount_code' => isset($draft['discount_code']) ? (string) $draft['discount_code'] : null,
             'email' => $draft['email'] ?? null,
             'user_uuid' => $draft['user_uuid'] ?? null,
-        ], false, false);
+            'manual_discount' => ManualDiscount::fromRow($draft),
+        ], false, false, $audits, $actorUuid);
     }
 
     /**
@@ -671,8 +765,15 @@ final class DraftOrderService
      * code that has since vanished is cleared) so an unrelated line mutation
      * never fails because the catalog moved underneath the draft.
      *
+     * MANUAL DISCOUNTS (manual draft discounts design §4, §6): the line and order discounts
+     * are stacked by {@see ManualDiscounts::plan()}; each line's `discount_amount` is written
+     * (advisory, like the totals); the operator cap is enforced when this request sets a
+     * manual discount; and `$audits` become `draft_discount_set`/`_cleared` rows carrying
+     * the clamped amount.
+     *
      * @param array<string,mixed> $changes already-validated field changes
-     * @param array<string,mixed> $state desired mode/addresses/method/code/identity
+     * @param array<string,mixed> $state desired mode/addresses/method/code/identity/manual_discount
+     * @param list<array{scope: string, discount: ?ManualDiscount, previous: ?ManualDiscount}> $audits
      * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
      */
     private function commit(
@@ -683,7 +784,9 @@ final class DraftOrderService
         array $changes,
         array $state,
         bool $strictShipping,
-        bool $strictDiscount
+        bool $strictDiscount,
+        array $audits = [],
+        ?string $actorUuid = null
     ): array {
         $lines = $this->pricedLines($context, $tenant, $uuid);
 
@@ -708,9 +811,37 @@ final class DraftOrderService
         }
 
         $shippingAddress = is_array($state['addresses']['shipping'] ?? null) ? $state['addresses']['shipping'] : [];
-        $preTax = $this->pricing->price($lines, $discount, $quote, null);
-        $taxQuote = $this->resolveTax($context, $lines, $discount, $preTax, $shippingAddress);
-        $totals = $this->pricing->price($lines, $discount, $quote, $taxQuote);
+        $inclusive = CommerceSettings::pricesIncludeTax($context);
+        $orderManual = $state['manual_discount'] ?? null;
+        $plan = ManualDiscounts::plan(
+            $lines,
+            $discount,
+            $orderManual instanceof ManualDiscount ? $orderManual : null,
+            $quote
+        );
+        $preTax = $this->pricing->priceWithPlan($lines, $plan, $quote, null, $inclusive);
+        foreach ($audits as $audit) {
+            if ($audit['discount'] !== null) {
+                ManualDiscounts::assertWithinCap(
+                    $plan,
+                    $preTax->subtotal,
+                    CommerceSettings::draftManualDiscountMaxBps($context)
+                );
+                break;
+            }
+        }
+        $taxQuote = TaxResolver::resolve(
+            $this->tax,
+            $context,
+            $lines,
+            $discount,
+            $preTax,
+            $shippingAddress,
+            $inclusive,
+            $plan->taxAllocations()
+        );
+        $totals = $this->pricing->priceWithPlan($lines, $plan, $quote, $taxQuote, $inclusive);
+        $this->writeLineDiscounts($context, $uuid, $lines, $plan);
 
         $changes['fulfillment_mode'] = $state['fulfillment_mode'];
         $changes['addresses'] = is_array($state['addresses']) && $state['addresses'] !== []
@@ -723,10 +854,100 @@ final class DraftOrderService
         $changes['shipping_total'] = $totals->shippingTotal;
         $changes['tax_total'] = $totals->taxTotal;
         $changes['grand_total'] = $totals->grandTotal;
+        // Advisory like the totals above; finalization re-prices and freezes the mode then.
+        $changes['prices_include_tax'] = $inclusive ? 1 : 0;
 
         $this->compareAndSet($context, $tenant, $uuid, $expected, $changes);
+        $this->recordDiscountAudits($context, $uuid, $audits, $plan, $actorUuid);
 
         return $this->present($context, $tenant, $uuid);
+    }
+
+    /**
+     * Each line's advisory `discount_amount` (manual draft discounts design §5), written only
+     * where it changed. Finalization overwrites it with the authoritative value.
+     *
+     * @param list<array<string,mixed>> $lines
+     */
+    private function writeLineDiscounts(
+        ApplicationContext $context,
+        string $uuid,
+        array $lines,
+        DiscountPlan $plan
+    ): void {
+        foreach ($lines as $line) {
+            $lineUuid = (string) $line['line_uuid'];
+            $amount = $plan->lineDiscounts[$lineUuid] ?? 0;
+            if ($amount === (int) $line['discount_amount']) {
+                continue;
+            }
+            db($context)->table('commerce_order_lines')
+                ->where('uuid', '=', $lineUuid)
+                ->where('order_uuid', '=', $uuid)
+                ->update(['discount_amount' => $amount]);
+        }
+    }
+
+    /**
+     * The audit request for one scope (`order` or a line uuid): a set when `$discount` is
+     * given, a clear when it removes an existing one, nothing when there was nothing to clear.
+     *
+     * @return list<array{scope: string, discount: ?ManualDiscount, previous: ?ManualDiscount}>
+     */
+    private function auditFor(string $scope, ?ManualDiscount $discount, ?ManualDiscount $previous): array
+    {
+        if ($discount === null && $previous === null) {
+            return [];
+        }
+
+        return [['scope' => $scope, 'discount' => $discount, 'previous' => $previous]];
+    }
+
+    /**
+     * `draft_discount_set` / `draft_discount_cleared` rows (manual draft discounts design §6),
+     * in the mutation's own transaction, after its CAS.
+     *
+     * @param list<array{scope: string, discount: ?ManualDiscount, previous: ?ManualDiscount}> $audits
+     */
+    private function recordDiscountAudits(
+        ApplicationContext $context,
+        string $uuid,
+        array $audits,
+        DiscountPlan $plan,
+        ?string $actorUuid
+    ): void {
+        foreach ($audits as $audit) {
+            $scope = $audit['scope'];
+            $discount = $audit['discount'];
+            $previous = $audit['previous'];
+            if ($discount === null) {
+                /** @var ManualDiscount $previous */
+                $this->orders->recordEvent($context, $uuid, DraftOrderEvents::DISCOUNT_CLEARED, [
+                    'scope' => $scope,
+                    'previous' => [
+                        'type' => $previous->type,
+                        'value' => $previous->value,
+                        'reason' => $previous->reason,
+                    ],
+                    'actor_uuid' => $actorUuid,
+                ], $actorUuid);
+                continue;
+            }
+
+            $this->orders->recordEvent($context, $uuid, DraftOrderEvents::DISCOUNT_SET, [
+                'scope' => $scope,
+                'type' => $discount->type,
+                'value' => $discount->value,
+                'reason' => $discount->reason,
+                'amount' => $scope === 'order' ? $plan->orderManualAmount : ($plan->lineManual[$scope] ?? 0),
+                'actor_uuid' => $actorUuid,
+            ], $actorUuid);
+        }
+    }
+
+    private function now(ApplicationContext $context): string
+    {
+        return db($context)->getDriver()->formatDateTime();
     }
 
     /**
@@ -804,6 +1025,8 @@ final class DraftOrderService
                 'sku' => (string) $line['sku'],
                 'product_name' => (string) $line['product_name'],
                 'addons' => is_array($line['addons'] ?? null) ? $line['addons'] : [],
+                'manual_discount' => ManualDiscount::fromRow($line),
+                'discount_amount' => (int) ($line['discount_amount'] ?? 0),
             ];
         }
 
@@ -865,34 +1088,6 @@ final class DraftOrderService
         }
 
         return null;
-    }
-
-    /**
-     * Mirrors {@see CheckoutService::resolveTax()} exactly: a
-     * {@see LineTaxCalculator} gets per-line post-discount detail, anything
-     * else gets the aggregate call.
-     *
-     * @param list<array<string,mixed>> $lines
-     * @param array<string,mixed>|null $discount
-     * @param array<string,mixed> $shippingAddress
-     */
-    private function resolveTax(
-        ApplicationContext $context,
-        array $lines,
-        ?array $discount,
-        \Glueful\Extensions\Commerce\Pricing\Totals $preTax,
-        array $shippingAddress
-    ): TaxQuote {
-        if (!$this->tax instanceof LineTaxCalculator) {
-            return $this->tax->quote($context, $preTax->grandTotal, $shippingAddress);
-        }
-
-        return $this->tax->quoteDetailed(
-            $context,
-            DiscountAllocation::taxableLines($lines, $discount, $preTax->discountTotal),
-            $preTax->shippingTotal,
-            $shippingAddress
-        );
     }
 
     /**
@@ -1281,9 +1476,10 @@ final class DraftOrderService
     }
 
     /**
-     * The advisory snapshot columns a draft line owns. `seller_uuid`,
-     * `discount_amount`, `tax_amount`, and every `commission_*` column are
-     * deliberately untouched: they are checkout/marketplace attribution written
+     * The advisory snapshot columns a draft line owns. `discount_amount` is
+     * {@see self::commit()}'s to write, and the `manual_discount_*` columns are
+     * the operator's. `seller_uuid`, `tax_amount`, and every `commission_*`
+     * column are deliberately untouched: they are checkout/marketplace attribution written
      * by {@see OrderRepository::insert()}'s partitioned path, and a draft can
      * never carry a marketplace line in the first place ({@see
      * DraftLineEligibility::MARKETPLACE}).

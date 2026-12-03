@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tax;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Contracts\InclusiveTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\LineTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Pricing\TaxBreakdown;
@@ -51,7 +52,7 @@ use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
  * `quoteDetailed()`); `quote()` remains for direct/backward-compatible callers
  * only.
  */
-final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
+final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator, InclusiveTaxCalculator
 {
     public function __construct(
         private TaxRateRepository $rates,
@@ -62,6 +63,26 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
     /** @param array<string,mixed> $shippingAddress */
     public function quote(ApplicationContext $context, int $taxableAmount, array $shippingAddress): TaxQuote
     {
+        return $this->aggregate($context, $taxableAmount, $shippingAddress, false);
+    }
+
+    /**
+     * {@see quote()} on a gross amount: the tax it contains (tax-inclusive prices design §4).
+     *
+     * @param array<string,mixed> $shippingAddress
+     */
+    public function quoteInclusive(ApplicationContext $context, int $grossAmount, array $shippingAddress): TaxQuote
+    {
+        return $this->aggregate($context, $grossAmount, $shippingAddress, true);
+    }
+
+    /** @param array<string,mixed> $shippingAddress */
+    private function aggregate(
+        ApplicationContext $context,
+        int $taxableAmount,
+        array $shippingAddress,
+        bool $inclusive
+    ): TaxQuote {
         if ($taxableAmount <= 0) {
             return new TaxQuote(0);
         }
@@ -73,7 +94,10 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
             return new TaxQuote(0);
         }
 
-        return new TaxQuote($this->applyRate($taxableAmount, (int) $rate['rate_bps']), (string) $rate['label']);
+        return new TaxQuote(
+            $this->taxOn($taxableAmount, (int) $rate['rate_bps'], $inclusive),
+            (string) $rate['label']
+        );
     }
 
     /**
@@ -85,6 +109,37 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
         array $taxableLines,
         int $shippingAmount,
         array $shippingAddress
+    ): TaxQuote {
+        return $this->detailed($context, $taxableLines, $shippingAmount, $shippingAddress, false);
+    }
+
+    /**
+     * {@see quoteDetailed()} on gross line and shipping amounts: per line, the tax each contains
+     * (tax-inclusive prices design §4, D1: the same per-line granularity, so the breakdown and
+     * seller attribution work unchanged).
+     *
+     * @param list<array{taxable_amount:int, tax_class:string, quantity:int, line_uuid:string}> $taxableLines
+     * @param array<string,mixed> $shippingAddress
+     */
+    public function quoteDetailedInclusive(
+        ApplicationContext $context,
+        array $taxableLines,
+        int $shippingAmount,
+        array $shippingAddress
+    ): TaxQuote {
+        return $this->detailed($context, $taxableLines, $shippingAmount, $shippingAddress, true);
+    }
+
+    /**
+     * @param list<array{taxable_amount:int, tax_class:string, quantity:int, line_uuid:string}> $taxableLines
+     * @param array<string,mixed> $shippingAddress
+     */
+    private function detailed(
+        ApplicationContext $context,
+        array $taxableLines,
+        int $shippingAmount,
+        array $shippingAddress,
+        bool $inclusive
     ): TaxQuote {
         $tenant = $this->tenants->tenantUuid($context);
         $candidates = $this->candidateRates($context, $tenant, $shippingAddress);
@@ -115,7 +170,7 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
                 continue;
             }
 
-            $lineTax = $this->applyRate($taxableAmount, (int) $rate['rate_bps']);
+            $lineTax = $this->taxOn($taxableAmount, (int) $rate['rate_bps'], $inclusive);
             $taxByLine[$lineUuid] = ($taxByLine[$lineUuid] ?? 0) + $lineTax;
             $total += $lineTax;
             $applied[(string) $rate['uuid']] = (string) $rate['label'];
@@ -124,7 +179,7 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
         if ($shippingAmount > 0) {
             $shippingRate = $this->firstMatching($candidates, 'standard', true);
             if ($shippingRate !== null) {
-                $shippingTaxTotal = $this->applyRate($shippingAmount, (int) $shippingRate['rate_bps']);
+                $shippingTaxTotal = $this->taxOn($shippingAmount, (int) $shippingRate['rate_bps'], $inclusive);
                 $total += $shippingTaxTotal;
                 $applied[(string) $shippingRate['uuid']] = (string) $shippingRate['label'];
             }
@@ -263,6 +318,12 @@ final class DbTaxCalculator implements TaxCalculator, LineTaxCalculator
         $postcode = strtoupper(trim((string) $raw));
 
         return $postcode === '' ? null : $postcode;
+    }
+
+    /** Tax added to a net `$amount`, or (`$inclusive`) contained in a gross one. */
+    private function taxOn(int $amount, int $bps, bool $inclusive): int
+    {
+        return $inclusive ? InclusiveTax::extract($amount, $bps) : $this->applyRate($amount, $bps);
     }
 
     /**

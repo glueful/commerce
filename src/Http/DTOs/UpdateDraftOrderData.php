@@ -20,7 +20,10 @@ use Glueful\Validation\Contracts\RequestData;
  */
 final class UpdateDraftOrderData implements RequestData
 {
-    /** @param array<string,mixed>|null $addresses */
+    /**
+     * @param array<string,mixed>|null $addresses
+     * @param array<string,mixed>|null $manual_discount
+     */
     public function __construct(
         #[Rule('string')]
         public readonly ?string $fulfillment_mode = null,
@@ -40,6 +43,11 @@ final class UpdateDraftOrderData implements RequestData
         public readonly ?string $shipping_method = null,
         #[Rule('string')]
         public readonly ?string $discount_code = null,
+        /**
+         * Manual draft discount: `{type: amount|percentage, value, reason}`; null removes it.
+         * `amount` is minor units, `percentage` basis points (1-10000), `reason` 1-255 chars.
+         */
+        public readonly ?array $manual_discount = null,
         #[Rule('numeric')]
         public readonly ?int $expected_revision = null,
     ) {

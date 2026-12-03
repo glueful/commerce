@@ -25,8 +25,12 @@ namespace Glueful\Extensions\Commerce\Orders\Events;
  *  - {@see self::FINALIZED} -- the finalization authority,
  *    {@see \Glueful\Extensions\Commerce\Orders\DraftFinalizationService::finalize()}
  *    (Task 10), written INSIDE the finalize transaction.
+ *  - {@see self::DISCOUNT_SET} / {@see self::DISCOUNT_CLEARED} -- manual draft discounts
+ *    (design §6): every apply, replace and removal of an operator's line or order discount,
+ *    with the scope, the discount, the clamped amount at that moment, and the actor. Like
+ *    {@see self::FINALIZED}, they stay on the finalized order's trail.
  *
- * All four are recorded with the default `internal` visibility: a draft has no
+ * All of them are recorded with the default `internal` visibility: a draft has no
  * customer-facing surface at all, so `customer` visibility would be meaningless.
  *
  * {@see self::FINALIZED} is the one that survives into a REAL order's trail, and
@@ -43,4 +47,6 @@ final class DraftOrderEvents
     public const CANCELED = 'draft_canceled';
     public const EXPIRED = 'draft_expired';
     public const FINALIZED = 'draft_finalized';
+    public const DISCOUNT_SET = 'draft_discount_set';
+    public const DISCOUNT_CLEARED = 'draft_discount_cleared';
 }

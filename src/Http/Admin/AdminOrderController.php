@@ -29,6 +29,7 @@ use Glueful\Extensions\Commerce\Orders\PaymentLinkRepository;
 use Glueful\Extensions\Commerce\Orders\PaymentSessionExposureException;
 use Glueful\Extensions\Commerce\Orders\PaymentSessionExposureGuard;
 use Glueful\Extensions\Commerce\Orders\Refunds\RefundRepository;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
 use Glueful\Extensions\Commerce\Tenancy\SentinelTenantResolver;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Http\Exceptions\Client\NotFoundException;
@@ -460,7 +461,8 @@ final class AdminOrderController
      *
      * @return list<array{
      *     uuid: string, product_name: string, sku: string, quantity: int, unit_price: int,
-     *     unit_cost: int|null, line_total: int, option_values: array<string,mixed>,
+     *     unit_cost: int|null, line_total: int, discount_amount: int,
+     *     manual_discount: array<string,mixed>|null, option_values: array<string,mixed>,
      *     addons: list<array<string,mixed>>
      * }>
      */
@@ -477,6 +479,8 @@ final class AdminOrderController
                 'unit_price' => (int) ($line['unit_price'] ?? 0),
                 'unit_cost' => isset($line['unit_cost']) ? (int) $line['unit_cost'] : null,
                 'line_total' => (int) ($line['line_total'] ?? 0),
+                'discount_amount' => (int) ($line['discount_amount'] ?? 0),
+                'manual_discount' => ManualDiscount::project($line),
                 'option_values' => is_array($line['option_values'] ?? null) ? $line['option_values'] : [],
                 'addons' => AddonSnapshot::sanitize(is_array($line['addons'] ?? null) ? $line['addons'] : []),
             ];

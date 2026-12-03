@@ -72,6 +72,9 @@ final class InvoiceData
                 'currency' => $order['currency'] ?? null,
                 'currency_exponent' => $currencyExponent,
                 'status' => $order['status'] ?? null,
+                // Tax-inclusive prices design §6: when true, totals.tax_minor is already inside
+                // totals.grand_minor ("includes VAT 2.00"), not a line to add.
+                'prices_include_tax' => in_array($order['prices_include_tax'] ?? false, [true, 1, '1', 't'], true),
             ],
             'lines' => array_values(array_map(
                 static fn (array $line): array => [
@@ -80,6 +83,8 @@ final class InvoiceData
                     'quantity' => (int) ($line['quantity'] ?? 0),
                     'unit_minor' => (int) ($line['unit_price'] ?? 0),
                     'subtotal_minor' => (int) ($line['line_total'] ?? 0),
+                    // Manual draft discounts design §6: the line's whole discount (0 when none).
+                    'discount_minor' => (int) ($line['discount_amount'] ?? 0),
                     'addons' => AddonSnapshot::sanitize(is_array($line['addons'] ?? null) ? $line['addons'] : []),
                 ],
                 $lines

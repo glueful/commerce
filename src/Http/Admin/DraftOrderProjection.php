@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Http\Admin;
 
 use Glueful\Extensions\Commerce\Cart\AddonSnapshot;
+use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
 
 /**
  * Response-boundary whitelist for DRAFT `commerce_orders` rows (admin-order-creation
@@ -55,7 +56,7 @@ final class DraftOrderProjection
      */
     public static function forAdmin(array $order, array $lines = []): array
     {
-        $projected = array_intersect_key($order, array_flip(self::FIELDS));
+        $projected = OrderProjection::forAdmin($order);
         $projected['draft_revision'] = (int) ($order['draft_revision'] ?? 0);
         $projected['lines'] = array_map([self::class, 'line'], $lines);
         $projected['line_count'] = isset($order['line_count'])
@@ -92,6 +93,10 @@ final class DraftOrderProjection
             'quantity' => (int) ($line['quantity'] ?? 0),
             'unit_price' => (int) ($line['unit_price'] ?? 0),
             'line_total' => (int) ($line['line_total'] ?? 0),
+            // Manual draft discounts design §6: the line's whole discount (its own, plus its
+            // share of a code and of the order discount) and the operator's own discount.
+            'discount_amount' => (int) ($line['discount_amount'] ?? 0),
+            'manual_discount' => ManualDiscount::project($line),
             'option_values' => is_array($line['option_values'] ?? null) ? $line['option_values'] : [],
             'addons' => AddonSnapshot::sanitize(is_array($line['addons'] ?? null) ? $line['addons'] : []),
         ];

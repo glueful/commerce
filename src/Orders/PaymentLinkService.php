@@ -455,6 +455,7 @@ final class PaymentLinkService
             linkStatus: $status,
             expiresAt: $expiresAt,
             providerSessionIssued: $exposed,
+            pricesIncludeTax: in_array($order['prices_include_tax'] ?? false, [true, 1, '1', 't'], true),
         );
     }
 

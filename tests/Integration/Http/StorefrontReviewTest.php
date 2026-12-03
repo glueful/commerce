@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Tests\Integration\Http;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\CommerceServiceProvider;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
 use Glueful\Extensions\Commerce\Catalog\ReviewRepository;
 use Glueful\Extensions\Commerce\Catalog\ReviewService;
@@ -16,6 +17,7 @@ use Glueful\Extensions\Commerce\Tests\Support\CommerceTestCase;
 use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Http\Exceptions\Client\NotFoundException;
 use Glueful\Routing\Router;
+use Glueful\Routing\RouteSwitches;
 use Glueful\Validation\RequestDataHydrator;
 use Glueful\Validation\ValidationException;
 use Psr\Container\ContainerInterface;
@@ -355,13 +357,21 @@ final class StorefrontReviewTest extends CommerceTestCase
                 if ($id === ApplicationContext::class) {
                     return $this->context;
                 }
+                if ($id === RouteSwitches::class) {
+                    $switches = RouteSwitches::forContext($this->context);
+                    foreach (CommerceServiceProvider::ROUTE_SWITCHES as $key => $default) {
+                        $switches->declare($key, $default);
+                    }
+
+                    return $switches;
+                }
 
                 throw new \RuntimeException("Unknown service: {$id}");
             }
 
             public function has(string $id): bool
             {
-                return false;
+                return $id === RouteSwitches::class;
             }
         };
 

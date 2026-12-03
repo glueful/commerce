@@ -166,6 +166,40 @@ final class CheckoutAttemptTest extends CommerceTestCase
         self::assertSame(5, (new StockRepository())->quantity($this->context, '', $variantUuid));
     }
 
+    // --- OrderPlaced waits for the outermost commit ---------------------------
+
+    public function testOrderPlacedWaitsForAnOuterTransactionToCommit(): void
+    {
+        [$token] = $this->seedCartWithLine('SKU-ATT-OUTER', 3, 1, 1000);
+        $captured = $this->bindEventCapture();
+
+        db($this->context)->transaction(function () use ($token, $captured): void {
+            $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+            self::assertCount(0, $captured->events, 'OrderPlaced must not fire before the outer commit');
+        });
+
+        self::assertCount(1, $captured->events);
+    }
+
+    public function testOrderPlacedIsDroppedWhenAnOuterTransactionRollsBack(): void
+    {
+        [$token] = $this->seedCartWithLine('SKU-ATT-OUTER-RB', 3, 1, 1000);
+        $captured = $this->bindEventCapture();
+
+        try {
+            db($this->context)->transaction(function () use ($token): void {
+                $this->checkout()->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+                throw new \RuntimeException('caller aborts');
+            });
+            self::fail('the outer transaction should have thrown');
+        } catch (\RuntimeException $e) {
+            self::assertSame('caller aborts', $e->getMessage());
+        }
+
+        self::assertCount(0, $captured->events);
+        self::assertSame(0, $this->connection->table('commerce_orders')->count());
+    }
+
     // --- Replay: same order + credential, no second OrderPlaced ------------
 
     public function testReplayReturnsTheStoredOrderAndCredentialWithoutASecondOrderPlacedAndReinitiatesPayment(): void
