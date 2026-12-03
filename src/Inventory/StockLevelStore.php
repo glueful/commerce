@@ -6,6 +6,7 @@ namespace Glueful\Extensions\Commerce\Inventory;
 
 use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Exceptions\ConstraintViolationException;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 use Glueful\Helpers\Utils;
 
 /**
@@ -217,6 +218,6 @@ SQL;
     /** ` FOR UPDATE` on pgsql/mysql; SQLite already serializes writers. */
     private function lockClause(ApplicationContext $context): string
     {
-        return in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true) ? ' FOR UPDATE' : '';
+        return RowLockSql::forUpdate(db($context)->getDriverName());
     }
 }

@@ -10,6 +10,7 @@ use Glueful\Extensions\Commerce\Catalog\StorefrontCatalogChangeDispatcher;
 use Glueful\Extensions\Commerce\Events\StorefrontCatalogChanged;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationRepository;
 use Glueful\Extensions\Commerce\Inventory\Locations\StockLocationResolver;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 use Glueful\Helpers\Utils;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -803,7 +804,7 @@ SQL,
     /** ` FOR UPDATE` on pgsql/mysql; SQLite already serializes writers. */
     private function lockClause(ApplicationContext $context): string
     {
-        return in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true) ? ' FOR UPDATE' : '';
+        return RowLockSql::forUpdate(db($context)->getDriverName());
     }
 
     /**

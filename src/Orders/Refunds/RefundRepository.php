@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Orders\Refunds;
 use DateTimeImmutable;
 use DateTimeZone;
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 
 final class RefundRepository
 {
@@ -26,7 +27,7 @@ final class RefundRepository
         string $key,
         bool $forUpdate = false
     ): ?array {
-        if ($forUpdate && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)) {
+        if ($forUpdate && RowLockSql::locksRows(db($context)->getDriverName())) {
             // A locking (current) read: on MySQL REPEATABLE READ a plain read may not see
             // a row committed after the transaction's snapshot.
             return db($context)->table('commerce_refunds')->executeRawFirst(
@@ -271,7 +272,7 @@ final class RefundRepository
         string $refundUuid,
         bool $forUpdate = false
     ): array {
-        if ($forUpdate && in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true)) {
+        if ($forUpdate && RowLockSql::locksRows(db($context)->getDriverName())) {
             // A locking (current) read, as findByIdempotencyKey(forUpdate): on MySQL
             // REPEATABLE READ a plain read may not see lines committed after the
             // transaction's snapshot. It also locks the refund row it joins through,

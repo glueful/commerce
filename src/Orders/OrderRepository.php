@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Glueful\Extensions\Commerce\Orders;
 
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Extensions\Commerce\Support\RowLockSql;
 use Glueful\Helpers\Utils;
 use Glueful\Http\Exceptions\Client\NotFoundException;
 
@@ -109,7 +110,7 @@ final class OrderRepository
         bool $includeDrafts = false
     ): ?array {
         $notDraft = $includeDrafts ? '' : ' AND ' . OrderScope::excludeDraftsSql();
-        $lock = in_array(db($context)->getDriverName(), ['pgsql', 'mysql'], true) ? ' FOR UPDATE' : '';
+        $lock = RowLockSql::forUpdate(db($context)->getDriverName());
 
         $row = db($context)->table('commerce_orders')->executeRawFirst(
             "SELECT * FROM commerce_orders WHERE tenant_uuid = ? AND uuid = ?{$notDraft}{$lock}",
