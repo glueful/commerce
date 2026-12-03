@@ -264,26 +264,6 @@ final class ServerLane
             && version_compare((string) $connection->getPDO()->getAttribute(\PDO::ATTR_SERVER_VERSION), '8.0.0', '<');
     }
 
-    /**
-     * Polls until `$expected` other sessions wait on a lock, up to `$timeoutS`;
-     * returns the last count seen. Every 150ms: InnoDB refills its
-     * `INNODB_TRX` cache only when it was last read more than 0.1s earlier,
-     * so polling faster than that keeps reading the same stale answer.
-     */
-    public static function awaitWaitingSessions(Connection $connection, int $expected, float $timeoutS = 3.0): int
-    {
-        $deadline = microtime(true) + $timeoutS;
-        do {
-            $waiting = self::sessionsWaitingOnLocks($connection);
-            if ($waiting >= $expected) {
-                return $waiting;
-            }
-            usleep(150_000);
-        } while (microtime(true) < $deadline);
-
-        return $waiting;
-    }
-
     /** @return list<class-string> */
     private static function migrations(): array
     {
