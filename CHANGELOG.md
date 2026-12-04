@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-04 — SQLite identifier quoting
+
+**Theme: a misspelled column fails as one.** The JSON membership helper quotes SQLite
+identifiers with backticks, matching the framework since 1.100.0. No migrations, no
+configuration changes.
+
+### Fixed
+- `JsonStringArrayContainsSql` quotes SQLite identifiers with backticks instead of double quotes.
+  SQLite reads a bare double-quoted name that matches no column as a string literal, so an
+  unqualified misspelled column became text: a confusing "malformed JSON" error, or a constant if
+  the name happened to be valid JSON. It now fails with "no such column". The storefront attribute
+  filter passes a table-qualified column, which SQLite always resolves, so it was not affected.
+
 ## [1.18.0] - 2026-12-03 — Counter sales
 
 **Theme: selling at the counter.** Shelf prices can include tax, operators can discount a draft
