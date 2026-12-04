@@ -28,11 +28,12 @@ namespace Glueful\Extensions\Commerce\Support;
  * therefore validates it looks like a plain `column` or `table.column`
  * identifier before use, rejecting anything else outright, and then quotes
  * each segment before interpolating it (driver-appropriate: double quotes on
- * sqlite/pgsql, backticks on mysql). Quoting is not optional here: this
+ * pgsql, backticks on sqlite/mysql -- SQLite treats a double-quoted name that
+ * matches no column as a string literal, backticks are always identifiers). Quoting is not optional here: this
  * helper's real caller passes `commerce_product_attributes.values`, and
  * `values` is a reserved word in SQLite's grammar even when qualified with a
  * table name -- `json_each(commerce_product_attributes.values)` is a syntax
- * error, `json_each(commerce_product_attributes."values")` is not. `$value` is
+ * error, `json_each(commerce_product_attributes.`values`)` is not. `$value` is
  * always returned as a bound parameter, never interpolated.
  */
 final class JsonStringArrayContainsSql
@@ -84,7 +85,9 @@ final class JsonStringArrayContainsSql
 
     private static function quoteIdentifier(string $driver, string $identifier): string
     {
-        $quote = $driver === 'mysql' ? '`' : '"';
+        // SQLite reads a double-quoted name that matches no column as a string literal, so a
+        // misspelled column would silently become a constant; backticks are always identifiers.
+        $quote = $driver === 'pgsql' ? '"' : '`';
 
         return implode('.', array_map(
             static fn (string $part): string => $quote . $part . $quote,

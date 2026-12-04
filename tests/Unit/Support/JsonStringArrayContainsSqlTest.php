@@ -14,7 +14,7 @@ use PHPUnit\Framework\TestCase;
  * `red` must never match a stored `bred`. This file proves the three driver
  * shapes, bound (never interpolated) values, and the two rejection paths
  * (unknown driver, untrusted column identifier). The column is always quoted
- * (double quotes on sqlite/pgsql, backticks on mysql) -- `values`, the real
+ * (double quotes on pgsql, backticks on sqlite/mysql) -- `values`, the real
  * caller's column name, is a reserved word in SQLite's grammar even when
  * table-qualified, so an unquoted reference is a genuine syntax error there.
  */
@@ -25,7 +25,7 @@ final class JsonStringArrayContainsSqlTest extends TestCase
         $condition = JsonStringArrayContainsSql::condition('sqlite', 'commerce_product_attributes.values', 'red');
 
         self::assertSame(
-            'EXISTS (SELECT 1 FROM json_each("commerce_product_attributes"."values") WHERE json_each.value = ?)',
+            'EXISTS (SELECT 1 FROM json_each(`commerce_product_attributes`.`values`) WHERE json_each.value = ?)',
             $condition['sql']
         );
         self::assertSame(['red'], $condition['bindings']);
@@ -76,8 +76,29 @@ final class JsonStringArrayContainsSqlTest extends TestCase
         $condition = JsonStringArrayContainsSql::condition('sqlite', 'values', 'red');
 
         self::assertSame(
-            'EXISTS (SELECT 1 FROM json_each("values") WHERE json_each.value = ?)',
+            'EXISTS (SELECT 1 FROM json_each(`values`) WHERE json_each.value = ?)',
             $condition['sql']
         );
+    }
+
+    public function testOnSqliteTheConditionRunsAndAMisspelledColumnIsNotAString(): void
+    {
+        $pdo = new \PDO('sqlite::memory:');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('CREATE TABLE commerce_product_attributes ("values" TEXT)');
+        $pdo->exec('INSERT INTO commerce_product_attributes VALUES (\'["red","blue"]\'), (\'["bred"]\')');
+
+        $match = JsonStringArrayContainsSql::condition('sqlite', 'commerce_product_attributes.values', 'red');
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM commerce_product_attributes WHERE ' . $match['sql']);
+        $stmt->execute($match['bindings']);
+        self::assertSame(1, (int) $stmt->fetchColumn());
+
+        // A bare double-quoted name that matches no column is a string in SQLite: the typo
+        // became the text 'valuez' (a confusing "malformed JSON" error, or a constant if the
+        // name happened to be valid JSON). Backticks make it fail as a missing column.
+        $typo = JsonStringArrayContainsSql::condition('sqlite', 'valuez', 'red');
+        $this->expectException(\PDOException::class);
+        $this->expectExceptionMessageMatches('/no such column/');
+        $pdo->prepare('SELECT COUNT(*) FROM commerce_product_attributes WHERE ' . $typo['sql']);
     }
 }
