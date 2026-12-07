@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-07 — Cost control
+
+**Theme: margins you can trust, costs only the right staff see.** Order lines record their net
+sales, the products report's gross margin is net of discounts and tax, and a host decides which
+staff can see and set costs. One migration (028), additive.
+
 ### Upgrade notes
 - **`gross_margin_minor` on the products report changes meaning.** It was `revenue_minor -
   attributed_refunded_minor - cost_minor`, where revenue is list price × quantity, so it left
