@@ -168,11 +168,14 @@ final class AdminReportController
 
     #[ApiOperation(
         summary: 'Products report: ranked variant sales with line-attributed refunds over a date window',
-        description: 'Each item also carries cost from the order lines\' cost snapshots: `cost_minor` is the '
-            . 'known cost of units sold minus units refunded in the window (null when no unit has a known '
-            . 'cost); `sold_quantity_without_cost` and `refunded_quantity_without_cost` count units whose '
-            . 'cost is unknown (never treated as 0, never netted); `gross_margin_minor` is `revenue_minor` '
-            . '- `attributed_refunded_minor` - `cost_minor`, or null when either unknown count is above 0.',
+        description: '`revenue_minor` and `attributed_refunded_minor` are gross (price × quantity; refund '
+            . 'amounts as entered). `net_sales_minor` is sales after discounts, excluding tax, and '
+            . '`net_refunded_minor` the net part of the refunds. Each item also carries cost from the order '
+            . 'lines\' cost snapshots: `cost_minor` is the known cost of units sold minus units refunded in the '
+            . 'window (null when no unit has a known cost); `sold_quantity_without_cost` and '
+            . '`refunded_quantity_without_cost` count units whose cost is unknown (never treated as 0, never '
+            . 'netted); `gross_margin_minor` is `net_sales_minor` - `net_refunded_minor` - `cost_minor`, or '
+            . 'null when either unknown count is above 0.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Product report retrieved')]

@@ -29,6 +29,7 @@ use Glueful\Extensions\Commerce\Marketplace\SellerOrderRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerRepository;
 use Glueful\Extensions\Commerce\Marketplace\SellerWebhookOutboxPublisher;
 use Glueful\Extensions\Commerce\Payments\OrderPayable;
+use Glueful\Extensions\Commerce\Pricing\LineNetAmounts;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
 use Glueful\Extensions\Commerce\Pricing\ShippingQuote;
 use Glueful\Extensions\Commerce\Pricing\TaxBreakdown;
@@ -382,6 +383,19 @@ final class CheckoutService
                 $taxQuote->breakdown,
                 $inclusive
             );
+        }
+
+        // Net sales and charged amount per line, for reporting ({@see LineNetAmounts}): the
+        // same discount allocation the tax resolver used, so the two splits agree.
+        $netAmounts = LineNetAmounts::compute(
+            $lines,
+            DiscountAllocation::allocate($lines, $discount, $totals->discountTotal),
+            $taxQuote,
+            $totals,
+            $inclusive
+        );
+        foreach ($lines as $index => $line) {
+            $lines[$index] += $netAmounts[(string) $line['line_uuid']];
         }
 
         // Storefront checkout claims from the default location, resolved once per attempt

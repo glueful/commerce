@@ -22,8 +22,8 @@ final class ProductsReportQuery implements RequestData
         #[FromQuery(description: 'Window end date (inclusive), Y-m-d. Defaults to today.')]
         #[Rule('date:Y-m-d')]
         public readonly ?string $to = null,
-        #[FromQuery(description: 'Sort field: quantity or revenue. Defaults to revenue.')]
-        #[Rule('in:quantity,revenue')]
+        #[FromQuery(description: 'Sort field: quantity, revenue or net_sales. Defaults to revenue.')]
+        #[Rule('in:quantity,revenue,net_sales')]
         public readonly ?string $sort = null,
         #[FromQuery(description: 'Page number.')]
         #[Rule('numeric')]

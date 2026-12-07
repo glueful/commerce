@@ -15,6 +15,7 @@ use Glueful\Extensions\Commerce\Catalog\CatalogService;
 use Glueful\Extensions\Commerce\Catalog\DownloadRepository;
 use Glueful\Extensions\Commerce\Catalog\ProductRepository;
 use Glueful\Extensions\Commerce\Catalog\VariantRepository;
+use Glueful\Extensions\Commerce\Contracts\InclusiveTaxCalculator;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
@@ -156,6 +157,66 @@ final class TaxInclusivePricingTest extends CommerceTestCase
     }
 
     // -----------------------------------------------------------------
+    // Net sales per line (net_amount / charged_amount)
+    // -----------------------------------------------------------------
+
+    public function testAnInclusiveLineRecordsItsPriceLessDiscountAndContainedTax(): void
+    {
+        $this->inclusive();
+        [$token] = $this->seedCart('SKU-NET-INC', 1200);
+        $this->seedDiscount('TAKE200', 'fixed', 200);
+        $cart = $this->cart()->byToken($this->context, $token);
+        self::assertNotNull($cart);
+        $this->cart()->applyDiscount($this->context, $cart, 'TAKE200');
+
+        $order = $this->place($token);
+
+        // 1000 charged after the discount, of which 167 is VAT.
+        self::assertSame(['net_amount' => 833, 'charged_amount' => 1000], $this->netSplit((string) $order['uuid']));
+    }
+
+    public function testAnExclusiveLineRecordsItsDiscountedPriceAndAddsItsTaxToTheCharge(): void
+    {
+        [$token] = $this->seedCart('SKU-NET-EXC', 1200);
+        $this->seedDiscount('TAKE200', 'fixed', 200);
+        $cart = $this->cart()->byToken($this->context, $token);
+        self::assertNotNull($cart);
+        $this->cart()->applyDiscount($this->context, $cart, 'TAKE200');
+
+        $order = $this->place($token);
+
+        self::assertSame(['net_amount' => 1000, 'charged_amount' => 1200], $this->netSplit((string) $order['uuid']));
+    }
+
+    public function testAnAggregateCalculatorsTaxIsSplitBetweenTheLineAndShipping(): void
+    {
+        $this->inclusive();
+        [$token] = $this->seedCart('SKU-NET-AGG', 1200);
+
+        $placed = $this->checkout($this->aggregateInclusiveTax())
+            ->placeOrder($this->context, $token, $this->buyer(), $this->addresses(), 'std');
+
+        // 300 of tax over 1200 merchandise and 600 shipping: 200 is the line's.
+        self::assertSame(300, (int) $placed['order']['tax_total']);
+        self::assertSame(
+            ['net_amount' => 1000, 'charged_amount' => 1200],
+            $this->netSplit((string) $placed['order']['uuid'])
+        );
+    }
+
+    public function testADraftLineHasNoSplitUntilItIsFinalized(): void
+    {
+        $this->inclusive();
+        $uuid = $this->deliveryDraft('SKU-NET-DRF', 1200);
+        self::assertSame(['net_amount' => null, 'charged_amount' => null], $this->netSplit($uuid));
+
+        $finalized = $this->finalize($uuid);
+        self::assertSame(200, $finalized->getStatusCode(), (string) $finalized->getContent());
+
+        self::assertSame(['net_amount' => 1000, 'charged_amount' => 1200], $this->netSplit($uuid));
+    }
+
+    // -----------------------------------------------------------------
     // Admin drafts: re-pricing and finalization
     // -----------------------------------------------------------------
 
@@ -272,6 +333,44 @@ final class TaxInclusivePricingTest extends CommerceTestCase
                 return new TaxQuote(intdiv($taxableAmount * 2000 + 5000, 10000));
             }
         };
+    }
+
+    /** An inclusive calculator that only returns one figure for the whole order (no breakdown). */
+    private function aggregateInclusiveTax(): TaxCalculator
+    {
+        return new class implements TaxCalculator, InclusiveTaxCalculator {
+            public function quote(ApplicationContext $context, int $taxableAmount, array $shippingAddress): TaxQuote
+            {
+                return new TaxQuote(intdiv($taxableAmount * 2000 + 5000, 10000));
+            }
+
+            public function quoteInclusive(ApplicationContext $context, int $grossAmount, array $shippingAddress): TaxQuote
+            {
+                return new TaxQuote(intdiv($grossAmount * 2000 + 6000, 12000));
+            }
+
+            public function quoteDetailedInclusive(
+                ApplicationContext $context,
+                array $taxableLines,
+                int $shippingAmount,
+                array $shippingAddress
+            ): TaxQuote {
+                throw new \LogicException('Not a line calculator.');
+            }
+        };
+    }
+
+    /** @return array{net_amount:int|null, charged_amount:int|null} the order's only line */
+    private function netSplit(string $orderUuid): array
+    {
+        $lines = $this->connection->table('commerce_order_lines')->where('order_uuid', '=', $orderUuid)->get();
+        self::assertCount(1, $lines);
+        $line = $lines[0];
+
+        return [
+            'net_amount' => $line['net_amount'] === null ? null : (int) $line['net_amount'],
+            'charged_amount' => $line['charged_amount'] === null ? null : (int) $line['charged_amount'],
+        ];
     }
 
     private function shipping(): ShippingRateProvider
