@@ -33,6 +33,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminStockController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Extensions\Commerce\Http\Admin\MarketplaceAdminController;
+use Glueful\Extensions\Commerce\Http\Middleware\CostAccessMiddleware;
 use Glueful\Extensions\Commerce\Http\Seller\SellerApiKeyController;
 use Glueful\Extensions\Commerce\Http\Seller\SellerCatalogController;
 use Glueful\Extensions\Commerce\Http\Seller\SellerFinancialController;
@@ -171,8 +172,11 @@ if ($marketplaceEnabled) {
         'prefix' => '/commerce/admin',
         'middleware' => array_merge(['auth'], $tenantMiddleware),
     ], function (Router $router): void {
-        $read = 'require_scope:commerce:read';
-        $write = 'require_scope:commerce:write';
+        // Cost access (CostAccessPolicy) runs LAST on every marketplace admin route too,
+        // after the scope gate -- the same position AdminRouteCatalog::mount() gives it --
+        // so an operator surface that ever carries a cost-class field is covered.
+        $read = ['require_scope:commerce:read', CostAccessMiddleware::ALIAS];
+        $write = ['require_scope:commerce:write', CostAccessMiddleware::ALIAS];
 
         $router->get('/marketplace/sellers', [MarketplaceAdminController::class, 'indexSellers'])
             ->middleware($read);

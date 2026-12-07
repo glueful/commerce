@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Upgrade notes
+- **`gross_margin_minor` on the products report changes meaning.** It was `revenue_minor -
+  attributed_refunded_minor - cost_minor`, where revenue is list price × quantity, so it left
+  discounts in, counted tax on tax-inclusive orders, and could count tax and shipping in refunds.
+  It is now `net_sales_minor - net_refunded_minor - cost_minor`: sales after discounts, excluding
+  tax. This corrects an overstated margin; a client that recomputed it from the gross fields will
+  disagree with the new value.
+- Run migrations: `028_AddOrderLineNetAmounts` adds two nullable columns to
+  `commerce_order_lines`. Lines written before it have no recorded split, and the products report
+  falls back to their line total and the refund amount as entered.
+- Every admin route, including those a host mounts with `AdminMountProfile::restricted()`, now
+  ends its middleware stack with `commerce_cost_access`. A host that pins its mounted stacks
+  exactly needs to allow it. To hide or lock costs, bind your own `CostAccessPolicy`.
+
+### Added
+- Order lines record their net sales when the order is placed or a draft is finalized:
+  `net_amount` (price less every discount, excluding tax) and `charged_amount` (what the customer
+  paid for the line, shipping excluded). Both are fixed once written, like the cost snapshot. When
+  the tax calculator returns one figure for the whole order, that tax is split over the lines and
+  shipping in proportion to their amounts. Marketplace attribution (`discount_amount`,
+  `tax_amount`, commissions) is unchanged.
+- Products report items gain `net_sales_minor` and `net_refunded_minor`, and `sort=net_sales`.
+  A refund line's net part is its amount × the order line's `net_amount / charged_amount`,
+  rounded half up and capped at the line's net amount.
+- `CostAccessPolicy` contract (`canViewCost()`, `canEditCost()`), so a host can decide which
+  staff see and set costs. The default, `AllowAllCostAccess`, allows both, so nothing changes
+  until a host binds its own. Commerce enforces it on every admin route (native and `restricted()`
+  mounts, and the marketplace admin group) with `CostAccessMiddleware`, appended last so a mount
+  cannot leave it out:
+  - without view, every cost field is removed from JSON responses at any depth;
+  - without edit, a write carrying a cost field anywhere in its body or query (including an
+    explicit `null`) is refused with 403 before the controller runs.
+  The cost fields are listed once, in `CostFields::KEYS` (`cost_price`, `unit_cost`, `cost_minor`,
+  `gross_margin_minor`, the two unknown-cost counts, and the report's internal cost aggregates). A
+  guard test fails when a schema column or source identifier containing `cost` or `margin` is
+  not listed, so a new cost field cannot reach staff who may not see costs. The seller surface and
+  the storefront are unaffected.
+
 ## [1.18.1] - 2026-12-04 — SQLite identifier quoting
 
 **Theme: a misspelled column fails as one.** The JSON membership helper quotes SQLite

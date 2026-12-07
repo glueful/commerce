@@ -32,6 +32,7 @@ use Glueful\Extensions\Commerce\Catalog\VariantRepository;
 use Glueful\Extensions\Commerce\Cart\CartPruner;
 use Glueful\Extensions\Commerce\Cart\CartRepository;
 use Glueful\Extensions\Commerce\Cart\CartService;
+use Glueful\Extensions\Commerce\Contracts\CostAccessPolicy;
 use Glueful\Extensions\Commerce\Contracts\OrderPaymentReturnUrlProvider;
 use Glueful\Extensions\Commerce\Contracts\PaymentLinkPublicUrlProvider;
 use Glueful\Extensions\Commerce\Contracts\PaymentLinkReturnUrlProvider;
@@ -78,6 +79,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminVariantLookupController;
 use Glueful\Extensions\Commerce\Http\Admin\MarketplaceAdminController;
+use Glueful\Extensions\Commerce\Http\Middleware\CostAccessMiddleware;
 use Glueful\Extensions\Commerce\Http\Middleware\InteractiveSessionMiddleware;
 use Glueful\Extensions\Commerce\Http\Middleware\SellerMemberMiddleware;
 use Glueful\Extensions\Commerce\Http\Seller\SellerApiKeyController;
@@ -198,6 +200,7 @@ use Glueful\Extensions\Commerce\Shipping\ShippingClassRepository;
 use Glueful\Extensions\Commerce\Shipping\ShippingClassService;
 use Glueful\Extensions\Commerce\Shipping\ShippingZoneRepository;
 use Glueful\Extensions\Commerce\Shipping\ShippingZoneService;
+use Glueful\Extensions\Commerce\Support\AllowAllCostAccess;
 use Glueful\Extensions\Commerce\Tenancy\CommerceTenantPurge;
 use Glueful\Extensions\Commerce\Tenancy\CommerceTenantResolution;
 use Glueful\Extensions\Commerce\Tenancy\FailClosedTenantResolver;
@@ -692,6 +695,22 @@ final class CommerceServiceProvider extends ServiceProvider
             ],
             InteractiveSessionMiddleware::class => [
                 'factory' => [self::class, 'makeInteractiveSessionMiddleware'],
+                'shared' => true,
+            ],
+            // Cost access: Commerce owns the cost field list + enforcement (attached to every
+            // admin catalog route and the marketplace admin group); the host only answers
+            // yes/no by rebinding CostAccessPolicy::class -- its own definition wins outright.
+            // The engine default allows both, so native behaviour is unchanged.
+            CostAccessPolicy::class => [
+                'class' => AllowAllCostAccess::class,
+                'shared' => true,
+            ],
+            CostAccessMiddleware::ALIAS => [
+                'factory' => [self::class, 'makeCostAccessMiddleware'],
+                'shared' => true,
+            ],
+            CostAccessMiddleware::class => [
+                'factory' => [self::class, 'makeCostAccessMiddleware'],
                 'shared' => true,
             ],
             SellerApiKeyController::class => [
@@ -2284,6 +2303,14 @@ final class CommerceServiceProvider extends ServiceProvider
     public static function makeInteractiveSessionMiddleware(ContainerInterface $container): InteractiveSessionMiddleware
     {
         return new InteractiveSessionMiddleware();
+    }
+
+    public static function makeCostAccessMiddleware(ContainerInterface $container): CostAccessMiddleware
+    {
+        return new CostAccessMiddleware(
+            $container->get(ApplicationContext::class),
+            $container->get(CostAccessPolicy::class)
+        );
     }
 
     public static function makeSellerApiKeyController(ContainerInterface $container): SellerApiKeyController

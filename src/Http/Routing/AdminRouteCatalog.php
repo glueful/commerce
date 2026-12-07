@@ -27,6 +27,7 @@ use Glueful\Extensions\Commerce\Http\Admin\AdminStockLocationController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTagController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminTaxRateController;
 use Glueful\Extensions\Commerce\Http\Admin\AdminVariantLookupController;
+use Glueful\Extensions\Commerce\Http\Middleware\CostAccessMiddleware;
 use Glueful\Routing\Router;
 
 /**
@@ -515,6 +516,12 @@ final class AdminRouteCatalog
      * Register the profile's selection of catalog entries on the router. A restricted
      * profile's allowlist is resolved key-by-key — an unknown key throws rather than
      * silently mounting nothing.
+     *
+     * Every mounted entry — native or restricted — also carries Commerce's own cost-access
+     * middleware ({@see CostAccessMiddleware::ALIAS}) LAST, after the host's base stack and
+     * the per-mode permission middleware. It is not part of the profile, so a host cannot
+     * omit it; the host only supplies the yes/no rule by rebinding
+     * {@see \Glueful\Extensions\Commerce\Contracts\CostAccessPolicy}.
      */
     public static function mount(Router $router, AdminMountProfile $profile): void
     {
@@ -539,7 +546,8 @@ final class AdminRouteCatalog
             static function (Router $r) use ($entries, $profile): void {
                 foreach ($entries as $entry) {
                     $route = $r->{strtolower($entry->method)}($entry->path, [$entry->controller, $entry->action])
-                        ->middleware($profile->modeMiddleware[$entry->mode]);
+                        ->middleware($profile->modeMiddleware[$entry->mode])
+                        ->middleware(CostAccessMiddleware::ALIAS);
                     if ($profile->routeNamePrefix !== '') {
                         $route->name($profile->routeNamePrefix . $entry->key);
                     }

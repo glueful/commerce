@@ -19,6 +19,7 @@ use Glueful\Extensions\Commerce\Inventory\StockRepository;
 use Glueful\Extensions\Commerce\Inventory\StockWriteScope;
 use Glueful\Extensions\Commerce\Marketplace\MarketplaceMode;
 use Glueful\Extensions\Commerce\Orders\Events\DraftOrderEvents;
+use Glueful\Extensions\Commerce\Pricing\LineNetAmounts;
 use Glueful\Extensions\Commerce\Pricing\ManualDiscount;
 use Glueful\Extensions\Commerce\Pricing\ManualDiscounts;
 use Glueful\Extensions\Commerce\Pricing\PricingEngine;
@@ -366,10 +367,14 @@ final class DraftFinalizationService
         $number = $this->numbers->next($context, $tenant);
 
         // 9. Authoritative snapshots replace the advisory ones IN PLACE (stable
-        //    line uuids -- no duplicate insertion), then the movement rows.
+        //    line uuids -- no duplicate insertion), then the movement rows. Net sales and
+        //    the charged amount ({@see LineNetAmounts}) are first written here: a draft
+        //    line carries neither.
+        $netAmounts = LineNetAmounts::compute($priced, $plan->lineDiscounts, $taxQuote, $totals, $inclusive);
         foreach ($resolved as $entry) {
             $changes = $this->lineChanges($entry['resolved']);
             $changes['discount_amount'] = $plan->lineDiscounts[$entry['line_uuid']] ?? 0;
+            $changes += $netAmounts[$entry['line_uuid']];
             if ($this->stock->isTracked($context, $tenant, $entry['resolved']->variantUuid)) {
                 $changes['stock_location_uuid'] = $stockLocation;
             }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Glueful\Extensions\Commerce\Tests\Integration\Http;
 
+use Glueful\Extensions\Commerce\Http\Middleware\CostAccessMiddleware;
 use Glueful\Extensions\Commerce\Tests\Support\CommerceRouterTestCase;
 use Glueful\Routing\Router;
 
@@ -48,6 +49,10 @@ use Glueful\Routing\Router;
  * Cost/barcode/write-off Task 10 (1.17.0) adds the admin scan lookup in
  * `admin_route_inventory_1_17_variant_lookup_additions.json`, every earlier fixture stays
  * byte-frozen, and the new total (130) is pinned on top.
+ *
+ * Cost access (1.19.0): Commerce appends its own cost-access middleware LAST to every mounted
+ * catalog route. The frozen fixtures predate it, so the collector asserts that trailing entry
+ * on every route and compares the REST of the stack to the fixtures unchanged.
  */
 final class AdminRouteMountParityTest extends CommerceRouterTestCase
 {
@@ -248,6 +253,24 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
         self::assertNotSame([], $enabled, 'marketplace admin routes must register when the flag is on');
     }
 
+    public function testEveryMarketplaceAdminRouteRunsCostAccessLast(): void
+    {
+        $this->enableMarketplace();
+        $count = 0;
+        foreach ($this->freshRouter()->getAllRoutes() as $route) {
+            $path = (string) $route['path'];
+            $isMarketplaceAdmin = str_starts_with($path, '/commerce/admin/marketplace')
+                || (str_starts_with($path, '/commerce/admin') && str_contains($path, 'seller-orders'));
+            if (!$isMarketplaceAdmin) {
+                continue;
+            }
+            $middleware = array_values(array_map('strval', (array) $route['middleware']));
+            self::assertSame(CostAccessMiddleware::ALIAS, end($middleware), "{$route['method']} {$path}");
+            $count++;
+        }
+        self::assertGreaterThan(0, $count);
+    }
+
     /** @return list<array<string,mixed>> */
     private function collectNonMarketplaceAdminRoutes(Router $router): array
     {
@@ -263,12 +286,18 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             }
             $handler = $route['handler'];
             self::assertIsArray($handler, "non-array handler at {$path}");
+            $middleware = array_values(array_map('strval', (array) $route['middleware']));
+            self::assertSame(
+                CostAccessMiddleware::ALIAS,
+                array_pop($middleware),
+                "cost-access middleware must run last on {$route['method']} {$path}",
+            );
             $records[] = [
                 'method' => (string) $route['method'],
                 'path' => $path,
                 'controller' => $handler[0],
                 'action' => $handler[1],
-                'middleware' => array_values(array_map('strval', (array) $route['middleware'])),
+                'middleware' => $middleware,
                 'name' => $route['name'],
             ];
         }

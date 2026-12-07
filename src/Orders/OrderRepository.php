@@ -679,6 +679,10 @@ SQL,
             // Immutable cost snapshot (design spec §5.2): NULL when unknown, never 0.
             'unit_cost' => array_key_exists('unit_cost', $line) && $line['unit_cost'] !== null
                 ? (int) $line['unit_cost'] : null,
+            // Reporting snapshot (LineNetAmounts): set by checkout and draft finalization,
+            // NULL on a draft line until it is finalized.
+            'net_amount' => isset($line['net_amount']) ? (int) $line['net_amount'] : null,
+            'charged_amount' => isset($line['charged_amount']) ? (int) $line['charged_amount'] : null,
         ];
     }
 

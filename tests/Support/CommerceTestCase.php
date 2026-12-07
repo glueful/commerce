@@ -8,6 +8,8 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Database\Connection;
 use Glueful\Database\Execution\QueryExecutor;
 use Glueful\Extensions\Commerce\CommerceServiceProvider;
+use Glueful\Extensions\Commerce\Http\Middleware\CostAccessMiddleware;
+use Glueful\Extensions\Commerce\Support\AllowAllCostAccess;
 use Glueful\Routing\RouteSwitches;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -50,6 +52,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\AddCostBarcodeAndMovementDetail::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddOrderPricesIncludeTax::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddManualDraftDiscounts::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\AddOrderLineNetAmounts::class,
     ];
 
     protected function setUp(): void
@@ -118,6 +121,10 @@ abstract class CommerceTestCase extends TestCase
         $this->context = new ApplicationContext(basePath: sys_get_temp_dir(), environment: 'testing');
         $this->context->setContainer($container);
         $this->context->mergeConfigDefaults('commerce', require __DIR__ . '/../../config/commerce.php');
+
+        // Every admin catalog/marketplace-admin route carries Commerce's cost-access middleware;
+        // the engine default (allow all) keeps native behaviour. A test may rebind it.
+        $this->bind(CostAccessMiddleware::ALIAS, new CostAccessMiddleware($this->context, new AllowAllCostAccess()));
     }
 
     protected function tearDown(): void

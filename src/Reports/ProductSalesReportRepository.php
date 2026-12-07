@@ -61,14 +61,22 @@ use Glueful\Extensions\Commerce\Orders\OrderScope;
  * refund's window. Every new column sits at the same position in both
  * branches (`UNION ALL` is positional). Unknown cost is never summed as 0:
  * `cost_minor = sold_cost - refunded_cost` is the known part, or null when
- * no unit in the row has a known cost; `gross_margin_minor = revenue -
- * attributed_refunded - cost_minor` is null whenever either unknown count is
- * above 0. The two unknown counts are reported separately, never netted.
- * Integer arithmetic only (minor units, no division) so the SQL stays
- * portable across SQLite, MySQL and PostgreSQL.
+ * no unit in the row has a known cost.
+ *
+ * Net sales: `revenue_minor` and `attributed_refunded_minor` are gross (list
+ * price × quantity; the refund amount as entered). `net_sales_minor` sums the
+ * order line's `net_amount` snapshot -- price less discounts, excluding tax
+ * ({@see \Glueful\Extensions\Commerce\Pricing\LineNetAmounts}) -- and
+ * `net_refunded_minor` each refund line's net part ({@see self::netRefundSql()}).
+ * `gross_margin_minor = net_sales - net_refunded - cost_minor`, null whenever
+ * either unknown-cost count is above 0. The two unknown counts are reported
+ * separately, never netted. Integer arithmetic only (minor units; the one
+ * division is exact) so the SQL stays portable across SQLite, MySQL and
+ * PostgreSQL.
  *
  * Sort: `revenue` orders by the OUTER `SUM(revenue_minor) DESC`; `quantity`
- * orders by the OUTER `SUM(quantity) DESC`. Ties ALWAYS break
+ * orders by the OUTER `SUM(quantity) DESC`; `net_sales` by the OUTER
+ * `SUM(net_sales_minor) DESC`. Ties ALWAYS break
  * `variant_uuid ASC` -- unconditional, not merely a value-tie fallback --
  * so pagination is deterministic across pages.
  */
@@ -80,6 +88,7 @@ final class ProductSalesReportRepository
     private const SORT_COLUMNS = [
         'revenue' => 'revenue_minor',
         'quantity' => 'quantity',
+        'net_sales' => 'net_sales_minor',
     ];
 
     /**
@@ -92,6 +101,8 @@ final class ProductSalesReportRepository
      *         revenue_minor: int,
      *         attributed_refunded_minor: int,
      *         attributed_refunded_quantity: int,
+     *         net_sales_minor: int,
+     *         net_refunded_minor: int,
      *         cost_minor: int|null,
      *         gross_margin_minor: int|null,
      *         sold_quantity_without_cost: int,
@@ -137,6 +148,8 @@ final class ProductSalesReportRepository
                 . 'SUM(revenue_minor) AS revenue_minor, '
                 . 'SUM(attributed_refunded_minor) AS attributed_refunded_minor, '
                 . 'SUM(attributed_refunded_quantity) AS attributed_refunded_quantity, '
+                . 'SUM(net_sales_minor) AS net_sales_minor, '
+                . 'SUM(net_refunded_minor) AS net_refunded_minor, '
                 . 'SUM(sold_cost_minor) AS sold_cost_minor, '
                 . 'SUM(sold_quantity_without_cost) AS sold_quantity_without_cost, '
                 . 'SUM(refunded_cost_minor) AS refunded_cost_minor, '
@@ -172,6 +185,8 @@ final class ProductSalesReportRepository
             . 'SUM(ol.line_total) AS revenue_minor, '
             . '0 AS attributed_refunded_minor, '
             . '0 AS attributed_refunded_quantity, '
+            . 'SUM(COALESCE(ol.net_amount, ol.line_total)) AS net_sales_minor, '
+            . '0 AS net_refunded_minor, '
             . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * ol.quantity ELSE 0 END) AS sold_cost_minor, '
             . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN ol.quantity ELSE 0 END) AS sold_quantity_without_cost, '
             . '0 AS refunded_cost_minor, '
@@ -197,6 +212,8 @@ final class ProductSalesReportRepository
             . '0 AS revenue_minor, '
             . 'SUM(rl.amount) AS attributed_refunded_minor, '
             . 'SUM(rl.quantity) AS attributed_refunded_quantity, '
+            . '0 AS net_sales_minor, '
+            . 'SUM(' . self::netRefundSql() . ') AS net_refunded_minor, '
             . '0 AS sold_cost_minor, '
             . '0 AS sold_quantity_without_cost, '
             . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * rl.quantity ELSE 0 END) '
@@ -208,6 +225,26 @@ final class ProductSalesReportRepository
             . "WHERE r.tenant_uuid = ? AND r.status = 'completed' "
             . 'AND r.completed_at >= ? AND r.completed_at < ? '
             . 'GROUP BY ol.variant_uuid';
+    }
+
+    /**
+     * One refund line's net part: its amount scaled by the order line's `net_amount /
+     * charged_amount`, rounded half up, and capped at the line's net amount when the refund
+     * line claims the whole charge or more (an operator may attribute shipping to a line).
+     * A line with no recorded split (written before migration 028) counts the refund amount
+     * as it stands. Rounding is integer-only -- `(x - x % d) / d` over non-negative values --
+     * because `/` on two integers truncates on SQLite and PostgreSQL but not on MySQL.
+     */
+    private static function netRefundSql(): string
+    {
+        $scaled = '(2 * rl.amount * ol.net_amount + ol.charged_amount)';
+        $divisor = '(2 * ol.charged_amount)';
+
+        return 'CASE '
+            . 'WHEN ol.net_amount IS NULL OR ol.charged_amount IS NULL THEN rl.amount '
+            . 'WHEN rl.amount >= ol.charged_amount THEN ol.net_amount '
+            . "ELSE ({$scaled} - {$scaled} % {$divisor}) / {$divisor} "
+            . 'END';
     }
 
     /**
@@ -248,6 +285,8 @@ final class ProductSalesReportRepository
      *     revenue_minor: int,
      *     attributed_refunded_minor: int,
      *     attributed_refunded_quantity: int,
+     *     net_sales_minor: int,
+     *     net_refunded_minor: int,
      *     cost_minor: int|null,
      *     gross_margin_minor: int|null,
      *     sold_quantity_without_cost: int,
@@ -260,6 +299,8 @@ final class ProductSalesReportRepository
         $revenue = (int) $row['revenue_minor'];
         $refunded = (int) $row['attributed_refunded_minor'];
         $refundedQuantity = (int) $row['attributed_refunded_quantity'];
+        $netSales = (int) $row['net_sales_minor'];
+        $netRefunded = (int) $row['net_refunded_minor'];
         $soldWithoutCost = (int) $row['sold_quantity_without_cost'];
         $refundedWithoutCost = (int) $row['refunded_quantity_without_cost'];
 
@@ -273,7 +314,7 @@ final class ProductSalesReportRepository
         // Any unknown unit, on either branch, withholds the margin. The two
         // counts are never netted against each other.
         $margin = $cost !== null && $soldWithoutCost === 0 && $refundedWithoutCost === 0
-            ? $revenue - $refunded - $cost
+            ? $netSales - $netRefunded - $cost
             : null;
 
         return [
@@ -284,6 +325,8 @@ final class ProductSalesReportRepository
             'revenue_minor' => $revenue,
             'attributed_refunded_minor' => $refunded,
             'attributed_refunded_quantity' => $refundedQuantity,
+            'net_sales_minor' => $netSales,
+            'net_refunded_minor' => $netRefunded,
             'cost_minor' => $cost,
             'gross_margin_minor' => $margin,
             'sold_quantity_without_cost' => $soldWithoutCost,
