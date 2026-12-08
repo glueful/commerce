@@ -70,6 +70,7 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         ],
         '020_CreateWishlistTables.php' => ['commerce_wishlists', 'commerce_wishlist_items'],
         '023_CreatePaymentLinksTable.php' => ['commerce_payment_links'],
+        '030_CreateDraftOperationsTable.php' => ['commerce_order_draft_operations'],
     ];
 
     public function source(): string

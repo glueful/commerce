@@ -274,8 +274,8 @@ SQL,
 
             // The COMPLETE child set for an artifact. Addressed by the order
             // uuid the compare-and-set just proved is ours, so no child table
-            // needs a tenant column of its own -- except the attempt ledger,
-            // which has one and is scoped by both.
+            // needs a tenant column of its own -- except the attempt and
+            // operation ledgers, which have one and are scoped by both.
             db($context)->table('commerce_order_lines')
                 ->where('order_uuid', '=', $uuid)
                 ->delete();
@@ -286,6 +286,7 @@ SQL,
                 ->where('tenant_uuid', '=', $tenant)
                 ->where('order_uuid', '=', $uuid)
                 ->delete();
+            (new DraftOperationRepository())->deleteForOrder($context, $tenant, $uuid);
 
             return true;
         });

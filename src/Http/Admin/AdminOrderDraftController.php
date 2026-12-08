@@ -54,6 +54,14 @@ final class AdminOrderDraftController
     use ReadsAdminInput;
     use ResolvesActor;
 
+    private const OPERATION_ID_DOC = 'Optional `operation_id` (1-64 of letters, digits, `.`, `_`, `:`, `-`) makes '
+        . 'the request apply once per draft: the first request with an ID is applied and recorded with it, and '
+        . 'the response carries `operation: {id, line_uuid, replayed: false}`. A repeat with the same ID and '
+        . 'the same change changes nothing and returns the current draft with `replayed: true` (200), even '
+        . 'when it carries a now-stale `expected_revision` or the line was since removed. The same ID with a '
+        . 'different change is a 409 with `conflict: operation_id`. A request refused by `expected_revision` '
+        . 'records nothing, so the same ID can be sent again.';
+
     public function __construct(
         private ApplicationContext $context,
         private ?DraftOrderService $drafts = null,
@@ -218,9 +226,14 @@ final class AdminOrderDraftController
         });
     }
 
-    #[ApiOperation(summary: 'Add a line to a draft order', tags: ['Commerce Admin'])]
+    #[ApiOperation(
+        summary: 'Add a line to a draft order',
+        description: self::OPERATION_ID_DOC,
+        tags: ['Commerce Admin']
+    )]
     #[ApiRequestBody(schema: CreateDraftLineData::class)]
     #[ApiResponse(201, description: 'Draft order line added')]
+    #[ApiResponse(200, description: 'Replay of an already-applied operation_id')]
     #[ApiResponse(404, description: 'Draft order not found')]
     #[ApiResponse(409, description: 'Draft conflict')]
     #[ApiResponse(422, description: 'Line rejected or validation failed')]
@@ -234,11 +247,19 @@ final class AdminOrderDraftController
                 $this->actorUuid($request)
             );
 
+            if (($result['operation']['replayed'] ?? false) === true) {
+                return Response::success($this->project($result), 'Draft order line operation already applied');
+            }
+
             return Response::created($this->project($result), 'Draft order line added');
         });
     }
 
-    #[ApiOperation(summary: 'Update a draft order line', tags: ['Commerce Admin'])]
+    #[ApiOperation(
+        summary: 'Update a draft order line',
+        description: self::OPERATION_ID_DOC,
+        tags: ['Commerce Admin']
+    )]
     #[ApiRequestBody(schema: UpdateDraftLineData::class)]
     #[ApiResponse(200, description: 'Draft order line updated')]
     #[ApiResponse(404, description: 'Draft order or line not found')]
@@ -255,7 +276,12 @@ final class AdminOrderDraftController
                 $this->actorUuid($request)
             );
 
-            return Response::success($this->project($result), 'Draft order line updated');
+            return Response::success(
+                $this->project($result),
+                ($result['operation']['replayed'] ?? false) === true
+                    ? 'Draft order line operation already applied'
+                    : 'Draft order line updated'
+            );
         });
     }
 
@@ -280,12 +306,24 @@ final class AdminOrderDraftController
     }
 
     /**
-     * @param array{order: array<string,mixed>, lines: list<array<string,mixed>>} $result
+     * A line operation that carried an `operation_id` adds `operation: {id, line_uuid,
+     * replayed}` beside the draft.
+     *
+     * @param array{
+     *     order: array<string,mixed>,
+     *     lines: list<array<string,mixed>>,
+     *     operation?: array{id: string, line_uuid: ?string, replayed: bool}
+     * } $result
      * @return array<string,mixed>
      */
     private function project(array $result): array
     {
-        return DraftOrderProjection::forAdmin($result['order'], $result['lines']);
+        $projected = DraftOrderProjection::forAdmin($result['order'], $result['lines']);
+        if (isset($result['operation'])) {
+            $projected['operation'] = $result['operation'];
+        }
+
+        return $projected;
     }
 
     /** @param callable(): Response $operation */

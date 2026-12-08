@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Orders;
 use Glueful\Auth\Contracts\UserProviderInterface;
 use Glueful\Auth\UserIdentity;
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Contracts\ShippingRateProvider;
 use Glueful\Extensions\Commerce\Contracts\TaxCalculator;
 use Glueful\Extensions\Commerce\Discounts\DiscountRepository;
@@ -51,6 +52,10 @@ use Glueful\Validation\ValidationException;
  *    the start of the operation (still a genuine CAS against a concurrent
  *    writer); present, it is the client's own staleness assertion. Finalize
  *    (Task 10) requires it explicitly -- that is its own contract, not this one.
+ *    Add-line and update-line also take an optional `operation_id`: the
+ *    request is applied once per draft and ID, a repeat returns the current
+ *    draft marked as a replay, and the replay check runs before the revision
+ *    check ({@see DraftOperationRepository}, migration 030).
  *
  * 2. **Money is never client-supplied.** No request field can write
  *    `subtotal`/`discount_total`/`shipping_total`/`tax_total`/`grand_total`;
@@ -148,9 +153,11 @@ final class DraftOrderService
         private ?MarketplaceMode $marketplace = null,
         private ?UserProviderInterface $users = null,
         private ?StockLocationResolver $locations = null,
+        private ?DraftOperationRepository $operations = null,
     ) {
         $this->marketplace ??= new MarketplaceMode();
         $this->locations ??= new StockLocationResolver(new StockLocationRepository());
+        $this->operations ??= new DraftOperationRepository();
     }
 
     // -----------------------------------------------------------------
@@ -419,15 +426,38 @@ final class DraftOrderService
     /**
      * @param array<string,mixed> $input `variant_uuid`, `quantity`, optional
      *     `addons` (raw selections), optional `manual_discount` (the line's own
-     *     discount, manual draft discounts design §6), optional `expected_revision`
-     * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
+     *     discount, manual draft discounts design §6), optional `expected_revision`,
+     *     optional `operation_id` (see {@see self::replayOperation()})
+     * @return array{
+     *     order: array<string,mixed>,
+     *     lines: list<array<string,mixed>>,
+     *     operation?: array{id: string, line_uuid: ?string, replayed: bool}
+     * }
      */
     public function addLine(ApplicationContext $context, string $uuid, array $input, ?string $actorUuid = null): array
     {
         $tenant = $this->tenants->tenantUuid($context);
+        $operationId = DraftOperationRepository::operationId($input);
+        $fingerprint = $operationId === null
+            ? null
+            : DraftOperationRepository::fingerprint(DraftOperationRepository::KIND_ADD_LINE, null, $input);
 
-        return db($context)->transaction(function () use ($context, $tenant, $uuid, $input, $actorUuid): array {
-            $draft = $this->loadDraft($context, $tenant, $uuid);
+        return $this->withOperation($operationId, fn (): array => db($context)->transaction(function () use (
+            $context,
+            $tenant,
+            $uuid,
+            $input,
+            $actorUuid,
+            $operationId,
+            $fingerprint
+        ): array {
+            $draft = $this->loadDraft($context, $tenant, $uuid, $operationId !== null);
+            if ($operationId !== null && $fingerprint !== null) {
+                $replay = $this->replayOperation($context, $tenant, $uuid, $operationId, $fingerprint);
+                if ($replay !== null) {
+                    return $replay;
+                }
+            }
             $expected = $this->expectedRevision($input, $draft);
 
             $variantUuid = $this->requiredString($input['variant_uuid'] ?? null, 'variant_uuid');
@@ -443,7 +473,7 @@ final class DraftOrderService
                 $manual === null ? [] : ManualDiscount::columns($manual, $actorUuid, $this->now($context))
             ));
 
-            return $this->commitState(
+            $result = $this->commitState(
                 $context,
                 $tenant,
                 $uuid,
@@ -452,7 +482,18 @@ final class DraftOrderService
                 $this->auditFor($lineUuid, $manual, null),
                 $actorUuid
             );
-        });
+
+            return $this->recordOperation(
+                $context,
+                $tenant,
+                $uuid,
+                $operationId,
+                $fingerprint,
+                DraftOperationRepository::KIND_ADD_LINE,
+                $lineUuid,
+                $result
+            );
+        }));
     }
 
     /**
@@ -460,8 +501,13 @@ final class DraftOrderService
      * design §9 D3): a percentage follows the new extended price and an amount is re-clamped.
      *
      * @param array<string,mixed> $input optional `quantity`, optional `addons`,
-     *     optional `manual_discount` (object, or null to remove), optional `expected_revision`
-     * @return array{order: array<string,mixed>, lines: list<array<string,mixed>>}
+     *     optional `manual_discount` (object, or null to remove), optional `expected_revision`,
+     *     optional `operation_id` (see {@see self::replayOperation()})
+     * @return array{
+     *     order: array<string,mixed>,
+     *     lines: list<array<string,mixed>>,
+     *     operation?: array{id: string, line_uuid: ?string, replayed: bool}
+     * }
      */
     public function updateLine(
         ApplicationContext $context,
@@ -471,16 +517,29 @@ final class DraftOrderService
         ?string $actorUuid = null
     ): array {
         $tenant = $this->tenants->tenantUuid($context);
+        $operationId = DraftOperationRepository::operationId($input);
+        $fingerprint = $operationId === null
+            ? null
+            : DraftOperationRepository::fingerprint(DraftOperationRepository::KIND_UPDATE_LINE, $lineUuid, $input);
 
-        return db($context)->transaction(function () use (
+        return $this->withOperation($operationId, fn (): array => db($context)->transaction(function () use (
             $context,
             $tenant,
             $uuid,
             $lineUuid,
             $input,
-            $actorUuid
+            $actorUuid,
+            $operationId,
+            $fingerprint
         ): array {
-            $draft = $this->loadDraft($context, $tenant, $uuid);
+            $draft = $this->loadDraft($context, $tenant, $uuid, $operationId !== null);
+            // Before the line lookup too: a replay is recognised after its line was removed.
+            if ($operationId !== null && $fingerprint !== null) {
+                $replay = $this->replayOperation($context, $tenant, $uuid, $operationId, $fingerprint);
+                if ($replay !== null) {
+                    return $replay;
+                }
+            }
             $expected = $this->expectedRevision($input, $draft);
             $line = $this->loadLine($context, $tenant, $uuid, $lineUuid);
 
@@ -517,8 +576,19 @@ final class DraftOrderService
                 ->where('order_uuid', '=', $uuid)
                 ->update(array_merge($this->lineChanges($resolved), $changes));
 
-            return $this->commitState($context, $tenant, $uuid, $draft, $expected, $audits, $actorUuid);
-        });
+            $result = $this->commitState($context, $tenant, $uuid, $draft, $expected, $audits, $actorUuid);
+
+            return $this->recordOperation(
+                $context,
+                $tenant,
+                $uuid,
+                $operationId,
+                $fingerprint,
+                DraftOperationRepository::KIND_UPDATE_LINE,
+                $lineUuid,
+                $result
+            );
+        }));
     }
 
     /**
@@ -1508,13 +1578,17 @@ final class DraftOrderService
      * The ONE draft lookup. `includeDrafts: true` is the explicit opt-in Task 8
      * built; the status recheck means a finalized or canceled order reaching a
      * draft endpoint gets the SAME non-revealing 404 an unknown or cross-tenant
-     * uuid gets.
+     * uuid gets. `$lock` takes the row lock (a line operation carrying an
+     * `operation_id`), so a concurrent repeat of the same ID waits and then
+     * finds the first one's record instead of racing it.
      *
      * @return array<string,mixed>
      */
-    private function loadDraft(ApplicationContext $context, string $tenant, string $uuid): array
+    private function loadDraft(ApplicationContext $context, string $tenant, string $uuid, bool $lock = false): array
     {
-        $order = $this->orders->findByUuid($context, $tenant, $uuid, true);
+        $order = $lock
+            ? $this->orders->findByUuidForUpdate($context, $tenant, $uuid, true)
+            : $this->orders->findByUuid($context, $tenant, $uuid, true);
         if ($order === null || (string) $order['status'] !== OrderScope::DRAFT) {
             throw new NotFoundException('Resource not found.');
         }
@@ -1532,6 +1606,83 @@ final class DraftOrderService
         }
 
         throw new NotFoundException('Resource not found.');
+    }
+
+    /**
+     * Runs a line operation. With an `operation_id` a unique-key violation on the operation
+     * ledger means a concurrent request with the same ID committed first (on a driver with no
+     * row lock); the operation is run once more, and now replays it.
+     *
+     * @param callable(): array<string,mixed> $operation
+     * @return array<string,mixed>
+     */
+    private function withOperation(?string $operationId, callable $operation): array
+    {
+        if ($operationId === null) {
+            return $operation();
+        }
+
+        try {
+            return $operation();
+        } catch (ConstraintViolationException) {
+            return $operation();
+        }
+    }
+
+    /**
+     * The current draft when `$operationId` was already applied to this draft, marked as a
+     * replay; null when it is new. Runs after the draft is authorised and locked and before the
+     * revision check, so a retry carrying its original (now stale) revision still replays. The
+     * same ID with a different change is a 409.
+     *
+     * @return array<string,mixed>|null
+     */
+    private function replayOperation(
+        ApplicationContext $context,
+        string $tenant,
+        string $uuid,
+        string $operationId,
+        string $fingerprint
+    ): ?array {
+        $record = $this->operations->find($context, $tenant, $uuid, $operationId);
+        if ($record === null) {
+            return null;
+        }
+        if ((string) $record['request_fingerprint'] !== $fingerprint) {
+            throw DraftConflictException::operationIdReuse();
+        }
+
+        return $this->present($context, $tenant, $uuid) + ['operation' => [
+            'id' => $operationId,
+            'line_uuid' => $record['line_uuid'] === null ? null : (string) $record['line_uuid'],
+            'replayed' => true,
+        ]];
+    }
+
+    /**
+     * Records an applied operation in the same transaction as its change (after the revision
+     * compare-and-set, so a refused change records nothing) and marks the result as new.
+     *
+     * @param array<string,mixed> $result
+     * @return array<string,mixed>
+     */
+    private function recordOperation(
+        ApplicationContext $context,
+        string $tenant,
+        string $uuid,
+        ?string $operationId,
+        ?string $fingerprint,
+        string $kind,
+        string $lineUuid,
+        array $result
+    ): array {
+        if ($operationId === null || $fingerprint === null) {
+            return $result;
+        }
+
+        $this->operations->record($context, $tenant, $uuid, $operationId, $kind, $lineUuid, $fingerprint);
+
+        return $result + ['operation' => ['id' => $operationId, 'line_uuid' => $lineUuid, 'replayed' => false]];
     }
 
     /** @return array{order: array<string,mixed>, lines: list<array<string,mixed>>} */

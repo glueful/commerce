@@ -40,6 +40,9 @@ namespace Glueful\Extensions\Commerce\Orders;
  *    no longer in a live quote for its lines and address.
  *  - {@see self::DISCOUNT}           -- the draft's discount code no longer
  *    resolves, no longer validates, or is exhausted.
+ *  - {@see self::OPERATION_ID}       -- this draft line `operation_id` was already
+ *    applied to a DIFFERENT change (another kind, line, or body). The remedy is
+ *    a fresh ID, never a retry.
  *
  * `$details` is the machine-readable payload the controller merges under
  * `error.details` alongside `conflict`. It is EMPTY for every Task 9 conflict
@@ -61,6 +64,7 @@ final class DraftConflictException extends \DomainException
     public const LINE_CONFLICTS = 'line_conflicts';
     public const SHIPPING_METHOD = 'shipping_method';
     public const DISCOUNT = 'discount';
+    public const OPERATION_ID = 'operation_id';
 
     /** @param array<string,mixed> $details */
     public function __construct(
@@ -92,6 +96,14 @@ final class DraftConflictException extends \DomainException
         return new self(
             self::IDEMPOTENCY_KEY,
             'This idempotency key was already used for a different finalize request; use a new key.'
+        );
+    }
+
+    public static function operationIdReuse(): self
+    {
+        return new self(
+            self::OPERATION_ID,
+            'This operation_id was already used for a different change to this draft; use a new operation_id.'
         );
     }
 
