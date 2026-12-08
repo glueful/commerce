@@ -2,6 +2,57 @@
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-08 — Refund attribution
+
+**Theme: refunds that land on the right products, margins that say when they can't be trusted.**
+Refund lines are bounded and restock per line, unassigned refund money is bounded by shipping,
+and the products report flags rows whose margin it cannot compute reliably. One migration (029).
+
+### Upgrade notes
+- **Refund lines are now bounded whether or not they restock.** Every line must have
+  `0 ≤ quantity ≤` the order line's quantity less the units on its earlier non-failed refunds
+  (pending included, restocked or not). Before, the upper bound applied only when restocking and
+  a negative quantity was accepted. A request that returned more units than remain is now a 422
+  (`lines.{i}.quantity: exceeds the remaining returnable quantity.`, replacing "remaining
+  restockable quantity").
+- **The part of a line-attributed refund not assigned to lines is bounded by shipping.** It may not
+  exceed the order's `shipping_total` less what earlier non-failed refunds left unassigned (a
+  refund with no lines counts whole, so an earlier refund that went past shipping leaves 0). A
+  refund with no lines is not bound (it stays an unattributed refund; the default full refund
+  is unchanged), and a fully line-assigned refund is never refused by it. Marketplace-partitioned
+  orders are exempt: their line attribution belongs to the marketplace refund guard.
+- **`gross_margin_minor` on the products report is null more often.** Besides missing cost, it is
+  now null whenever any of the three new reliability counts below is above zero. Rows for sales
+  made before migration 028 (no recorded net split), and for orders with refunds that were never
+  assigned to lines, show no margin rather than an unreliable one.
+- Run migrations: `029_AddRefundLineRestock` adds `commerce_refund_lines.restock` and backfills it
+  from each refund's `restocked`.
+
+### Added
+- **Per-line restock.** A refund line may set its own `restock`; lines that don't inherit the
+  top-level `restock`, so existing callers are unchanged. One refund can now restock a returned
+  item and refund money on another line. `restock: true` on a quantity-0 line is refused. Refund
+  lines (API and the `RefundCompleted` event) carry `restock`, and `commerce_refunds.restocked`
+  now means "restocked at least one line". The gateway path restocks exactly the lines whose
+  `restock` is set. A request with no per-line `restock` keeps its pre-1.21 idempotency
+  fingerprint, so stored keys still replay.
+- Products report items gain three reliability counts, which are not cost fields:
+  `sold_quantity_without_net` (units sold in the range on lines with no net split),
+  `refund_lines_without_net` (refund lines completed in the range, any quantity, against such
+  lines) and `unattributed_refund_count` (completed refunds in the range with no lines, on orders
+  containing the variant).
+- Variant lookup items (`GET /commerce/admin/variants/lookup`) carry `option_values`, a JSON object
+  (`{}` when the variant has none).
+
+### Changed
+- The marketplace refund guard's auto-expanded lines return only the units still left to return
+  on each line, not the full ordered quantity.
+
+### Tests
+- An invariant test pins, for placed and finalized orders in both tax modes with per-line and
+  aggregate tax calculators, a discount code and manual discounts: Σ line `charged_amount` +
+  shipping charged = `grand_total`, and Σ line discount = `discount_total`.
+
 ## [1.20.0] - 2026-12-08 — Stock history
 
 **Theme: store-wide stock history a host can render without reading Commerce's tables.**
