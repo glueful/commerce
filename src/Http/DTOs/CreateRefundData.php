@@ -14,8 +14,9 @@ final class CreateRefundData implements RequestData
      * rules are string-length rules, not numeric comparisons, so `> 0` is enforced by
      * `RefundInput`/`RefundService::validate()` instead. Line-element shape validation
      * happens in the controller (nested DTO support for arbitrary arrays is pending).
+     * `restock` is the default for every line; a line may carry its own `restock` boolean.
      *
-     * @param list<array{order_line_uuid:string,quantity:int,amount:int}>|null $lines
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int,restock?:bool}>|null $lines
      */
     public function __construct(
         #[Rule('integer')]

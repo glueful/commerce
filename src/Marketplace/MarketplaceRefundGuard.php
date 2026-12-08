@@ -150,6 +150,10 @@ final class MarketplaceRefundGuard
         }
 
         $completed = $this->completedAmountByLine($c, $tenant, $orderUuid);
+        // Returned units so far (non-failed refunds, pending included): an auto-expanded line
+        // returns only what is left, so the per-line quantity bound the caller-attributed path
+        // enforces in RefundService::validateLines() also holds here.
+        $returned = $this->refunds->returnedQuantityByLine($c, $tenant, $orderUuid);
 
         $lines = [];
         $attributedTotal = 0;
@@ -175,7 +179,7 @@ final class MarketplaceRefundGuard
 
             $lines[] = [
                 'order_line_uuid' => $lineUuid,
-                'quantity' => (int) $orderLine['quantity'],
+                'quantity' => max(0, (int) $orderLine['quantity'] - ($returned[$lineUuid] ?? 0)),
                 'amount' => $attribute,
             ];
 

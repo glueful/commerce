@@ -16,6 +16,7 @@ use Glueful\Extensions\Contracts\Tenancy\CurrentTenantResolver;
 use Glueful\Http\Response;
 use Glueful\Routing\Attributes\ApiOperation;
 use Glueful\Routing\Attributes\ApiResponse;
+use stdClass;
 use Symfony\Component\HttpFoundation\Request;
 
 /**
@@ -65,9 +66,11 @@ final class AdminVariantLookupController
         description: 'Exact, case-sensitive barcode match within the tenant (at most 50 items); when no '
             . 'barcode matches, exact, case-sensitive SKU match. '
             . 'Returns `matched_on` (`barcode`, `sku` or null) and `items`; a miss is 200 with no items. '
-            . 'Each item is `{variant_uuid, product_uuid, product_name, product_status, sku, barcode, price, '
-            . 'currency, status, quantity, admin_draft_eligible, admin_draft_ineligible_reason}`; `quantity` is '
-            . 'null for untracked stock. Variants of deleted products are not matched. Archived products and '
+            . 'Each item is `{variant_uuid, product_uuid, product_name, product_status, sku, barcode, '
+            . 'option_values, price, currency, status, quantity, admin_draft_eligible, '
+            . 'admin_draft_ineligible_reason}`; `option_values` is the variant\'s option map (e.g. '
+            . '`{"Size":"M","Colour":"Blue"}`), `{}` when it has none; `quantity` is null for untracked '
+            . 'stock. Variants of deleted products are not matched. Archived products and '
             . 'inactive variants are included but ineligible (`unavailable`). Items never include cost.',
         tags: ['Commerce Admin']
     )]
@@ -160,6 +163,7 @@ final class AdminVariantLookupController
             'product_status' => $productStatus,
             'sku' => (string) $variant['sku'],
             'barcode' => isset($variant['barcode']) ? (string) $variant['barcode'] : null,
+            'option_values' => $this->optionValues($variant['option_values'] ?? null),
             'price' => (int) $variant['price'],
             'currency' => (string) $variant['currency'],
             'status' => $variantStatus,
@@ -168,5 +172,20 @@ final class AdminVariantLookupController
             'admin_draft_eligible' => $reason === null,
             'admin_draft_ineligible_reason' => $reason,
         ];
+    }
+
+    /**
+     * The variant's option map, already JSON-decoded by {@see VariantRepository}. An empty map is
+     * a `stdClass` so it serialises as `{}`, never `[]`: the field is always a JSON object.
+     *
+     * @return array<string,mixed>|stdClass
+     */
+    private function optionValues(mixed $raw): array|stdClass
+    {
+        if (is_string($raw) && $raw !== '') {
+            $raw = json_decode($raw, true);
+        }
+
+        return is_array($raw) && $raw !== [] ? $raw : new stdClass();
     }
 }

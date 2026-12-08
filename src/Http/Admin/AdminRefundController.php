@@ -44,7 +44,18 @@ final class AdminRefundController
             : new SentinelTenantResolver();
     }
 
-    #[ApiOperation(summary: 'Issue an order refund', tags: ['Commerce Admin'])]
+    #[ApiOperation(
+        summary: 'Issue an order refund',
+        description: 'Requires an Idempotency-Key header. Omitting `amount` refunds the remaining balance. '
+            . 'Each line returns `quantity` units (0 for a money-only line) and must stay within the order '
+            . "line's quantity less the units on that line's earlier non-failed refunds. When lines are "
+            . 'sent, the amount not assigned to them must not exceed the order\'s shipping less what earlier '
+            . 'refunds left unassigned; a refund with no lines, or on a marketplace-partitioned order (whose '
+            . 'unassigned part is marketplace-funded), is not bound by this. Top-level `restock` is the '
+            . 'default for every line; a line may set its own `restock` (boolean). A restocking line needs '
+            . 'quantity greater than zero, and `restock: true` with no lines is refused.',
+        tags: ['Commerce Admin']
+    )]
     #[ApiResponse(200, description: 'Refund recorded')]
     #[ApiResponse(404, description: 'Order not found')]
     #[ApiResponse(409, description: 'Idempotency conflict or concurrent refund')]
@@ -143,7 +154,11 @@ final class AdminRefundController
      * RefundService. Nested-DTO support for arbitrary request arrays is pending;
      * validating here is a deliberate, temporary substitute.
      *
-     * @return list<array{order_line_uuid:string,quantity:int,amount:int}>
+     * `restock` is optional per line and only copied through when the line sets it (a null
+     * counts as unset): a request without per-line `restock` keeps its pre-existing
+     * idempotency fingerprint.
+     *
+     * @return list<array{order_line_uuid:string,quantity:int,amount:int,restock?:bool}>
      */
     private function validateLines(?array $lines): array
     {
@@ -165,11 +180,19 @@ final class AdminRefundController
                 );
             }
 
-            $result[] = [
+            $parsed = [
                 'order_line_uuid' => $line['order_line_uuid'],
                 'quantity' => $line['quantity'],
                 'amount' => $line['amount'],
             ];
+            if (isset($line['restock'])) {
+                if (!is_bool($line['restock'])) {
+                    throw new RefundValidationException("lines.{$index}.restock: must be a boolean.");
+                }
+                $parsed['restock'] = $line['restock'];
+            }
+
+            $result[] = $parsed;
         }
 
         return $result;

@@ -197,6 +197,50 @@ final class RefundEndpointTest extends CommerceTestCase
         self::assertSame(0, $this->connection->table('commerce_refunds')->count());
     }
 
+    public function testNonBooleanLineRestockReturns422KeyedLines(): void
+    {
+        ['order' => $order] = $this->placeAndPayOrder('SKU-REF-RSTBOOL', 5, 1, 1000);
+        $line = $this->connection->table('commerce_order_lines')->where('order_uuid', '=', $order['uuid'])->first();
+        self::assertNotNull($line);
+
+        $request = Request::create('/commerce/admin/orders/' . $order['uuid'] . '/refunds', 'POST');
+        $request->headers->set('Idempotency-Key', 'idem-restock-bool-1');
+        $response = $this->refundController()->store(
+            new CreateRefundData(amount: 500, lines: [
+                ['order_line_uuid' => $line['uuid'], 'quantity' => 1, 'amount' => 500, 'restock' => 'yes'],
+            ]),
+            $request,
+            (string) $order['uuid']
+        );
+
+        self::assertSame(422, $response->getStatusCode());
+        self::assertArrayHasKey('lines', $this->json($response)['error']['details']);
+        self::assertSame(0, $this->connection->table('commerce_refunds')->count());
+    }
+
+    public function testPerLineRestockIsAcceptedAndReturnedPerLine(): void
+    {
+        ['order' => $order] = $this->placeAndPayOrder('SKU-REF-RSTLINE', 5, 2, 1000);
+        $line = $this->connection->table('commerce_order_lines')->where('order_uuid', '=', $order['uuid'])->first();
+        self::assertNotNull($line);
+
+        $request = Request::create('/commerce/admin/orders/' . $order['uuid'] . '/refunds', 'POST');
+        $request->headers->set('Idempotency-Key', 'idem-restock-line-1');
+        $response = $this->refundController()->store(
+            new CreateRefundData(amount: 1000, lines: [
+                ['order_line_uuid' => $line['uuid'], 'quantity' => 1, 'amount' => 1000, 'restock' => true],
+            ]),
+            $request,
+            (string) $order['uuid']
+        );
+
+        self::assertSame(200, $response->getStatusCode());
+        $data = $this->json($response)['data'];
+        self::assertTrue((bool) $data['restocked']);
+        self::assertCount(1, $data['lines']);
+        self::assertTrue($data['lines'][0]['restock']);
+    }
+
     public function testIndexListsRefundsForOrder(): void
     {
         ['order' => $order] = $this->placeAndPayOrder('SKU-REF-INDEX', 5, 1, 1000);

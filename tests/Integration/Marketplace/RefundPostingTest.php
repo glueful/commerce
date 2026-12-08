@@ -188,6 +188,11 @@ final class RefundPostingTest extends CommerceTestCase
         $refund2Lines = $this->refundLinesFor((string) $refund2['uuid']);
         self::assertCount(1, $refund2Lines);
         self::assertSame(
+            0,
+            (int) $refund2Lines[0]['quantity'],
+            "refund 1 already returned the line's only unit, so the auto-expansion returns none"
+        );
+        self::assertSame(
             600,
             (int) $refund2Lines[0]['amount'],
             "auto-expand must cap refund 2's line attribution at its own refund amount (600), never the "
@@ -417,8 +422,9 @@ final class RefundPostingTest extends CommerceTestCase
         $r1 = $refunds->issue($this->context, $orderUuid, new RefundInput(500, 'r1', [
             ['order_line_uuid' => (string) $lineA['uuid'], 'quantity' => 1, 'amount' => 500],
         ], false), 'idem-cumulative-1');
+        // Line A has one unit and r1 already returned it, so r2 is money-only (quantity 0).
         $r2 = $refunds->issue($this->context, $orderUuid, new RefundInput(500, 'r2', [
-            ['order_line_uuid' => (string) $lineA['uuid'], 'quantity' => 1, 'amount' => 500],
+            ['order_line_uuid' => (string) $lineA['uuid'], 'quantity' => 0, 'amount' => 500],
         ], false), 'idem-cumulative-2');
         // One full refund against line B, in a single shot.
         $r3 = $refunds->issue($this->context, $orderUuid, new RefundInput(2000, 'r3', [
