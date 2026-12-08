@@ -14,7 +14,7 @@ use Glueful\Extensions\Commerce\Tests\Support\ServerLane;
  * `net_amount` (price less discounts, excluding tax); `net_refunded_minor` scales each refund
  * line by its order line's `net_amount / charged_amount`, rounded half up and capped at the
  * line's net; `gross_margin_minor = net_sales - net_refunded - cost`. A line with no recorded
- * split falls back to its line total and the refund amount as entered.
+ * split falls back to its line total and the refund amount as entered, and withholds the margin.
  *
  * Runs on SQLite by default; with `COMMERCE_TEST_DB_DRIVER=pgsql` or `mysql` against that engine,
  * which is what proves the integer-only rounding is portable.
@@ -128,11 +128,15 @@ final class ProductSalesNetReportTest extends CommerceTestCase
         $this->seedRefund('nrr00000007', 'nro00000007', 500, '2026-06-10 09:00:00');
         $this->seedRefundLine('nrr00000007', 'nrl00000007', 0, 500);
 
+        // The gross fallback is flagged, and the margin is withheld rather than
+        // computed from it.
         $this->assertItem($this->onlyItem('2026-06-01', '2026-06-30'), [
             'net_sales_minor' => 2000,
             'net_refunded_minor' => 500,
             'cost_minor' => 600,
-            'gross_margin_minor' => 900,
+            'sold_quantity_without_net' => 2,
+            'refund_lines_without_net' => 1,
+            'gross_margin_minor' => null,
         ]);
     }
 

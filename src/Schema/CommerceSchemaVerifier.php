@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Schema;
 use Glueful\Database\Connection;
 use Glueful\Extensions\Commerce\Database\Migrations\AddManualDraftDiscounts;
 use Glueful\Extensions\Commerce\Database\Migrations\AddOrderLineNetAmounts;
+use Glueful\Extensions\Commerce\Database\Migrations\AddRefundLineRestock;
 use Glueful\Extensions\Schema\StructuralVerifierInterface;
 
 /**
@@ -16,7 +17,7 @@ use Glueful\Extensions\Schema\StructuralVerifierInterface;
  * cannot certify it); 022 proves the walk-in order columns AND the draft-attempt ledger table; 024 proves the
  * stock-location tables and the three location-stamp columns; 025 proves its five cost/barcode/note
  * columns; 026 proves commerce_orders.prices_include_tax; 027 proves the ten manual-discount columns;
- * 028 proves the two order-line net-amount columns;
+ * 028 proves the two order-line net-amount columns; 029 proves commerce_refund_lines.restock;
  * 004_PrecreateDiscountRedemptionsOnMysql
  * proves the redemptions table on MySQL and has nothing to prove elsewhere (it does nothing there).
  * Unknown basenames are never adoptable.
@@ -88,6 +89,7 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         $names[] = '026_AddOrderPricesIncludeTax.php';
         $names[] = '027_AddManualDraftDiscounts.php';
         $names[] = '028_AddOrderLineNetAmounts.php';
+        $names[] = '029_AddRefundLineRestock.php';
         sort($names);
         return $names;
     }
@@ -115,6 +117,7 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
             ),
             '027_AddManualDraftDiscounts.php' => $this->manualDiscountShapePresent($db),
             '028_AddOrderLineNetAmounts.php' => $this->lineNetAmountsPresent($db),
+            '029_AddRefundLineRestock.php' => $this->refundLineRestockPresent($db),
             default => false,
         };
     }
@@ -195,6 +198,18 @@ final class CommerceSchemaVerifier implements StructuralVerifierInterface
         $schema = $db->getSchemaBuilder();
         foreach (AddOrderLineNetAmounts::columns() as $column) {
             if (!$schema->hasColumn('commerce_order_lines', $column)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function refundLineRestockPresent(Connection $db): bool
+    {
+        $schema = $db->getSchemaBuilder();
+        foreach (AddRefundLineRestock::columns() as $column) {
+            if (!$schema->hasColumn('commerce_refund_lines', $column)) {
                 return false;
             }
         }

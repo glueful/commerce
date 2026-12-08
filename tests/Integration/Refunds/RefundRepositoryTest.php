@@ -34,6 +34,7 @@ final class RefundRepositoryTest extends CommerceTestCase
         self::assertCount(1, $lines);
         self::assertSame('line0000001', $lines[0]['order_line_uuid']);
         self::assertSame(2, (int) $lines[0]['quantity']);
+        self::assertFalse($lines[0]['restock'], 'a line without a restock key is stored as not restocked');
 
         $forOrder = $repository->listForOrder($this->context, '', 'order00001');
         self::assertCount(1, $forOrder);
@@ -85,7 +86,7 @@ final class RefundRepositoryTest extends CommerceTestCase
                 'idem-key-3',
                 ['restocked' => true, 'status' => 'completed']
             ),
-            [['order_line_uuid' => 'line0000002', 'quantity' => 2, 'amount' => 200]]
+            [['order_line_uuid' => 'line0000002', 'quantity' => 2, 'amount' => 200, 'restock' => true]]
         );
         $repository->insert(
             $this->context,
@@ -95,7 +96,10 @@ final class RefundRepositoryTest extends CommerceTestCase
                 'idem-key-4',
                 ['restocked' => true, 'status' => 'pending']
             ),
-            [['order_line_uuid' => 'line0000002', 'quantity' => 3, 'amount' => 300]]
+            [
+                ['order_line_uuid' => 'line0000002', 'quantity' => 3, 'amount' => 300, 'restock' => true],
+                ['order_line_uuid' => 'line0000003', 'quantity' => 4, 'amount' => 400, 'restock' => false],
+            ]
         );
         $repository->insert(
             $this->context,
@@ -105,12 +109,41 @@ final class RefundRepositoryTest extends CommerceTestCase
                 'idem-key-5',
                 ['restocked' => true, 'status' => 'failed']
             ),
-            [['order_line_uuid' => 'line0000002', 'quantity' => 10, 'amount' => 999]]
+            [['order_line_uuid' => 'line0000002', 'quantity' => 10, 'amount' => 999, 'restock' => true]]
         );
 
+        // Per-line restock: line0000003 sits on a restocked refund but does not restock itself.
         $sums = $repository->restockReservedByLine($this->context, '', 'order00003');
-
         self::assertSame(['line0000002' => 5], $sums);
+
+        // Returned units count every non-failed line, restocked or not.
+        self::assertSame(
+            ['line0000002' => 5, 'line0000003' => 4],
+            $repository->returnedQuantityByLine($this->context, '', 'order00003')
+        );
+    }
+
+    public function testUnassignedAmountSumCountsLineLessRefundsWholeAndSkipsFailed(): void
+    {
+        $repository = new RefundRepository();
+        $repository->insert(
+            $this->context,
+            $this->refundRow('refund000010', 'order00010', 'idem-key-10', ['status' => 'completed', 'amount' => 800]),
+            []
+        );
+        $repository->insert(
+            $this->context,
+            $this->refundRow('refund000011', 'order00010', 'idem-key-11', ['status' => 'pending', 'amount' => 1300]),
+            [['order_line_uuid' => 'line0000010', 'quantity' => 1, 'amount' => 1000]]
+        );
+        $repository->insert(
+            $this->context,
+            $this->refundRow('refund000012', 'order00010', 'idem-key-12', ['status' => 'failed', 'amount' => 999]),
+            []
+        );
+
+        self::assertSame(1100, $repository->unassignedAmountSum($this->context, '', 'order00010'));
+        self::assertSame(0, $repository->unassignedAmountSum($this->context, '', 'no-such-order'));
     }
 
     public function testAmountSumsSeparatePendingFromReserved(): void

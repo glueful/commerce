@@ -72,7 +72,7 @@ final class RefundRepository
         }
 
         foreach ($refunds as &$refund) {
-            $refund['lines'] = $linesByRefund[(string) $refund['uuid']] ?? [];
+            $refund['lines'] = self::castLines($linesByRefund[(string) $refund['uuid']] ?? []);
         }
         unset($refund);
 
@@ -163,7 +163,11 @@ final class RefundRepository
         return $date;
     }
 
-    /** @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines */
+    /**
+     * A line without a `restock` key is stored as not restocked.
+     *
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int,restock?:bool}> $lines
+     */
     public function insert(ApplicationContext $context, array $refund, array $lines): void
     {
         db($context)->table('commerce_refunds')->insert($refund);
@@ -174,6 +178,7 @@ final class RefundRepository
                 'order_line_uuid' => (string) $line['order_line_uuid'],
                 'quantity' => (int) $line['quantity'],
                 'amount' => (int) $line['amount'],
+                'restock' => (bool) ($line['restock'] ?? false),
             ]);
         }
     }
@@ -222,25 +227,74 @@ final class RefundRepository
     }
 
     /**
-     * Cumulative restock qty reserved per order line across non-failed restock refunds.
+     * Cumulative restock qty reserved per order line across the restocking lines
+     * (`commerce_refund_lines.restock`) of non-failed refunds.
      *
      * @return array<string,int> keyed by order_line_uuid
      */
     public function restockReservedByLine(ApplicationContext $context, string $tenant, string $orderUuid): array
     {
-        $rows = db($context)->table('commerce_refund_lines')
+        return $this->quantityByLine($context, $tenant, $orderUuid, true);
+    }
+
+    /**
+     * Cumulative quantity returned per order line across every line of the order's non-failed
+     * refunds (pending included, restocked or not). Restocked units are a subset of returned
+     * units, so this one sum bounds both. A negative quantity written before the bound existed
+     * counts as zero.
+     *
+     * @return array<string,int> keyed by order_line_uuid
+     */
+    public function returnedQuantityByLine(ApplicationContext $context, string $tenant, string $orderUuid): array
+    {
+        return $this->quantityByLine($context, $tenant, $orderUuid, false);
+    }
+
+    /**
+     * What the order's non-failed refunds (pending included) left NOT assigned to lines:
+     * Σ refund.amount − Σ their line amounts. A refund with no lines counts whole.
+     */
+    public function unassignedAmountSum(ApplicationContext $context, string $tenant, string $orderUuid): int
+    {
+        $refunds = db($context)->table('commerce_refunds')
+            ->selectRaw('SUM(amount) as total')
+            ->where('tenant_uuid', '=', $tenant)
+            ->where('order_uuid', '=', $orderUuid)
+            ->where('status', '!=', 'failed')
+            ->first();
+
+        $lines = db($context)->table('commerce_refund_lines')
+            ->join('commerce_refunds', 'commerce_refund_lines.refund_uuid', '=', 'commerce_refunds.uuid')
+            ->selectRaw('SUM(commerce_refund_lines.amount) as total')
+            ->where('commerce_refunds.tenant_uuid', '=', $tenant)
+            ->where('commerce_refunds.order_uuid', '=', $orderUuid)
+            ->where('commerce_refunds.status', '!=', 'failed')
+            ->first();
+
+        return (int) ($refunds['total'] ?? 0) - (int) ($lines['total'] ?? 0);
+    }
+
+    /** @return array<string,int> keyed by order_line_uuid */
+    private function quantityByLine(
+        ApplicationContext $context,
+        string $tenant,
+        string $orderUuid,
+        bool $restockOnly
+    ): array {
+        $query = db($context)->table('commerce_refund_lines')
             ->join('commerce_refunds', 'commerce_refund_lines.refund_uuid', '=', 'commerce_refunds.uuid')
             ->select(['commerce_refund_lines.order_line_uuid', 'commerce_refund_lines.quantity'])
             ->where('commerce_refunds.tenant_uuid', '=', $tenant)
             ->where('commerce_refunds.order_uuid', '=', $orderUuid)
-            ->where('commerce_refunds.restocked', '=', true)
-            ->where('commerce_refunds.status', '!=', 'failed')
-            ->get();
+            ->where('commerce_refunds.status', '!=', 'failed');
+        if ($restockOnly) {
+            $query->where('commerce_refund_lines.restock', '=', true);
+        }
 
         $sums = [];
-        foreach ($rows as $row) {
-            $sums[(string) $row['order_line_uuid']] =
-                ($sums[(string) $row['order_line_uuid']] ?? 0) + (int) $row['quantity'];
+        foreach ($query->get() as $row) {
+            $key = (string) $row['order_line_uuid'];
+            $sums[$key] = ($sums[$key] ?? 0) + max(0, (int) $row['quantity']);
         }
 
         return $sums;
@@ -281,6 +335,24 @@ final class RefundRepository
             $query->lockForUpdate();
         }
 
-        return $query->get();
+        return self::castLines($query->get());
+    }
+
+    /**
+     * `restock` read back as a bool on every driver (SQLite returns 0/1).
+     *
+     * @param list<array<string,mixed>> $lines
+     * @return list<array<string,mixed>>
+     */
+    private static function castLines(array $lines): array
+    {
+        foreach ($lines as &$line) {
+            if (array_key_exists('restock', $line)) {
+                $line['restock'] = (bool) $line['restock'];
+            }
+        }
+        unset($line);
+
+        return $lines;
     }
 }

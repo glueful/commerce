@@ -50,6 +50,53 @@ final class RefundFingerprintTest extends TestCase
         );
     }
 
+    /**
+     * A request without per-line `restock` must hash exactly as it did before per-line restock
+     * existed, so idempotency keys stored before the upgrade still replay. The expected value
+     * is the pre-1.21 algorithm, spelled out.
+     */
+    public function testLegacyShapedRequestKeepsThePreUpgradeFingerprint(): void
+    {
+        $lines = [
+            ['order_line_uuid' => 'line0000002', 'quantity' => 1, 'amount' => 300],
+            ['order_line_uuid' => 'line0000001', 'quantity' => 0, 'amount' => 200],
+        ];
+        $legacy = hash('sha256', json_encode([
+            'order' => 'order00001',
+            'amount' => 500,
+            'reason' => 'damaged',
+            'restock' => true,
+            'lines' => [$lines[1], $lines[0]],
+        ], JSON_THROW_ON_ERROR));
+
+        $current = RefundService::fingerprint('order00001', new RefundInput(500, 'damaged', $lines, true));
+        self::assertSame($legacy, $current);
+
+        // A null per-line restock counts as unset.
+        $nulls = array_map(static fn (array $line): array => $line + ['restock' => null], $lines);
+        $withNulls = RefundService::fingerprint('order00001', new RefundInput(500, 'damaged', $nulls, true));
+        self::assertSame($legacy, $withNulls);
+    }
+
+    public function testPerLineRestockIsPartOfTheFingerprintWhenSet(): void
+    {
+        $plain = new RefundInput(500, 'damaged', [
+            ['order_line_uuid' => 'line0000001', 'quantity' => 1, 'amount' => 500],
+        ], false);
+        $restocking = new RefundInput(500, 'damaged', [
+            ['order_line_uuid' => 'line0000001', 'quantity' => 1, 'amount' => 500, 'restock' => true],
+        ], false);
+        $notRestocking = new RefundInput(500, 'damaged', [
+            ['order_line_uuid' => 'line0000001', 'quantity' => 1, 'amount' => 500, 'restock' => false],
+        ], false);
+
+        $hashes = array_map(
+            static fn (RefundInput $input): string => RefundService::fingerprint('order00001', $input),
+            [$plain, $restocking, $notRestocking]
+        );
+        self::assertCount(3, array_unique($hashes));
+    }
+
     public function testDifferentOrderProducesDifferentHash(): void
     {
         $input = new RefundInput(null, null, [], false);

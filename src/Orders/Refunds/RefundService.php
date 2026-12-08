@@ -65,10 +65,21 @@ final class RefundService
     /**
      * Canonical request fingerprint: sha256 of the order, amount, reason, restock flag,
      * and lines (sorted by order_line_uuid so attribution order never affects the hash).
+     *
+     * A line's own `restock` is hashed only when the line sets it: a request without any
+     * per-line `restock` hashes byte-identically to the pre-per-line-restock fingerprint, so
+     * an idempotency key stored before the upgrade still replays. A null `restock` counts as
+     * unset.
      */
     public static function fingerprint(string $orderUuid, RefundInput $input): string
     {
-        $lines = $input->lines;
+        $lines = array_map(static function (array $line): array {
+            if (array_key_exists('restock', $line) && $line['restock'] === null) {
+                unset($line['restock']);
+            }
+
+            return $line;
+        }, $input->lines);
         usort(
             $lines,
             static fn (array $a, array $b): int => ((string) $a['order_line_uuid']) <=> ((string) $b['order_line_uuid'])
@@ -148,6 +159,7 @@ final class RefundService
                 (string) $order['currency'],
                 $amount,
                 $input,
+                self::restocksAny($lines),
                 $idempotencyKey,
                 $fingerprint,
                 'manual',
@@ -165,7 +177,7 @@ final class RefundService
             // is the real serialization primitive).
             $this->assertCapacity($c, $tenant, $order);
 
-            $this->applyCompletion($c, $tenant, $order, $refund, $lines, $input->restock);
+            $this->applyCompletion($c, $tenant, $order, $refund, $lines);
 
             $refund['lines'] = $lines;
 
@@ -220,6 +232,7 @@ final class RefundService
                 (string) $order['currency'],
                 $amount,
                 $input,
+                self::restocksAny($lines),
                 $idempotencyKey,
                 $fingerprint,
                 'gateway',
@@ -377,13 +390,13 @@ final class RefundService
                 ?? throw new NotFoundException('Resource not found.');
 
             if ($to === RefundResult::COMPLETED) {
+                // Restocks exactly the lines whose persisted `restock` is set.
                 $this->applyCompletion(
                     $c,
                     $tenant,
                     $order,
                     $refund,
-                    $this->refunds->linesFor($c, $tenant, $refundUuid),
-                    (bool) $refund['restocked']
+                    $this->refunds->linesFor($c, $tenant, $refundUuid)
                 );
             } else {
                 $this->orders->recordEvent(
@@ -444,7 +457,7 @@ final class RefundService
      * and logged it. A violation with no same-key row behind it is rethrown.
      *
      * @param array<string,mixed> $row
-     * @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int,restock?:bool}> $lines
      * @return array<string,mixed>|null null once inserted
      */
     private function insertOrFindWinner(
@@ -464,7 +477,14 @@ final class RefundService
     }
 
     /**
-     * @return array{0: array<string,mixed>, 1: int, 2: list<array{order_line_uuid:string,quantity:int,amount:int}>}
+     * Runs after the order claim, so every bound read here (balance, returned quantities,
+     * shipping remainder) is serialized with every other refund on the order.
+     *
+     * @return array{
+     *     0: array<string,mixed>,
+     *     1: int,
+     *     2: list<array{order_line_uuid:string,quantity:int,amount:int,restock:bool}>
+     * }
      */
     private function validate(ApplicationContext $c, string $tenant, string $orderUuid, RefundInput $input): array
     {
@@ -498,15 +518,79 @@ final class RefundService
         // OWN marketplace_partitioned snapshot, never current activeFor(), so a
         // non-partitioned refund (or one with no guard wired) never reaches the guard at
         // all — zero marketplace queries, byte-identical behavior.
+        //
+        // The guard either passes the caller's lines through unchanged or, for a
+        // full-remaining refund the caller did not attribute, replaces them with an
+        // auto-expansion. Auto-expanded lines carry no per-line restock, so they take the
+        // top-level flag (as before) — and only where they return a unit.
         $partitioned = (bool) ($order['marketplace_partitioned'] ?? false);
-        if ($partitioned && $this->marketplaceGuard !== null) {
-            $lines = $this->marketplaceGuard->validateAndNormalize($c, $tenant, $order, $amount, $lines);
+        $guarded = $partitioned && $this->marketplaceGuard !== null;
+        if ($guarded) {
+            $normalized = $this->marketplaceGuard->validateAndNormalize($c, $tenant, $order, $amount, $lines);
+            if ($normalized !== $lines) {
+                $lines = array_map(static fn (array $line): array => [
+                    'order_line_uuid' => (string) $line['order_line_uuid'],
+                    'quantity' => (int) $line['quantity'],
+                    'amount' => (int) $line['amount'],
+                    'restock' => $input->restock && (int) $line['quantity'] > 0,
+                ], $normalized);
+            }
+        }
+
+        // A request with no lines stays an unattributed refund and is not bound by shipping.
+        // A guarded marketplace_partitioned order is not bound either: there the guard owns
+        // attribution, and the part a caller leaves unassigned is, by design, the
+        // marketplace-funded remainder LedgerPostingService::postRefund() posts — not only
+        // shipping (and an auto-expansion is the guard's own attribution, not the caller's).
+        if ($input->lines !== [] && !$guarded) {
+            $this->assertShippingRemainder($c, $tenant, $order, $amount, $lines);
         }
 
         return [$order, $amount, $lines];
     }
 
-    /** @return list<array{order_line_uuid:string,quantity:int,amount:int}> */
+    /**
+     * The part of a line-attributed refund not assigned to lines can only be shipping: it
+     * must not exceed the order's shipping less what earlier non-failed refunds (pending
+     * included) left unassigned. An earlier refund with no lines counts whole, which is how
+     * an older refund that went past shipping leaves 0, never a negative remainder. A fully
+     * line-assigned refund is never refused here.
+     *
+     * @param array<string,mixed> $order
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int,restock:bool}> $lines
+     */
+    private function assertShippingRemainder(
+        ApplicationContext $c,
+        string $tenant,
+        array $order,
+        int $amount,
+        array $lines
+    ): void {
+        $unassigned = $amount - array_sum(array_column($lines, 'amount'));
+        if ($unassigned <= 0) {
+            return;
+        }
+
+        $remainingShipping = max(
+            0,
+            (int) ($order['shipping_total'] ?? 0)
+                - $this->refunds->unassignedAmountSum($c, $tenant, (string) $order['uuid'])
+        );
+        if ($unassigned > $remainingShipping) {
+            throw new RefundValidationException(
+                'lines: the amount not assigned to lines exceeds the remaining refundable shipping.'
+            );
+        }
+    }
+
+    /**
+     * Every line returns `0 ≤ quantity ≤ order line quantity − Σ quantity on that line's
+     * earlier non-failed refunds` (restocked or not; restocked units are a subset of returned
+     * units, so this one bound covers restock too). A line's own `restock` wins; a line that
+     * does not set one inherits the top-level flag. A restocking line needs quantity > 0.
+     *
+     * @return list<array{order_line_uuid:string,quantity:int,amount:int,restock:bool}>
+     */
     private function validateLines(
         ApplicationContext $c,
         string $tenant,
@@ -522,9 +606,7 @@ final class RefundService
             return [];
         }
 
-        $reserved = $input->restock
-            ? $this->refunds->restockReservedByLine($c, $tenant, $orderUuid)
-            : [];
+        $returned = $this->refunds->returnedQuantityByLine($c, $tenant, $orderUuid);
 
         $lines = [];
         $sum = 0;
@@ -557,24 +639,29 @@ final class RefundService
             $sum += $lineAmount;
 
             $quantity = (int) $line['quantity'];
-            if ($input->restock) {
-                if ($quantity <= 0) {
-                    throw new RefundValidationException(
-                        "lines.{$index}.quantity: must be greater than zero to restock."
-                    );
-                }
-                $already = $reserved[$lineUuid] ?? 0;
-                if ($already + $quantity > (int) $orderLine['quantity']) {
-                    throw new RefundValidationException(
-                        "lines.{$index}.quantity: exceeds the remaining restockable quantity."
-                    );
-                }
+            if ($quantity < 0) {
+                throw new RefundValidationException("lines.{$index}.quantity: must not be negative.");
+            }
+
+            $restock = isset($line['restock']) ? (bool) $line['restock'] : $input->restock;
+            if ($restock && $quantity <= 0) {
+                throw new RefundValidationException(
+                    "lines.{$index}.quantity: must be greater than zero to restock."
+                );
+            }
+
+            $returnable = max(0, (int) $orderLine['quantity'] - ($returned[$lineUuid] ?? 0));
+            if ($quantity > $returnable) {
+                throw new RefundValidationException(
+                    "lines.{$index}.quantity: exceeds the remaining returnable quantity."
+                );
             }
 
             $lines[] = [
                 'order_line_uuid' => $lineUuid,
                 'quantity' => $quantity,
                 'amount' => $lineAmount,
+                'restock' => $restock,
             ];
         }
 
@@ -602,6 +689,7 @@ final class RefundService
         string $currency,
         int $amount,
         RefundInput $input,
+        bool $restocked,
         string $idempotencyKey,
         string $fingerprint,
         string $method,
@@ -619,28 +707,41 @@ final class RefundService
             'method' => $method,
             'status' => $status,
             'reason' => $input->reason,
-            'restocked' => $input->restock,
+            // "This refund restocked at least one line"; per-line truth is commerce_refund_lines.restock.
+            'restocked' => $restocked,
             'initiated_by' => $initiatedBy,
             'completed_at' => $status === 'completed' ? db($c)->getDriver()->formatDateTime() : null,
         ];
     }
 
+    /** @param list<array<string,mixed>> $lines */
+    private static function restocksAny(array $lines): bool
+    {
+        foreach ($lines as $line) {
+            if ((bool) ($line['restock'] ?? false)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
-     * Bumps totals, transitions the order when fully refunded, restocks, records the
-     * internal audit event, and registers the after-commit `RefundCompleted` dispatch.
-     * Shared by the manual path here and the gateway saga's `finalize()`.
+     * Bumps totals, transitions the order when fully refunded, restocks the lines whose
+     * `restock` is set, records the internal audit event, and registers the after-commit
+     * `RefundCompleted` dispatch. Shared by the manual path here and the gateway saga's
+     * `finalize()` (which passes the persisted lines).
      *
      * @param array<string,mixed> $order
      * @param array<string,mixed> $refund
-     * @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines
+     * @param list<array<string,mixed>> $lines
      */
     private function applyCompletion(
         ApplicationContext $c,
         string $tenant,
         array $order,
         array $refund,
-        array $lines,
-        bool $restock
+        array $lines
     ): void {
         $orderUuid = (string) $order['uuid'];
         $amount = (int) $refund['amount'];
@@ -693,9 +794,7 @@ SQL,
             $this->orders->transition($c, $tenant, $orderUuid, 'refunded');
         }
 
-        if ($restock) {
-            $this->restockLines($c, $tenant, $orderUuid, $refund, $lines);
-        }
+        $this->restockLines($c, $tenant, $orderUuid, $refund, $lines);
 
         $actorUuid = $refund['initiated_by'] === null ? null : (string) $refund['initiated_by'];
         $this->orders->recordEvent(
@@ -736,7 +835,7 @@ SQL,
      *
      * @param array<string,mixed> $order
      * @param array<string,mixed> $refund
-     * @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines
+     * @param list<array{order_line_uuid:string,quantity:int,amount:int,restock?:bool}> $lines
      */
     private function captureRefundCompleted(
         ApplicationContext $c,
@@ -805,8 +904,10 @@ SQL,
     }
 
     /**
+     * Restocks only the lines whose `restock` is set.
+     *
      * @param array<string,mixed> $refund
-     * @param list<array{order_line_uuid:string,quantity:int,amount:int}> $lines
+     * @param list<array<string,mixed>> $lines
      */
     private function restockLines(
         ApplicationContext $c,
@@ -816,6 +917,10 @@ SQL,
         array $lines
     ): void {
         foreach ($lines as $line) {
+            if (!(bool) ($line['restock'] ?? false)) {
+                continue;
+            }
+
             $orderLine = db($c)->table('commerce_order_lines')
                 ->where('order_uuid', '=', $orderUuid)
                 ->where('uuid', '=', $line['order_line_uuid'])

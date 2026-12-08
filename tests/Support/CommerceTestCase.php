@@ -53,6 +53,7 @@ abstract class CommerceTestCase extends TestCase
         \Glueful\Extensions\Commerce\Database\Migrations\AddOrderPricesIncludeTax::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddManualDraftDiscounts::class,
         \Glueful\Extensions\Commerce\Database\Migrations\AddOrderLineNetAmounts::class,
+        \Glueful\Extensions\Commerce\Database\Migrations\AddRefundLineRestock::class,
     ];
 
     protected function setUp(): void

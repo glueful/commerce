@@ -290,6 +290,10 @@ final class ProductSalesCostReportTest extends CommerceTestCase
 
     /**
      * `$unitCost` omitted = a historical line that never set the column.
+     *
+     * Every line records a net split equal to its line total (no discount, no
+     * tax) so the net figures equal the gross ones and only cost decides
+     * whether the margin is reported -- a line with no split withholds it.
      */
     private function seedOrderLine(
         string $uuid,
@@ -309,6 +313,8 @@ final class ProductSalesCostReportTest extends CommerceTestCase
             'unit_price' => intdiv($lineTotal, $quantity),
             'quantity' => $quantity,
             'line_total' => $lineTotal,
+            'net_amount' => $lineTotal,
+            'charged_amount' => $lineTotal,
         ];
         if (func_num_args() >= 6) {
             $row['unit_cost'] = $unitCost;

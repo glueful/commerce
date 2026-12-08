@@ -175,7 +175,13 @@ final class AdminReportController
             . 'window (null when no unit has a known cost); `sold_quantity_without_cost` and '
             . '`refunded_quantity_without_cost` count units whose cost is unknown (never treated as 0, never '
             . 'netted); `gross_margin_minor` is `net_sales_minor` - `net_refunded_minor` - `cost_minor`, or '
-            . 'null when either unknown count is above 0.',
+            . 'null when either unknown count is above 0. Three reliability counts flag figures the margin '
+            . 'cannot trust: `sold_quantity_without_net` (units sold in the window on order lines with no '
+            . 'recorded net split, whose net sales fell back to the line total), `refund_lines_without_net` '
+            . '(refund lines, of any quantity, completed in the window against such order lines, whose net '
+            . 'part fell back to the amount as entered) and `unattributed_refund_count` (refunds completed in '
+            . 'the window with no refund lines, on orders containing the variant, which no row can account '
+            . 'for). `gross_margin_minor` is also null whenever any of the three is above 0.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Product report retrieved')]

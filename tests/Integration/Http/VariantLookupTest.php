@@ -29,8 +29,8 @@ final class VariantLookupTest extends CommerceRouterTestCase
     private const URI = '/commerce/admin/variants/lookup';
 
     private const ITEM_KEYS = [
-        'variant_uuid', 'product_uuid', 'product_name', 'product_status', 'sku', 'barcode', 'price',
-        'currency', 'status', 'quantity', 'admin_draft_eligible', 'admin_draft_ineligible_reason',
+        'variant_uuid', 'product_uuid', 'product_name', 'product_status', 'sku', 'barcode', 'option_values',
+        'price', 'currency', 'status', 'quantity', 'admin_draft_eligible', 'admin_draft_ineligible_reason',
     ];
 
     public function testBarcodeHitReturnsTheVariantWithItsProductAndStock(): void
@@ -51,12 +51,33 @@ final class VariantLookupTest extends CommerceRouterTestCase
         self::assertSame('active', $item['product_status']);
         self::assertSame('SCANHIT', $item['sku']);
         self::assertSame('5012345678900', $item['barcode']);
+        self::assertSame([], $item['option_values']);
         self::assertSame(1000, $item['price']);
         self::assertSame('USD', $item['currency']);
         self::assertSame('active', $item['status']);
         self::assertSame(7, $item['quantity']);
         self::assertTrue($item['admin_draft_eligible']);
         self::assertNull($item['admin_draft_ineligible_reason']);
+    }
+
+    public function testItemsCarryTheVariantsOptionValuesAsAJsonObject(): void
+    {
+        $options = ['Size' => 'M', 'Colour' => 'Blue'];
+        $this->seedVariant('scan-options', 'OPTS-M-BLUE', '7700000000017', options: $options);
+        $this->seedVariant('scan-no-options', 'OPTS-NONE', '7700000000024');
+
+        $item = $this->json($this->lookup('7700000000017'))['data']['items'][0];
+        self::assertSame(['Size' => 'M', 'Colour' => 'Blue'], $item['option_values']);
+        self::assertStringContainsString(
+            '"option_values":{"Size":"M","Colour":"Blue"}',
+            (string) $this->lookup('OPTS-M-BLUE')->getContent(),
+            'the SKU fallback carries the same option map'
+        );
+
+        // An empty map is a JSON object, never `[]`: a client reads one shape for every item.
+        $raw = (string) $this->lookup('7700000000024')->getContent();
+        self::assertStringContainsString('"option_values":{}', $raw);
+        self::assertStringNotContainsString('"option_values":[]', $raw);
     }
 
     public function testScannedCodeIsTrimmedBeforeMatching(): void
@@ -265,6 +286,7 @@ final class VariantLookupTest extends CommerceRouterTestCase
         return $this->dispatch($this->freshRouter(), $request);
     }
 
+    /** @param array<string,string> $options */
     private function seedVariant(
         string $slug,
         string $sku,
@@ -274,6 +296,7 @@ final class VariantLookupTest extends CommerceRouterTestCase
         string $productStatus = 'active',
         string $variantStatus = 'active',
         ?string $seller = null,
+        array $options = [],
     ): string {
         $product = $this->buildCatalogService()->createProduct(
             $this->context,
@@ -284,7 +307,7 @@ final class VariantLookupTest extends CommerceRouterTestCase
                 'status' => $productStatus,
                 'variants' => [[
                     'sku' => $sku,
-                    'option_values' => [],
+                    'option_values' => $options,
                     'price' => 1000,
                     'currency' => 'USD',
                     'cost_price' => $cost,

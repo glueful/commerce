@@ -70,9 +70,25 @@ use Glueful\Extensions\Commerce\Orders\OrderScope;
  * `net_refunded_minor` each refund line's net part ({@see self::netRefundSql()}).
  * `gross_margin_minor = net_sales - net_refunded - cost_minor`, null whenever
  * either unknown-cost count is above 0. The two unknown counts are reported
- * separately, never netted. Integer arithmetic only (minor units; the one
- * division is exact) so the SQL stays portable across SQLite, MySQL and
- * PostgreSQL.
+ * separately, never netted.
+ *
+ * Reliability: three more counts say where the net figures above are not
+ * trustworthy, and any of them above 0 also withholds the margin.
+ * `sold_quantity_without_net` sums the units on in-window sold lines with no
+ * recorded net split (`net_amount` or `charged_amount` NULL -- lines written
+ * before migration 028), whose net sales fell back to the line total.
+ * `refund_lines_without_net` counts in-window completed refund LINES (any
+ * quantity, money-only quantity-0 lines included) against such order lines,
+ * whose net part fell back to the amount as entered -- the sale itself may sit
+ * outside the window. `unattributed_refund_count` counts the distinct
+ * in-window completed refunds with no refund lines at all on orders that
+ * contain the row's variant: their money is in no product row, so the row's
+ * margin cannot account for it. It is looked up for the page's variants after
+ * pagination ({@see self::unattributedRefundCounts()}) and never adds a row of
+ * its own -- a variant with no other activity in the window is not listed.
+ *
+ * Integer arithmetic only (minor units; the one division is exact) so the SQL
+ * stays portable across SQLite, MySQL and PostgreSQL.
  *
  * Sort: `revenue` orders by the OUTER `SUM(revenue_minor) DESC`; `quantity`
  * orders by the OUTER `SUM(quantity) DESC`; `net_sales` by the OUTER
@@ -83,6 +99,9 @@ use Glueful\Extensions\Commerce\Orders\OrderScope;
 final class ProductSalesReportRepository
 {
     private const REVENUE_STATUSES = "'paid','fulfilled','refunded'";
+
+    /** An order line (`ol`) written before migration 028 recorded no net split. */
+    private const NO_NET_SPLIT = '(ol.net_amount IS NULL OR ol.charged_amount IS NULL)';
 
     /** Sort key (public API) => outer SELECT-list alias. */
     private const SORT_COLUMNS = [
@@ -106,7 +125,10 @@ final class ProductSalesReportRepository
      *         cost_minor: int|null,
      *         gross_margin_minor: int|null,
      *         sold_quantity_without_cost: int,
-     *         refunded_quantity_without_cost: int
+     *         refunded_quantity_without_cost: int,
+     *         sold_quantity_without_net: int,
+     *         refund_lines_without_net: int,
+     *         unattributed_refund_count: int
      *     }>,
      *     total: int
      * }
@@ -153,7 +175,9 @@ final class ProductSalesReportRepository
                 . 'SUM(sold_cost_minor) AS sold_cost_minor, '
                 . 'SUM(sold_quantity_without_cost) AS sold_quantity_without_cost, '
                 . 'SUM(refunded_cost_minor) AS refunded_cost_minor, '
-                . 'SUM(refunded_quantity_without_cost) AS refunded_quantity_without_cost '
+                . 'SUM(refunded_quantity_without_cost) AS refunded_quantity_without_cost, '
+                . 'SUM(sold_quantity_without_net) AS sold_quantity_without_net, '
+                . 'SUM(refund_lines_without_net) AS refund_lines_without_net '
                 . 'FROM (' . $activitySql . ') activity '
                 . 'GROUP BY variant_uuid '
                 . "ORDER BY {$sortColumn} DESC, variant_uuid ASC "
@@ -161,8 +185,22 @@ final class ProductSalesReportRepository
             [...$bindings, $perPage, max(0, $page - 1) * $perPage]
         );
 
+        $unattributed = $this->unattributedRefundCounts(
+            $context,
+            $tenant,
+            $from,
+            $to,
+            array_map(static fn (array $row): string => (string) $row['variant_uuid'], $rows)
+        );
+
         return [
-            'items' => array_map(fn (array $row): array => $this->projectRow($row), $rows),
+            'items' => array_map(
+                fn (array $row): array => $this->projectRow(
+                    $row,
+                    $unattributed[(string) $row['variant_uuid']] ?? 0
+                ),
+                $rows
+            ),
             'total' => $total,
         ];
     }
@@ -190,7 +228,9 @@ final class ProductSalesReportRepository
             . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * ol.quantity ELSE 0 END) AS sold_cost_minor, '
             . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN ol.quantity ELSE 0 END) AS sold_quantity_without_cost, '
             . '0 AS refunded_cost_minor, '
-            . '0 AS refunded_quantity_without_cost '
+            . '0 AS refunded_quantity_without_cost, '
+            . 'SUM(CASE WHEN ' . self::NO_NET_SPLIT . ' THEN ol.quantity ELSE 0 END) AS sold_quantity_without_net, '
+            . '0 AS refund_lines_without_net '
             . 'FROM commerce_order_lines ol '
             . 'JOIN ' . $this->reportOrdersDerivedTableSql() . ' ro ON ol.order_uuid = ro.order_uuid '
             . 'WHERE ro.status IN (' . self::REVENUE_STATUSES . ') '
@@ -218,13 +258,57 @@ final class ProductSalesReportRepository
             . '0 AS sold_quantity_without_cost, '
             . 'SUM(CASE WHEN ol.unit_cost IS NOT NULL THEN ol.unit_cost * rl.quantity ELSE 0 END) '
             . 'AS refunded_cost_minor, '
-            . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN rl.quantity ELSE 0 END) AS refunded_quantity_without_cost '
+            . 'SUM(CASE WHEN ol.unit_cost IS NULL THEN rl.quantity ELSE 0 END) AS refunded_quantity_without_cost, '
+            . '0 AS sold_quantity_without_net, '
+            . 'SUM(CASE WHEN ' . self::NO_NET_SPLIT . ' THEN 1 ELSE 0 END) AS refund_lines_without_net '
             . 'FROM commerce_refund_lines rl '
             . 'JOIN commerce_refunds r ON rl.refund_uuid = r.uuid '
             . 'JOIN commerce_order_lines ol ON rl.order_line_uuid = ol.uuid AND ol.order_uuid = r.order_uuid '
             . "WHERE r.tenant_uuid = ? AND r.status = 'completed' "
             . 'AND r.completed_at >= ? AND r.completed_at < ? '
             . 'GROUP BY ol.variant_uuid';
+    }
+
+    /**
+     * Distinct completed refunds in the window that carry no refund lines at
+     * all, per variant, over the orders containing each given variant. Same
+     * refund gate as the refund branch (tenant, `completed`, `completed_at` in
+     * the window); a refund counts once per variant however many of the
+     * order's lines carry it.
+     *
+     * @param list<string> $variantUuids
+     * @return array<string,int> keyed by variant_uuid; variants with none are absent
+     */
+    private function unattributedRefundCounts(
+        ApplicationContext $context,
+        string $tenant,
+        string $from,
+        string $to,
+        array $variantUuids
+    ): array {
+        if ($variantUuids === []) {
+            return [];
+        }
+
+        $placeholders = implode(', ', array_fill(0, count($variantUuids), '?'));
+        $rows = db($context)->table('commerce_refunds')->executeRaw(
+            'SELECT ol.variant_uuid AS variant_uuid, COUNT(DISTINCT r.uuid) AS refund_count '
+                . 'FROM commerce_refunds r '
+                . 'JOIN commerce_order_lines ol ON ol.order_uuid = r.order_uuid '
+                . "WHERE r.tenant_uuid = ? AND r.status = 'completed' "
+                . 'AND r.completed_at >= ? AND r.completed_at < ? '
+                . "AND ol.variant_uuid IN ({$placeholders}) "
+                . 'AND NOT EXISTS (SELECT 1 FROM commerce_refund_lines rl WHERE rl.refund_uuid = r.uuid) '
+                . 'GROUP BY ol.variant_uuid',
+            [$tenant, $from, $to, ...$variantUuids]
+        );
+
+        $counts = [];
+        foreach ($rows as $row) {
+            $counts[(string) $row['variant_uuid']] = (int) $row['refund_count'];
+        }
+
+        return $counts;
     }
 
     /**
@@ -241,7 +325,7 @@ final class ProductSalesReportRepository
         $divisor = '(2 * ol.charged_amount)';
 
         return 'CASE '
-            . 'WHEN ol.net_amount IS NULL OR ol.charged_amount IS NULL THEN rl.amount '
+            . 'WHEN ' . self::NO_NET_SPLIT . ' THEN rl.amount '
             . 'WHEN rl.amount >= ol.charged_amount THEN ol.net_amount '
             . "ELSE ({$scaled} - {$scaled} % {$divisor}) / {$divisor} "
             . 'END';
@@ -290,10 +374,13 @@ final class ProductSalesReportRepository
      *     cost_minor: int|null,
      *     gross_margin_minor: int|null,
      *     sold_quantity_without_cost: int,
-     *     refunded_quantity_without_cost: int
+     *     refunded_quantity_without_cost: int,
+     *     sold_quantity_without_net: int,
+     *     refund_lines_without_net: int,
+     *     unattributed_refund_count: int
      * }
      */
-    private function projectRow(array $row): array
+    private function projectRow(array $row, int $unattributedRefunds): array
     {
         $quantity = (int) $row['quantity'];
         $revenue = (int) $row['revenue_minor'];
@@ -303,6 +390,8 @@ final class ProductSalesReportRepository
         $netRefunded = (int) $row['net_refunded_minor'];
         $soldWithoutCost = (int) $row['sold_quantity_without_cost'];
         $refundedWithoutCost = (int) $row['refunded_quantity_without_cost'];
+        $soldWithoutNet = (int) $row['sold_quantity_without_net'];
+        $refundLinesWithoutNet = (int) $row['refund_lines_without_net'];
 
         // Units whose cost is known, per branch. When neither branch has one,
         // the row's cost is unknown (null), not a zero cost.
@@ -312,8 +401,14 @@ final class ProductSalesReportRepository
             : null;
 
         // Any unknown unit, on either branch, withholds the margin. The two
-        // counts are never netted against each other.
-        $margin = $cost !== null && $soldWithoutCost === 0 && $refundedWithoutCost === 0
+        // counts are never netted against each other. So does any net figure
+        // that fell back to gross, or any refund the row cannot account for.
+        $reliable = $soldWithoutCost === 0
+            && $refundedWithoutCost === 0
+            && $soldWithoutNet === 0
+            && $refundLinesWithoutNet === 0
+            && $unattributedRefunds === 0;
+        $margin = $cost !== null && $reliable
             ? $netSales - $netRefunded - $cost
             : null;
 
@@ -331,6 +426,9 @@ final class ProductSalesReportRepository
             'gross_margin_minor' => $margin,
             'sold_quantity_without_cost' => $soldWithoutCost,
             'refunded_quantity_without_cost' => $refundedWithoutCost,
+            'sold_quantity_without_net' => $soldWithoutNet,
+            'refund_lines_without_net' => $refundLinesWithoutNet,
+            'unattributed_refund_count' => $unattributedRefunds,
         ];
     }
 }
