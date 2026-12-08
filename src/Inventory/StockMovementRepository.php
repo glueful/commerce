@@ -22,6 +22,12 @@ use Glueful\Bootstrap\ApplicationContext;
  * the effective write-off set from {@see StockReasons}, ANDed with the other filters.
  * The set is resolved only when that filter is asked for, so an invalid reason config
  * fails the write-off read (closed) and leaves the plain history readable.
+ *
+ * Each row also names what moved: `product_uuid`, `product_name` and `sku`, read from the
+ * variant and its product (a soft-deleted product still names its rows). All three are null
+ * when the variant row no longer exists.
+ *
+ * {@see writeOffSummary()} totals the write-off movements over the same filters.
  */
 final class StockMovementRepository
 {
@@ -83,10 +89,15 @@ final class StockMovementRepository
             ->offset(max(0, $page - 1) * $perPage)
             ->get();
 
+        $names = $this->namesFor($context, $tenant, array_column($items, 'variant_uuid'));
+
         return [
             'items' => array_map(static fn (array $row): array => [
                 'uuid' => (string) $row['uuid'],
                 'variant_uuid' => (string) $row['variant_uuid'],
+                'product_uuid' => $names[(string) $row['variant_uuid']]['product_uuid'] ?? null,
+                'product_name' => $names[(string) $row['variant_uuid']]['product_name'] ?? null,
+                'sku' => $names[(string) $row['variant_uuid']]['sku'] ?? null,
                 'location_uuid' => $row['location_uuid'] === null ? null : (string) $row['location_uuid'],
                 'delta' => (int) $row['delta'],
                 'reason' => (string) $row['reason'],
@@ -97,6 +108,138 @@ final class StockMovementRepository
             ], array_values($items)),
             'total' => (int) $count->count(),
         ];
+    }
+
+    /**
+     * Write-off totals over the effective write-off reasons, one entry per reason (in
+     * {@see StockReasons::writeOffReasons()} order, zeros included so the shape is stable)
+     * plus the grand total. `quantity` is units written off (a positive count);
+     * `cost_minor` values each movement at its `unit_cost` snapshot and
+     * `quantity_without_cost` counts the units whose snapshot is unknown, which
+     * `cost_minor` therefore leaves out. Both are cost-class keys
+     * ({@see \Glueful\Extensions\Commerce\Support\CostFields}).
+     *
+     * Filters are `variant_uuid`, `location_uuid` and the half-open `from`/`to` day bounds,
+     * as in {@see paginate()}. An invalid reason config throws, as the `write_off` filter does.
+     *
+     * @param array{variant_uuid?: ?string, location_uuid?: ?string, from?: ?string, to?: ?string} $filters
+     * @return array{
+     *     reasons: list<array{reason: string, movement_count: int, quantity: int, cost_minor: int,
+     *         quantity_without_cost: int}>,
+     *     totals: array{movement_count: int, quantity: int, cost_minor: int, quantity_without_cost: int}
+     * }
+     */
+    public function writeOffSummary(ApplicationContext $context, string $tenant, array $filters): array
+    {
+        $reasons = $this->stockReasons($context)->writeOffReasons();
+        $byReason = [];
+        foreach ($reasons as $reason) {
+            $byReason[$reason] = self::zeroTotals();
+        }
+
+        if ($reasons !== []) {
+            $where = ['tenant_uuid = ?', 'reason IN (' . implode(', ', array_fill(0, count($reasons), '?')) . ')'];
+            $bindings = [$tenant, ...$reasons];
+            foreach (['variant_uuid', 'location_uuid'] as $column) {
+                $value = $filters[$column] ?? null;
+                if ($value !== null && $value !== '') {
+                    $where[] = "{$column} = ?";
+                    $bindings[] = $value;
+                }
+            }
+            if (($filters['from'] ?? null) !== null && $filters['from'] !== '') {
+                $where[] = 'created_at >= ?';
+                $bindings[] = self::parseYmd($filters['from'])->format('Y-m-d H:i:s');
+            }
+            if (($filters['to'] ?? null) !== null && $filters['to'] !== '') {
+                $where[] = 'created_at < ?';
+                $bindings[] = self::parseYmd($filters['to'])->modify('+1 day')->format('Y-m-d H:i:s');
+            }
+
+            // Write-off reasons only ever decrease stock, so units written off are -delta.
+            $rows = db($context)->table(self::TABLE)->executeRaw(
+                'SELECT reason, COUNT(*) AS movement_count, SUM(0 - delta) AS quantity, '
+                    . 'SUM(CASE WHEN unit_cost IS NULL THEN 0 ELSE (0 - delta) * unit_cost END) AS cost_minor, '
+                    . 'SUM(CASE WHEN unit_cost IS NULL THEN 0 - delta ELSE 0 END) AS quantity_without_cost '
+                    . 'FROM ' . self::TABLE . ' WHERE ' . implode(' AND ', $where) . ' GROUP BY reason',
+                $bindings
+            );
+            foreach ($rows as $row) {
+                $byReason[(string) $row['reason']] = [
+                    'movement_count' => (int) $row['movement_count'],
+                    'quantity' => (int) $row['quantity'],
+                    'cost_minor' => (int) $row['cost_minor'],
+                    'quantity_without_cost' => (int) $row['quantity_without_cost'],
+                ];
+            }
+        }
+
+        $totals = self::zeroTotals();
+        $list = [];
+        foreach ($byReason as $reason => $figures) {
+            $list[] = ['reason' => (string) $reason, ...$figures];
+            foreach ($figures as $key => $value) {
+                $totals[$key] += $value;
+            }
+        }
+
+        return ['reasons' => $list, 'totals' => $totals];
+    }
+
+    /** @return array{movement_count: int, quantity: int, cost_minor: int, quantity_without_cost: int} */
+    private static function zeroTotals(): array
+    {
+        return ['movement_count' => 0, 'quantity' => 0, 'cost_minor' => 0, 'quantity_without_cost' => 0];
+    }
+
+    /**
+     * Product uuid, product name and SKU for each variant on a page, in two batched reads.
+     *
+     * @param array<mixed> $variantUuids
+     * @return array<string, array{product_uuid: string, product_name: ?string, sku: string}>
+     */
+    private function namesFor(ApplicationContext $context, string $tenant, array $variantUuids): array
+    {
+        $variantUuids = array_values(array_unique(array_map('strval', $variantUuids)));
+        if ($variantUuids === []) {
+            return [];
+        }
+
+        $variants = db($context)->table('commerce_variants')
+            ->select(['uuid', 'product_uuid', 'sku'])
+            ->where('tenant_uuid', '=', $tenant)
+            ->whereIn('uuid', $variantUuids)
+            ->get();
+        $productUuids = array_values(array_unique(array_map(
+            static fn (array $variant): string => (string) $variant['product_uuid'],
+            $variants
+        )));
+        $products = [];
+        if ($productUuids !== []) {
+            foreach (
+                // withTrashed: a soft-deleted product still names its history.
+                db($context)->table('commerce_products')
+                    ->withTrashed()
+                    ->select(['uuid', 'name'])
+                    ->where('tenant_uuid', '=', $tenant)
+                    ->whereIn('uuid', $productUuids)
+                    ->get() as $product
+            ) {
+                $products[(string) $product['uuid']] = (string) $product['name'];
+            }
+        }
+
+        $names = [];
+        foreach ($variants as $variant) {
+            $productUuid = (string) $variant['product_uuid'];
+            $names[(string) $variant['uuid']] = [
+                'product_uuid' => $productUuid,
+                'product_name' => $products[$productUuid] ?? null,
+                'sku' => (string) $variant['sku'],
+            ];
+        }
+
+        return $names;
     }
 
     /**

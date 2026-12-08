@@ -240,6 +240,8 @@ final class AdminRouteCatalog
             ],
             ['stock.movements', 'GET', '/stock/movements', AdminStockController::class,
                 'movements', 'view', 'json', 'inventory'],
+            ['stock.write_offs', 'GET', '/stock/write-offs', AdminStockController::class,
+                'writeOffs', 'view', 'json', 'inventory'],
             ['stock.adjust', 'POST', '/stock/{variantUuid}/adjust', AdminStockController::class,
                 'adjust', 'manage', 'unusual', 'inventory'],
             ['locations.index', 'GET', '/locations', AdminStockLocationController::class,

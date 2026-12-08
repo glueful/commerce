@@ -50,6 +50,9 @@ use Glueful\Routing\Router;
  * `admin_route_inventory_1_17_variant_lookup_additions.json`, every earlier fixture stays
  * byte-frozen, and the new total (130) is pinned on top.
  *
+ * Write-off totals (1.20.0) adds `GET /stock/write-offs` in
+ * `admin_route_inventory_1_20_write_off_additions.json`; the new total (131) is pinned on top.
+ *
  * Cost access (1.19.0): Commerce appends its own cost-access middleware LAST to every mounted
  * catalog route. The frozen fixtures predate it, so the collector asserts that trailing entry
  * on every route and compares the REST of the stack to the fixtures unchanged.
@@ -69,6 +72,8 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
     private const ADDITIONS_STOCK_LOCATION_COUNT = 10;
     /** Cost/barcode/write-off Task 10 (spec §5.6): the admin scan lookup. */
     private const ADDITIONS_VARIANT_LOOKUP_COUNT = 1;
+    /** Write-off totals (1.20.0). */
+    private const ADDITIONS_WRITE_OFF_COUNT = 1;
     private const TOTAL_COUNT = self::LEGACY_COUNT
         + self::ADDITIONS_COUNT
         + self::ADDITIONS_1_6_COUNT
@@ -76,7 +81,8 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
         + self::ADDITIONS_PAYMENT_LINK_COUNT
         + self::ADDITIONS_ARTIFACT_COUNT
         + self::ADDITIONS_STOCK_LOCATION_COUNT
-        + self::ADDITIONS_VARIANT_LOOKUP_COUNT;
+        + self::ADDITIONS_VARIANT_LOOKUP_COUNT
+        + self::ADDITIONS_WRITE_OFF_COUNT;
 
     public function testNativeMountEqualsLegacyInventoryPlusTaskA6Additions(): void
     {
@@ -136,6 +142,13 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             'cost/barcode/write-off Task 10 adds exactly the admin scan lookup',
         );
 
+        $writeOffAdditions = $this->loadFixture('admin_route_inventory_1_20_write_off_additions.json');
+        self::assertCount(
+            self::ADDITIONS_WRITE_OFF_COUNT,
+            $writeOffAdditions,
+            'write-off totals add exactly one endpoint',
+        );
+
         $expected = array_merge(
             $legacy,
             $additions,
@@ -145,6 +158,7 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
             $artifactAdditions,
             $stockLocationAdditions,
             $variantLookupAdditions,
+            $writeOffAdditions,
         );
         usort($expected, self::routeSortComparator());
         self::assertCount(self::TOTAL_COUNT, $expected);
@@ -222,6 +236,12 @@ final class AdminRouteMountParityTest extends CommerceRouterTestCase
         foreach ($this->loadFixture('admin_route_inventory_1_17_variant_lookup_additions.json') as $record) {
             $routeKey = $record['method'] . ' ' . $record['path'];
             self::assertArrayHasKey($routeKey, $actualByRoute, "expected variant-lookup endpoint missing: {$routeKey}");
+            self::assertSame($record, $actualByRoute[$routeKey]);
+        }
+
+        foreach ($this->loadFixture('admin_route_inventory_1_20_write_off_additions.json') as $record) {
+            $routeKey = $record['method'] . ' ' . $record['path'];
+            self::assertArrayHasKey($routeKey, $actualByRoute, "expected write-off endpoint missing: {$routeKey}");
             self::assertSame($record, $actualByRoute[$routeKey]);
         }
     }

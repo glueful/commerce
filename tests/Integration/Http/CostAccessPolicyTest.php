@@ -149,6 +149,28 @@ final class CostAccessPolicyTest extends CommerceRouterTestCase
         $this->assertNoCost($hidden);
     }
 
+    public function testDenyViewStripsWriteOffCostButKeepsUnitCounts(): void
+    {
+        $inventory = $this->buildInventoryService();
+        $inventory->adjust($this->context, $this->variantUuid, 5, 'received');
+        $inventory->adjust($this->context, $this->variantUuid, -2, 'damaged');
+
+        $visible = $this->call('GET', '/stock/write-offs');
+        self::assertSame(200, $visible->getStatusCode(), (string) $visible->getContent());
+        self::assertSame(2 * self::COST, $this->json($visible)['data']['totals']['cost_minor']);
+        self::assertSame(0, $this->json($visible)['data']['totals']['quantity_without_cost']);
+
+        $this->usePolicy(view: false, edit: true);
+        $hidden = $this->call('GET', '/stock/write-offs');
+        self::assertSame(200, $hidden->getStatusCode(), (string) $hidden->getContent());
+        $this->assertNoCost($hidden);
+        self::assertSame(
+            ['movement_count' => 1, 'quantity' => 2],
+            $this->json($hidden)['data']['totals'],
+            'unit counts are not cost and stay visible'
+        );
+    }
+
     public function testDenyViewStripsProductsReportCostAndMargin(): void
     {
         $this->seedOrderWithCostedLine('ordcstacc002', 'paid', '2026-03-10 10:00:00');

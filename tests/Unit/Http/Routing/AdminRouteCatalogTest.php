@@ -46,7 +46,7 @@ final class AdminRouteCatalogTest extends TestCase
         }
     }
 
-    public function testEntryCountIs130(): void
+    public function testEntryCountIs131(): void
     {
         // 98 (1.3.x, spec §3) + 6 Task A6 per-product read endpoints (spec §3, 1.5.0)
         // + 1 (1.6.0 per-product order activity) + 10 draft order endpoints
@@ -54,8 +54,9 @@ final class AdminRouteCatalogTest extends TestCase
         // + 3 payment-link endpoints (payment-links Task 8, design spec §2.2)
         // + 1 draft-artifact deletion endpoint (cleanup-train Task 5)
         // + 10 stock location / transfer / movement endpoints (stock locations Task 8, spec §8)
-        // + 1 admin scan lookup (cost/barcode/write-off Task 10, spec §5.6).
-        self::assertCount(130, AdminRouteCatalog::entries());
+        // + 1 admin scan lookup (cost/barcode/write-off Task 10, spec §5.6)
+        // + 1 write-off totals (1.20.0).
+        self::assertCount(131, AdminRouteCatalog::entries());
     }
 
     /**
