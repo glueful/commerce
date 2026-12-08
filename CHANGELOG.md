@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-08 — Stock history
+
+**Theme: store-wide stock history a host can render without reading Commerce's tables.**
+Movement rows name what moved, and write-offs total by reason over a date range. No migration;
+additive.
+
+### Added
+- Stock movement history rows (`GET /commerce/admin/stock/movements`) name what moved:
+  `product_uuid`, `product_name` and `sku`, read from the variant and its product. A
+  soft-deleted product still names its rows; all three are null when the variant row no longer
+  exists.
+- `GET /commerce/admin/stock/write-offs` totals the write-off movements (built-in plus
+  configured write-off reasons), with optional `variant_uuid`, `location_uuid` and inclusive
+  `from`/`to` day filters. It lists every effective write-off reason, zeros included, plus a
+  grand total, each with `movement_count`, `quantity` (units written off), `cost_minor` (valued at
+  each movement's cost snapshot) and `quantity_without_cost` (units with no snapshot, left out of
+  `cost_minor`). The two cost figures are cost fields: callers without cost view lose them, and
+  `quantity_without_cost` joins `CostFields::KEYS`. Read-only, `commerce:read`; host mounts with
+  `restricted()` place it in the `inventory` domain.
+
 ## [1.19.0] - 2026-12-07 — Cost control
 
 **Theme: margins you can trust, costs only the right staff see.** Order lines record their net
