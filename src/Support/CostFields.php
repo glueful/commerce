@@ -27,6 +27,8 @@ final class CostFields
         'gross_margin_minor',
         'sold_quantity_without_cost',
         'refunded_quantity_without_cost',
+        // Write-off totals (`GET /stock/write-offs`; `cost_minor` above is shared).
+        'quantity_without_cost',
         // Products report internal aggregates (never exposed today; listed so they cannot leak).
         'sold_cost_minor',
         'refunded_cost_minor',

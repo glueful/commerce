@@ -476,8 +476,8 @@ final class StockLocationEndpointTest extends CommerceRouterTestCase
         self::assertSame(4, $all['total']);
         self::assertEqualsCanonicalizing(
             [
-                'uuid', 'variant_uuid', 'location_uuid', 'delta', 'reason', 'reference_uuid', 'unit_cost', 'note',
-                'created_at',
+                'uuid', 'variant_uuid', 'product_uuid', 'product_name', 'sku', 'location_uuid', 'delta', 'reason',
+                'reference_uuid', 'unit_cost', 'note', 'created_at',
             ],
             array_keys($all['data'][0])
         );

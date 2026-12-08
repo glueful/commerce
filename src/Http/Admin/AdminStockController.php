@@ -8,6 +8,7 @@ use Glueful\Bootstrap\ApplicationContext;
 use Glueful\Extensions\Commerce\Http\DTOs\StockAdjustmentData;
 use Glueful\Extensions\Commerce\Http\DTOs\StockMovementListQuery;
 use Glueful\Extensions\Commerce\Http\DTOs\StockTransferData;
+use Glueful\Extensions\Commerce\Http\DTOs\WriteOffSummaryQuery;
 use Glueful\Extensions\Commerce\Inventory\InventoryService;
 use Glueful\Extensions\Commerce\Inventory\StockMovementRepository;
 use Glueful\Extensions\Commerce\Inventory\StockTransferConflictException;
@@ -23,7 +24,7 @@ use Glueful\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Request;
 
 /**
- * Stock adjust, transfers and movement history (stock locations spec §8).
+ * Stock adjust, transfers, movement history (stock locations spec §8) and write-off totals.
  *
  * `$transfers`/`$movements`/`$tenants` are APPENDED OPTIONAL collaborators (the
  * codebase's convention for widening a constructor), so every pre-existing
@@ -157,12 +158,14 @@ final class AdminStockController
     #[ApiOperation(
         summary: 'List stock movements',
         description: 'Read-only stock movement history, newest first. Each row is '
-            . '`{uuid, variant_uuid, location_uuid, delta, reason, reference_uuid, unit_cost, note, created_at}`; '
-            . '`unit_cost` is the cost snapshot written with the movement (null when unknown) and `note` the '
-            . 'manual-adjustment note. A transfer writes a `transfer_out` and a `transfer_in` row per line with '
-            . '`reference_uuid` = the transfer uuid. `write_off=1` returns only write-off reasons (built-in plus '
-            . 'configured), combined with the other filters; while `commerce.stock.adjustment_reasons` is invalid '
-            . 'that filter fails (500) and the unfiltered history still works.',
+            . '`{uuid, variant_uuid, product_uuid, product_name, sku, location_uuid, delta, reason, reference_uuid, '
+            . 'unit_cost, note, created_at}`; `product_uuid`/`product_name`/`sku` name what moved (null when the '
+            . 'variant no longer exists); `unit_cost` is the cost snapshot written with the movement (null when '
+            . 'unknown) and `note` the manual-adjustment note. A transfer writes a `transfer_out` and a '
+            . '`transfer_in` row per line with `reference_uuid` = the transfer uuid. `write_off=1` returns only '
+            . 'write-off reasons (built-in plus configured), combined with the other filters; while '
+            . '`commerce.stock.adjustment_reasons` is invalid that filter fails (500) and the unfiltered history '
+            . 'still works.',
         tags: ['Commerce Admin']
     )]
     #[ApiResponse(200, description: 'Stock movements retrieved')]
@@ -194,5 +197,35 @@ final class AdminStockController
             null,
             'Stock movements retrieved'
         );
+    }
+
+    #[ApiOperation(
+        summary: 'Write-off totals',
+        description: 'Totals of the write-off movements (built-in plus configured write-off reasons), optionally '
+            . 'narrowed by `variant_uuid`, `location_uuid` and inclusive `from`/`to` days (UTC). Returns '
+            . '`{reasons: [{reason, movement_count, quantity, cost_minor, quantity_without_cost}], totals: {...}}` '
+            . 'with every effective write-off reason listed (zeros included). `quantity` is units written off; '
+            . '`cost_minor` values them at each movement\'s cost snapshot and `quantity_without_cost` counts the '
+            . 'units with no snapshot, which `cost_minor` leaves out. The two cost figures are removed for '
+            . 'callers the cost access policy does not let view costs. While `commerce.stock.adjustment_reasons` '
+            . 'is invalid this endpoint fails (500).',
+        tags: ['Commerce Admin']
+    )]
+    #[ApiResponse(200, description: 'Write-off totals retrieved')]
+    #[ApiResponse(422, description: 'Validation failed')]
+    public function writeOffs(WriteOffSummaryQuery $query, Request $request): Response
+    {
+        $summary = $this->movements->writeOffSummary(
+            $this->context,
+            $this->tenants->tenantUuid($this->context),
+            [
+                'variant_uuid' => $query->variant_uuid,
+                'location_uuid' => $query->location_uuid,
+                'from' => $query->from,
+                'to' => $query->to,
+            ]
+        );
+
+        return Response::success($summary, 'Write-off totals retrieved');
     }
 }

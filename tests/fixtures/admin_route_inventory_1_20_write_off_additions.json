@@ -1,0 +1,13 @@
+[
+    {
+        "method": "GET",
+        "path": "/commerce/admin/stock/write-offs",
+        "controller": "Glueful\\Extensions\\Commerce\\Http\\Admin\\AdminStockController",
+        "action": "writeOffs",
+        "middleware": [
+            "auth",
+            "require_scope:commerce:read"
+        ],
+        "name": null
+    }
+]
