@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-08 — Safe retries
+
+**Theme: a draft line change applies once, however often it is sent.** Draft add-line and
+update-line take an `operation_id`, so a client can retry a lost or timed-out request without
+adding a line twice. One migration (030), additive.
+
+### Upgrade notes
+- Run migrations: `030_CreateDraftOperationsTable` creates `commerce_order_draft_operations`.
+  Additive; requests without `operation_id` behave exactly as before.
+
+### Added
+- **Draft line operation IDs.** `POST /commerce/admin/orders/drafts/{uuid}/lines` and
+  `PATCH /commerce/admin/orders/drafts/{uuid}/lines/{lineUuid}` accept an optional
+  `operation_id` (1-64 of letters, digits, `.`, `_`, `:`, `-`), so a client can retry a line
+  change safely:
+  - The first request with an ID is applied and recorded in the same transaction as the line
+    change. The response carries `operation: {id, line_uuid, replayed: false}`.
+  - A repeat with the same ID and the same change changes nothing and returns the current draft
+    with `operation.replayed: true` (200, also for an add). The replay check runs before the
+    revision check, so a retry still carrying its original, now stale, `expected_revision` is
+    recognised; and the record is the operation, not the line, so a replay is recognised after
+    the line it created or changed was removed.
+  - A request refused by `expected_revision` (409) records nothing, so the same ID can be sent
+    again and applied.
+  - The same ID with a different change (another kind, line or body; key order and
+    `expected_revision` are ignored) is a 409 with `conflict: operation_id`.
+  - A replay is authorised like a new request: the draft is looked up first, so another
+    workspace's or a no-longer-draft order gets the same 404.
+  - Uniqueness is a database constraint on `(tenant_uuid, order_uuid, operation_id)`. A request
+    with an ID takes the draft's row lock, so a concurrent repeat waits and then replays; where
+    there is no row lock, a unique-key conflict re-runs the request once, which replays it.
+  - Deleting a draft artifact deletes its operation records.
+
 ## [1.21.0] - 2026-12-08 — Refund attribution
 
 **Theme: refunds that land on the right products, margins that say when they can't be trusted.**
