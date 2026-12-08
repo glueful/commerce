@@ -7,6 +7,7 @@ namespace Glueful\Extensions\Commerce\Tests\Integration\Http;
 use Glueful\Auth\Contracts\UserProviderInterface;
 use Glueful\Auth\UserIdentity;
 use Glueful\Bootstrap\ApplicationContext;
+use Glueful\Database\Exceptions\ConstraintViolationException;
 use Glueful\Extensions\Commerce\Catalog\AddonRepository;
 use Glueful\Extensions\Commerce\Catalog\AddonService;
 use Glueful\Extensions\Commerce\Catalog\CatalogService;
@@ -977,6 +978,228 @@ final class AdminOrderDraftApiTest extends CommerceTestCase
 
         self::assertSame('Ada', $draft['customer_name']);
         self::assertSame(1, (int) $draft['draft_revision']);
+    }
+
+    // -----------------------------------------------------------------
+    // operation IDs (1.22.0): a line add/update applies once per draft and ID
+    // -----------------------------------------------------------------
+
+    public function testAnOperationIdAppliesALineAddOnceAndARepeatReplaysIt(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-1', 500);
+        $uuid = $this->createDraft();
+        $body = ['variant_uuid' => $variantUuid, 'quantity' => 2, 'operation_id' => 'scan-0001'];
+
+        $first = $this->controller()->storeLine($this->request('POST', $body), $uuid);
+        self::assertSame(201, $first->getStatusCode(), (string) $first->getContent());
+        $operation = $this->json($first)['data']['operation'];
+        self::assertSame('scan-0001', $operation['id']);
+        self::assertFalse($operation['replayed']);
+        $lineUuid = (string) $operation['line_uuid'];
+        self::assertSame($lineUuid, (string) $this->linesFor($uuid)[0]['uuid']);
+
+        $repeat = $this->controller()->storeLine($this->request('POST', $body), $uuid);
+        self::assertSame(200, $repeat->getStatusCode(), (string) $repeat->getContent());
+        $data = $this->json($repeat)['data'];
+        self::assertSame(['id' => 'scan-0001', 'line_uuid' => $lineUuid, 'replayed' => true], $data['operation']);
+        self::assertCount(1, $data['lines']);
+        self::assertCount(1, $this->linesFor($uuid), 'the repeat added nothing');
+        self::assertSame(1, (int) $this->orderRow($uuid)['draft_revision']);
+
+        // A different ID is a new operation.
+        $second = $this->controller()->storeLine(
+            $this->request('POST', ['operation_id' => 'scan-0002'] + $body),
+            $uuid
+        );
+        self::assertSame(201, $second->getStatusCode());
+        self::assertCount(2, $this->linesFor($uuid));
+    }
+
+    public function testWithoutAnOperationIdTheResponseIsUnchanged(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-2', 500);
+        $uuid = $this->createDraft();
+
+        $data = $this->json($this->controller()->storeLine(
+            $this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]),
+            $uuid
+        ))['data'];
+
+        self::assertArrayNotHasKey('operation', $data);
+    }
+
+    public function testTheReplayCheckRunsBeforeTheRevisionCheck(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-3', 500);
+        $uuid = $this->createDraft();
+        $body = ['variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'scan-rev', 'expected_revision' => 0];
+
+        self::assertSame(201, $this->controller()->storeLine($this->request('POST', $body), $uuid)->getStatusCode());
+        self::assertSame(1, (int) $this->orderRow($uuid)['draft_revision']);
+
+        // The retry still carries revision 0, now stale: recognised as a replay, not refused.
+        $retry = $this->controller()->storeLine($this->request('POST', $body), $uuid);
+        self::assertSame(200, $retry->getStatusCode(), (string) $retry->getContent());
+        self::assertTrue($this->json($retry)['data']['operation']['replayed']);
+        self::assertCount(1, $this->linesFor($uuid));
+    }
+
+    public function testARequestRefusedByItsRevisionRecordsNothingSoTheSameIdCanBeSentAgain(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-4', 500);
+        $uuid = $this->createDraft();
+        $this->controller()->update($this->request('PATCH', ['customer_name' => 'Grace']), $uuid);
+
+        $stale = $this->controller()->storeLine($this->request('POST', [
+            'variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'scan-409', 'expected_revision' => 0,
+        ]), $uuid);
+        self::assertSame(409, $stale->getStatusCode());
+        self::assertSame('stale_revision', $this->json($stale)['error']['details']['conflict']);
+        self::assertSame(0, $this->operationCount($uuid));
+
+        $resend = $this->controller()->storeLine($this->request('POST', [
+            'variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'scan-409', 'expected_revision' => 1,
+        ]), $uuid);
+        self::assertSame(201, $resend->getStatusCode(), (string) $resend->getContent());
+        self::assertFalse($this->json($resend)['data']['operation']['replayed']);
+        self::assertCount(1, $this->linesFor($uuid));
+    }
+
+    public function testTheSameIdWithADifferentChangeIsATypedConflict(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-5', 500);
+        $uuid = $this->createDraft();
+        $this->controller()->storeLine($this->request('POST', [
+            'variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'op-reused',
+        ]), $uuid);
+        $lineUuid = (string) $this->linesFor($uuid)[0]['uuid'];
+
+        $otherBody = $this->controller()->storeLine($this->request('POST', [
+            'variant_uuid' => $variantUuid, 'quantity' => 2, 'operation_id' => 'op-reused',
+        ]), $uuid);
+        self::assertSame(409, $otherBody->getStatusCode());
+        self::assertSame('operation_id', $this->json($otherBody)['error']['details']['conflict']);
+
+        $otherKind = $this->controller()->updateLine(
+            $this->request('PATCH', ['quantity' => 1, 'operation_id' => 'op-reused']),
+            $uuid,
+            $lineUuid
+        );
+        self::assertSame(409, $otherKind->getStatusCode());
+        self::assertSame('operation_id', $this->json($otherKind)['error']['details']['conflict']);
+
+        self::assertCount(1, $this->linesFor($uuid));
+        self::assertSame(1, (int) $this->linesFor($uuid)[0]['quantity']);
+    }
+
+    public function testTheFingerprintIgnoresKeyOrder(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-6', 500);
+        $uuid = $this->createDraft();
+        $this->controller()->storeLine($this->request('POST', [
+            'variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'op-order',
+        ]), $uuid);
+
+        $reordered = $this->controller()->storeLine($this->request('POST', [
+            'operation_id' => 'op-order', 'quantity' => 1, 'variant_uuid' => $variantUuid,
+        ]), $uuid);
+
+        self::assertSame(200, $reordered->getStatusCode(), (string) $reordered->getContent());
+        self::assertTrue($this->json($reordered)['data']['operation']['replayed']);
+    }
+
+    public function testAnUpdateReplayIsRecognisedAfterItsLineWasRemoved(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-7', 500);
+        $uuid = $this->createDraft();
+        $this->controller()->storeLine($this->request('POST', ['variant_uuid' => $variantUuid, 'quantity' => 1]), $uuid);
+        $lineUuid = (string) $this->linesFor($uuid)[0]['uuid'];
+        $body = ['quantity' => 3, 'operation_id' => 'edit-0001'];
+
+        $applied = $this->controller()->updateLine($this->request('PATCH', $body), $uuid, $lineUuid);
+        self::assertSame(200, $applied->getStatusCode());
+        self::assertFalse($this->json($applied)['data']['operation']['replayed']);
+
+        $this->controller()->destroyLine($this->request('DELETE', []), $uuid, $lineUuid);
+        $revision = (int) $this->orderRow($uuid)['draft_revision'];
+
+        $late = $this->controller()->updateLine($this->request('PATCH', $body), $uuid, $lineUuid);
+        self::assertSame(200, $late->getStatusCode(), (string) $late->getContent());
+        $data = $this->json($late)['data'];
+        self::assertSame(['id' => 'edit-0001', 'line_uuid' => $lineUuid, 'replayed' => true], $data['operation']);
+        self::assertSame([], $data['lines'], 'the replay returns the current draft and restores nothing');
+        self::assertSame($revision, (int) $this->orderRow($uuid)['draft_revision']);
+    }
+
+    public function testAReplayIsAuthorisedLikeANewRequest(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-8', 500);
+        $uuid = $this->createDraft();
+        $body = ['variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => 'scan-auth'];
+        $this->controller()->storeLine($this->request('POST', $body), $uuid);
+
+        // Another workspace's draft: the same non-revealing 404 a new request gets, not the replay.
+        $this->connection->table('commerce_orders')->where('uuid', '=', $uuid)->update(['tenant_uuid' => 'otherTenant1']);
+        $this->connection->table('commerce_order_draft_operations')
+            ->where('order_uuid', '=', $uuid)->update(['tenant_uuid' => 'otherTenant1']);
+        $this->assertNotFound(fn () => $this->controller()->storeLine($this->request('POST', $body), $uuid));
+        $this->connection->table('commerce_orders')->where('uuid', '=', $uuid)->update(['tenant_uuid' => self::TENANT]);
+        $this->connection->table('commerce_order_draft_operations')
+            ->where('order_uuid', '=', $uuid)->update(['tenant_uuid' => self::TENANT]);
+
+        // A canceled draft is no longer a draft: 404 like any other line request.
+        $this->controller()->cancel($this->request('POST', []), $uuid);
+        $this->assertNotFound(fn () => $this->controller()->storeLine($this->request('POST', $body), $uuid));
+    }
+
+    /** @param callable(): mixed $request */
+    private function assertNotFound(callable $request): void
+    {
+        try {
+            $request();
+            self::fail('expected the non-revealing 404');
+        } catch (NotFoundException) {
+            self::addToAssertionCount(1);
+        }
+    }
+
+    public function testAMalformedOperationIdIsAValidationError(): void
+    {
+        $variantUuid = $this->seedPhysicalProduct('SKU-OP-9', 500);
+        $uuid = $this->createDraft();
+
+        foreach (['', str_repeat('a', 65), 'has space', 12] as $bad) {
+            $response = $this->controller()->storeLine($this->request('POST', [
+                'variant_uuid' => $variantUuid, 'quantity' => 1, 'operation_id' => $bad,
+            ]), $uuid);
+            self::assertSame(422, $response->getStatusCode(), var_export($bad, true));
+            self::assertArrayHasKey('operation_id', $this->json($response)['error']['details']);
+        }
+        self::assertSame([], $this->linesFor($uuid));
+    }
+
+    public function testUniquenessIsADatabaseConstraintScopedToTheDraft(): void
+    {
+        $row = [
+            'tenant_uuid' => self::TENANT,
+            'order_uuid' => 'draftuniq001',
+            'operation_id' => 'same-id',
+            'kind' => 'add_line',
+            'line_uuid' => 'lineuniq0001',
+            'request_fingerprint' => str_repeat('a', 64),
+        ];
+        $this->connection->table('commerce_order_draft_operations')->insert($row);
+        // The same ID on another draft, or in another workspace, is a different operation.
+        $this->connection->table('commerce_order_draft_operations')->insert(['order_uuid' => 'draftuniq002'] + $row);
+        $this->connection->table('commerce_order_draft_operations')->insert(['tenant_uuid' => 'otherTenant1'] + $row);
+
+        $this->expectException(ConstraintViolationException::class);
+        $this->connection->table('commerce_order_draft_operations')->insert($row);
+    }
+
+    private function operationCount(string $uuid): int
+    {
+        return count($this->connection->table('commerce_order_draft_operations')->where('order_uuid', '=', $uuid)->get());
     }
 
     // -----------------------------------------------------------------

@@ -34,6 +34,9 @@ final class UpdateDraftLineData implements RequestData
         public readonly ?array $manual_discount = null,
         #[Rule('numeric')]
         public readonly ?int $expected_revision = null,
+        /** Apply this change once per draft; a repeat with the same ID replays it. 1-64 chars. */
+        #[Rule('string|max:64')]
+        public readonly ?string $operation_id = null,
     ) {
     }
 }
